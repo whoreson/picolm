@@ -1026,6 +1026,15 @@ test_iq3xxs_cols: tests/test_iq3xxs_cols.c tensor.c type_dispatch.c quant.c $(SG
 check-iq3xxs-cols: test_iq3xxs_cols
 	./test_iq3xxs_cols
 
+# The vectorized IQ3_XXS group decode in the R8 engines must give byte-identical GEMM output
+# to the reference scalar decode (PICOLM_IQ3_VDEC=0), for r8v and r8t, all column counts.
+test_iq3xxs_vdec: tests/test_iq3xxs_vdec.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) type_dispatch.h quant.h tensor.h
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -O2 -o $@ tests/test_iq3xxs_vdec.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp -lstdc++
+
+.PHONY: check-iq3xxs-vdec
+check-iq3xxs-vdec: test_iq3xxs_vdec
+	./test_iq3xxs_vdec
+
 # The BF16 GEMMs unroll their k loop and finish the remainder separately, so a
 # mismatch between the loop advance and the number of emitted steps silently
 # skips a slice of k (and still returns plausible numbers). This checks every

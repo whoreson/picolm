@@ -2186,6 +2186,9 @@ float vec_dot_iq3_xxs_q8_k(const void *vx, const void *vy, int n);
 void vec_dot_iq3_xxs_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res);
 /* ncols from which the decode-once R8 engine wins over the fused multi-column dot (kernel dependent). */
 int picolm_iq3xxs_cols_gate(void);
+/* Test hook: 1 = vectorized IQ3_XXS group decode in the R8 engines (default), 0 = reference decode. */
+void picolm_iq3xxs_vdec_set(int on);
+int picolm_iq3xxs_vdec_enabled(void);
 /* Scalar (integer-exact) reference for vec_dot_iq3_xxs_q8_k, used as the
  * validation oracle by tests/kq_gemm_check.c. */
 float vec_dot_iq3_xxs_q8_k_ref(const void *vx, const void *vy, int n);

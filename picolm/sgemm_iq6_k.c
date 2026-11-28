@@ -23,6 +23,16 @@
 #include <string.h>
 #include <stddef.h>
 
+/* PICOLM_IQ3_VDEC=0 selects the reference scalar IQ3_XXS group decode in the R8 engines (A/B and
+ * tests); default is the vectorized decode. File scope on purpose: every build links these. */
+static int g_iq3_vdec = -1;
+void picolm_iq3xxs_vdec_set(int on) { g_iq3_vdec = on ? 1 : 0; }
+int picolm_iq3xxs_vdec_enabled(void) {
+    if (g_iq3_vdec < 0) { const char *e = getenv("PICOLM_IQ3_VDEC"); g_iq3_vdec = !(e && atoi(e) == 0); }
+    return g_iq3_vdec;
+}
+static inline int iq3_vdec_on(void) { return picolm_iq3xxs_vdec_enabled(); }
+
 /* Needed from here on: the table fn_gemm adapters at the bottom of this file
  * call picolm_sgemm_d() / picolm_sgemm_d_q4k() and the Q8_0-family delta
  * helper. Those are declared in sgemm.h. (This file used to avoid the include
@@ -486,7 +496,47 @@ static void iq4xs_t_decode_group(const char *wbase, size_t w_row_bytes, int nb) 
  * kernel instead flips the activations, which is cheaper for 1 row). Grid values
  * are 4..62, so the negation cannot overflow int8. One 32-value sub-block is
  * exactly two 16-value groups with the same scale. */
+/* ---- IQ3_XXS group decode: 32 signed weights per (row, ib32) -------------------------------
+ * The reference decode walked the 32 weights one by one (grid byte pair + ternary sign select,
+ * ~5 ops per weight = ~0.5 ns/weight, i.e. ~7 ms per 2048x7168 matrix single-threaded), and that
+ * fixed cost -- paid again by every R8 call -- is what pushed the R8-vs-fused crossover out to
+ * 32 columns. The vector version does the same thing in a handful of instructions: one 8-lane
+ * gather for the 8 grid dwords, the four 7-bit sign indices -> a 32-bit mask broadcast and
+ * spread over the 32 bytes (pshufb + and + cmpeq), and a conditional negate (xor/sub).
+ * Output bytes are identical to the reference; PICOLM_IQ3_VDEC=0 keeps the reference path. */
+static inline __m256i iq3xxs_dec32_ref(const uint32_t *grid, const uint8_t *ksig, const uint8_t *kmsk,
+                                       const uint8_t *qs, uint32_t aux32) {
+    int8_t v[32];
+    for (int l = 0; l < 4; ++l) {
+        const uint8_t signs = ksig[(aux32 >> (7 * l)) & 127];
+        const uint8_t *g1 = (const uint8_t *)&grid[qs[2 * l + 0]];
+        const uint8_t *g2 = (const uint8_t *)&grid[qs[2 * l + 1]];
+        for (int j = 0; j < 4; ++j)
+            v[8 * l + j]     = (int8_t)((signs & kmsk[j])     ? -(int)g1[j] : (int)g1[j]);
+        for (int j = 0; j < 4; ++j)
+            v[8 * l + j + 4] = (int8_t)((signs & kmsk[j + 4]) ? -(int)g2[j] : (int)g2[j]);
+    }
+    return _mm256_loadu_si256((const __m256i *)v);
+}
+static inline __m256i iq3xxs_dec32_avx2(const uint32_t *grid, const uint8_t *ksig,
+                                        const uint8_t *qs, uint32_t aux32) {
+    static const uint8_t k_rep[32] = { 0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
+                                       2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3 };
+    static const uint8_t k_bit[32] = { 1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128,
+                                       1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128 };
+    const __m256i idx = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)qs));
+    const __m256i g = _mm256_i32gather_epi32((const int *)grid, idx, 4);   /* 32 grid bytes */
+    const uint32_t sg = (uint32_t)ksig[aux32 & 127] | ((uint32_t)ksig[(aux32 >> 7) & 127] << 8) |
+                        ((uint32_t)ksig[(aux32 >> 14) & 127] << 16) | ((uint32_t)ksig[(aux32 >> 21) & 127] << 24);
+    const __m256i sv = _mm256_shuffle_epi8(_mm256_set1_epi32((int)sg),
+                                           _mm256_loadu_si256((const __m256i *)k_rep));
+    const __m256i bm = _mm256_loadu_si256((const __m256i *)k_bit);
+    const __m256i neg = _mm256_cmpeq_epi8(_mm256_and_si256(sv, bm), bm);   /* 0xFF where negative */
+    return _mm256_sub_epi8(_mm256_xor_si256(g, neg), neg);
+}
+
 static void iq3xxs_t_decode_group(const char *wbase, size_t w_row_bytes, int nb) {
+    const int fast = iq3_vdec_on();
     const uint32_t *grid = picolm_iq3xxs_grid();
     const uint8_t  *ksig = picolm_iq3xxs_ksigns();
     const uint8_t  *kmsk = picolm_iq3xxs_kmask();
@@ -502,21 +552,9 @@ static void iq3xxs_t_decode_group(const char *wbase, size_t w_row_bytes, int nb)
             for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
                 uint32_t aux32;
                 memcpy(&aux32, sas + 4 * ib32, sizeof aux32);
-                /* 32 signed int8 values, natural order. */
-                int8_t v[32];
-                for (int l = 0; l < 4; ++l) {
-                    const uint8_t signs = ksig[(aux32 >> (7 * l)) & 127];
-                    const uint8_t *g1 = (const uint8_t *)&grid[qs[2 * l + 0]];
-                    const uint8_t *g2 = (const uint8_t *)&grid[qs[2 * l + 1]];
-                    for (int j = 0; j < 4; ++j)
-                        v[8 * l + j]     = (int8_t)((signs & kmsk[j])     ? -(int)g1[j] : (int)g1[j]);
-                    for (int j = 0; j < 4; ++j)
-                        v[8 * l + j + 4] = (int8_t)((signs & kmsk[j + 4]) ? -(int)g2[j] : (int)g2[j]);
-                }
+                wv[r][ib32] = fast ? iq3xxs_dec32_avx2(grid, ksig, qs, aux32)
+                                    : iq3xxs_dec32_ref(grid, ksig, kmsk, qs, aux32);
                 qs += 8;
-                /* IQ3_XXS sub-block ib32 covers values 32*ib32..32*ib32+31, which is
-                 * exactly one 32-value vector in the tile kernel's layout. */
-                wv[r][ib32] = _mm256_loadu_si256((const __m256i *)v);
                 const int16_t sl = (int16_t)(2 * (int)(aux32 >> 28) + 1);
                 for (int gg = 0; gg < 2; ++gg) {
                     scb[(2 * ib32 + gg) * 16 + 2 * r]     = sl;
@@ -1344,6 +1382,7 @@ static void iq4xs_v_decode_group(const char *wbase, size_t w_row_bytes, int nb) 
 
 
 static void iq3xxs_v_decode_group(const char *wbase, size_t w_row_bytes, int nb) {
+    const int fast = iq3_vdec_on();
     const __m256i x80 = _mm256_set1_epi8((char)0x80);
     const uint32_t *grid = picolm_iq3xxs_grid();
     const uint8_t  *ksig = picolm_iq3xxs_ksigns();
@@ -1361,18 +1400,9 @@ static void iq3xxs_v_decode_group(const char *wbase, size_t w_row_bytes, int nb)
             for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
                 uint32_t aux32;
                 memcpy(&aux32, sas + 4 * ib32, sizeof aux32);
-                int8_t v[32];
-                for (int l = 0; l < 4; ++l) {
-                    const uint8_t signs = ksig[(aux32 >> (7 * l)) & 127];
-                    const uint8_t *g1 = (const uint8_t *)&grid[qs[2 * l + 0]];
-                    const uint8_t *g2 = (const uint8_t *)&grid[qs[2 * l + 1]];
-                    for (int j = 0; j < 4; ++j)
-                        v[8 * l + j]     = (int8_t)((signs & kmsk[j])     ? -(int)g1[j] : (int)g1[j]);
-                    for (int j = 0; j < 4; ++j)
-                        v[8 * l + j + 4] = (int8_t)((signs & kmsk[j + 4]) ? -(int)g2[j] : (int)g2[j]);
-                }
+                wv[r][ib32] = fast ? iq3xxs_dec32_avx2(grid, ksig, qs, aux32)
+                                    : iq3xxs_dec32_ref(grid, ksig, kmsk, qs, aux32);
                 qs += 8;
-                wv[r][ib32] = _mm256_loadu_si256((const __m256i *)v);
                 const int32_t sl = 2 * (int32_t)(aux32 >> 28) + 1;
                 sc[2 * ib32] = sl; sc[2 * ib32 + 1] = sl;
             }

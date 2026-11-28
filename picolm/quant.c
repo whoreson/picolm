@@ -11419,15 +11419,20 @@ IQZ_DOTN_DEF(8)
 #endif
 
 /* Column count from which the decode-once R8 engine beats the fused multi-column dot, measured
- * single-thread on the MoE shapes (2048x7168, 7168x2048): equal at 32 columns with the AVX-512
- * VNNI kernel (0.35 ms/col vs R8's 7.3 ms fixed + ~0.14 ms/col), at ~18 with the 256-bit one. */
+ * single-thread on the MoE shapes (2048x7168, 7168x2048):
+ *   vector R8 decode (default):  AVX-512 VNNI fused kernel 16, 256-bit fused kernel / AVX2 R8t 10
+ *   reference scalar decode:     32 / 18  (its ~7 ms fixed decode cost per matrix is what pushed
+ *                                          the crossover out; PICOLM_IQ3_VDEC=0)
+ * PICOLM_IQ3_Z=0 selects the 256-bit fused kernel. */
 int picolm_iq3xxs_cols_gate(void)
 {
+    const int vdec = picolm_iq3xxs_vdec_enabled();
 #if defined(IQ3_HAVE_Z)
     const char *e = getenv("PICOLM_IQ3_Z");
-    return (e && atoi(e) == 0) ? 18 : 32;
+    const int z = !(e && atoi(e) == 0);
+    return z ? (vdec ? 16 : 32) : (vdec ? 10 : 18);
 #else
-    return 18;
+    return vdec ? 10 : 18;
 #endif
 }
 
