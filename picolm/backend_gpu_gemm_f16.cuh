@@ -47,7 +47,7 @@
 #define GEMMF_BK      64
 
 enum { GEMMF_Q5_K = 5, GEMMF_IQ6_K = 7, GEMMF_Q6_K = 6, GEMMF_Q8_0 = 8,
-       GEMMF_IQ4_K = 9, GEMMF_IQ3_XXS = 10 };
+       GEMMF_IQ4_K = 9, GEMMF_IQ3_XXS = 10, GEMMF_IQ4_XS = 11 };
 
 /* smem bytes per row per raw stage (includes Q6_K's alignment window; IQ6_K
  * blocks are 212 bytes too, but 4-byte aligned so no window is needed.
@@ -55,7 +55,8 @@ enum { GEMMF_Q5_K = 5, GEMMF_IQ6_K = 7, GEMMF_Q6_K = 6, GEMMF_Q8_0 = 8,
  * so 98 + 2 window slack). */
 static inline FA3_HD int gemmf_stage_bytes(int fmt) {
     return fmt == GEMMF_Q5_K ? 176 : (fmt == GEMMF_Q6_K || fmt == GEMMF_IQ6_K) ? 212
-         : fmt == GEMMF_IQ4_K ? 144 : fmt == GEMMF_IQ3_XXS ? 100 : 68;
+         : fmt == GEMMF_IQ4_K ? 144 : fmt == GEMMF_IQ3_XXS ? 100
+         : fmt == GEMMF_IQ4_XS ? 136 : 68;
 }
 /* 64-wide K slabs per raw stage */
 static inline FA3_HD int gemmf_slabs_per_stage(int fmt) { return fmt == GEMMF_Q8_0 ? 1 : 4; }
@@ -102,6 +103,16 @@ static const int8_t gemmf_iq4k_lut[32] = {
 #define gemmf_iq4k_lut iq4k_values_dev
 #endif
 
+/* IQ4_XS 16-entry LUT (kvalues_iq4nl in quant.c): same aliasing pattern. */
+#ifdef PICOLM_FA3_EMU
+static const int8_t gemmf_iq4nl_lut[16] = {
+   -127, -104,  -83,  -65,  -49,  -35,  -22,  -10,
+      1,   13,   25,   38,   53,   69,   89,  113,
+};
+#else
+#define gemmf_iq4nl_lut kvalues_iq4nl_dev
+#endif
+
 /* IQ3_XXS tables: the 1 KiB packed 4-value grid plus the 128-entry sign-byte
  * table. The device build aliases the __device__ copies in
  * backend_gpu_dequant.cuh; the emulator has no __device__ and no dequant.cuh
@@ -129,7 +140,8 @@ picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
     constexpr int XU = BN * 8 / GEMMF_THREADS;        /* X chunks (8 values) per thread per slab */
     constexpr int WU = BM * 8 / GEMMF_THREADS;        /* W chunks per thread per slab */
     constexpr int CB = FMT == GEMMF_Q5_K ? 176 : (FMT == GEMMF_Q6_K || FMT == GEMMF_IQ6_K) ? 212
-                 : FMT == GEMMF_IQ4_K ? 144 : FMT == GEMMF_IQ3_XXS ? 100 : 68;
+                 : FMT == GEMMF_IQ4_K ? 144 : FMT == GEMMF_IQ3_XXS ? 100
+                 : FMT == GEMMF_IQ4_XS ? 136 : 68;
     constexpr int SPS = FMT == GEMMF_Q8_0 ? 1 : 4;    /* slabs per raw stage */
 
     FA3_DYN_SMEM_PTR(sm);
@@ -182,6 +194,13 @@ picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
             for (int u = tid; u < BM * 36; u += GEMMF_THREADS) {
                 const int r = u / 36, k = u - r * 36, o = tile_o0 + r;
                 if (o < O) fa3_cp4(dst0 + r * CB + k * 4, w + (size_t)o * row_bytes + (size_t)c * 144 + k * 4);
+            }
+        } else if (FMT == GEMMF_IQ4_XS) {
+            /* IQ4_XS block = 136 bytes = 34 four-byte chunks, 4-byte aligned
+             * (136 = 8*17, so row_bytes is 8-aligned whenever I % 256 == 0). */
+            for (int u = tid; u < BM * 34; u += GEMMF_THREADS) {
+                const int r = u / 34, k = u - r * 34, o = tile_o0 + r;
+                if (o < O) fa3_cp4(dst0 + r * CB + k * 4, w + (size_t)o * row_bytes + (size_t)c * 136 + k * 4);
             }
         } else if (FMT == GEMMF_IQ3_XXS) {
             /* IQ3_XXS block = 98 bytes at a 2-byte-aligned address only
@@ -402,6 +421,39 @@ picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
                     const float s2 = ((signs >> (j + 4)) & 1u) ? -1.f : 1.f;
                     v[j]     = db * (float)(int)(uint8_t)(g1 >> (8 * j)) * s1;
                     v[j + 4] = db * (float)(int)(uint8_t)(g2 >> (8 * j)) * s2;
+                }
+                for (int e = 0; e < 4; e++) o4[e] = fa3_pack2(v[2 * e], v[2 * e + 1]);
+            } else if (FMT == GEMMF_IQ4_XS) {
+                /* IQ4_XS (GGUF 23): 136-byte block per 256 values = 4 slabs of
+                 * 64. block_iq4_xs layout: d(2) scales_h(2, uint16)
+                 * scales_l[4] qs[128]. Same nibble geometry as IQ4_K -- per
+                 * 32-value sub-block, elements 0..15 are the LOW nibbles of
+                 * qs[0..15] and 16..31 the HIGH nibbles of the SAME bytes --
+                 * but a single 16-entry LUT (kvalues_iq4nl, no extra-bit table
+                 * select) and ONE 6-bit scale per sub-block assembled from
+                 * scales_l[jj/2] nibble (selected by jj parity, NOT by the
+                 * low/high value half) plus 2 bits from scales_h at bit
+                 * 2*jj: ls = sl_nib | (shw << 4), dl = d * (ls - 32).
+                 * Thread mapping identical to IQ4_K: jj = 2*sub + (c8>>2),
+                 * lo = (c8>>1)&1, bo = (c8&1)*8, two uint32 loads. */
+                const int jj = 2 * sub + (c8 >> 2);
+                const int lo = (c8 >> 1) & 1, bo = (c8 & 1) * 8;
+                const float d = fa3_f16_to_f32(gemmf_ld16(rr));
+                const uint32_t sh16 = gemmf_ld16(rr + 2);
+                const uint8_t slb = rr[4 + (jj >> 1)];
+                const uint32_t shw = (sh16 >> (2 * jj)) & 3u;
+                /* scales_l nibble selected by sub-block parity, NOT by the
+                 * low/high value half -- both halves of sub-block jj share
+                 * one 6-bit scale (unlike IQ4_K's two scales per byte). */
+                const uint32_t sc = (((jj & 1) ? (uint32_t)(slb >> 4) : (slb & 0xfu)) | (shw << 4));
+                const float dl = d * (float)((int)sc - 32);
+                const uint32_t qa = *(const uint32_t *)(rr + 8 + 16 * jj + bo);
+                const uint32_t qb = *(const uint32_t *)(rr + 8 + 16 * jj + bo + 4);
+                const uint32_t qs4[2] = { qa, qb };
+                float v[8];
+                for (int t = 0; t < 8; t++) {
+                    const uint32_t byte = (qs4[t >> 2] >> (8 * (t & 3))) & 0xFFu;
+                    v[t] = dl * (float)(int)gemmf_iq4nl_lut[(byte >> (4 * lo)) & 0xFu];
                 }
                 for (int e = 0; e < 4; e++) o4[e] = fa3_pack2(v[2 * e], v[2 * e + 1]);
             } else {

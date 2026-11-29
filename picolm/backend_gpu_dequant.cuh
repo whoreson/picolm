@@ -515,6 +515,33 @@ __device__ static inline float dequant_iq3_xxs(const void *blk, int i) {
     return db * val * (((signs >> j) & 1) ? -1.0f : 1.0f);
 }
 
+/* IQ4_XS dequant: 256 values in 136 bytes. Non-linear 4-bit with one
+ * 6-bit scale per 32-value sub-block. Ported from dequantize_row_iq4_xs()
+ * in quant.c.
+ *
+ * Layout: d (fp16, offset 0) + scales_h (uint16, offset 2, 2 bits per
+ * sub-block) + scales_l[4] (offset 4, low nibble = even sub-block, high =
+ * odd) + qs[128] (offset 8). Per sub-block jj:
+ *   ls = (scales_l[jj/2] nibble selected by jj parity) | ((scales_h >> 2*jj) & 3) << 4
+ *   dl = d * (ls - 32)
+ *   values 0..15  = dl * kvalues_iq4nl[qs[j] & 0xf]
+ *   values 16..31 = dl * kvalues_iq4nl[qs[j] >> 4]   (same 16 bytes) */
+__device__ static inline float dequant_iq4_xs(const void *blk, int i) {
+    const uint8_t *b = (const uint8_t *)blk;
+    const float d = gpu_fp16_to_fp32((uint16_t)(b[0] | ((uint16_t)b[1] << 8)));
+    const uint16_t scales_h = (uint16_t)(b[2] | ((uint16_t)b[3] << 8));
+    const uint8_t *scales_l = b + 4;
+    const uint8_t *qs = b + 8;
+    const int jj = i >> 5;
+    const int rem = i & 31;
+    const uint32_t shw = ((uint32_t)scales_h >> (2 * jj)) & 3u;
+    const uint32_t sc = (((jj & 1) ? (uint32_t)(scales_l[jj >> 1] >> 4)
+                                    : (uint32_t)(scales_l[jj >> 1] & 0xfu)) | (shw << 4));
+    const float dl = d * (float)((int)sc - 32);
+    const uint8_t q = (rem < 16) ? (qs[jj * 16 + rem] & 0xF) : (qs[jj * 16 + rem - 16] >> 4);
+    return dl * (float)kvalues_iq4nl_dev[q];
+}
+
 /* IQ4_NL dequant: 32 values in 18 bytes, same layout as Q4_0.
  * Layout: d (fp16, offset 0) + qs[16] (uint8_t, offset 2).
  * Each byte holds 2 nibbles [0..15]. Dequant via LUT:

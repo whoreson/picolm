@@ -40,6 +40,7 @@ static size_t row_bytes_of(int fmt, int I) {
     case 7: return (size_t)(I / 256) * 212;   /* IQ6_K */
     case 9: return (size_t)(I / 256) * 144;   /* IQ4_K */
     case 10: return (size_t)(I / 256) * 98;   /* IQ3_XXS */
+    case 11: return (size_t)(I / 256) * 136;  /* IQ4_XS */
     default: return (size_t)(I / 32) * 34;    /* Q8_0 */
     }
 }
@@ -74,6 +75,12 @@ static void make_weights(std::vector<uint8_t> &w, int fmt, int I, int O) {
                                   * grid values <= 62 -- all products stay fp16-safe). */
                 memcpy(blk, &d, 2);
                 b += 98; }
+            else if (fmt == 11) { /* IQ4_XS: d, scales_h (uint16), scales_l[4];
+                                  * qs stays random. All 6-bit scale fields are
+                                  * valid (biased by -32), random bytes give
+                                  * scales in [-32,31] -- dl*lut stays fp16-safe. */
+                memcpy(blk, &d, 2);                       /* d at byte 0 */
+                b += 136; }
             else { memcpy(blk, &d, 2); b += 34; }
         }
 }
@@ -85,7 +92,8 @@ static void ref_dequant(const std::vector<uint8_t> &w, int fmt, int I, int O, st
         if (fmt == 5) dequantize_row_q5_K(r, d, I); else if (fmt == 6) dequantize_row_q6_K(r, d, I);
         else if (fmt == 7) dequantize_row_iq6_k(r, d, I);
         else if (fmt == 9) dequantize_row_iq4_k(r, d, I);
-        else if (fmt == 10) dequantize_row_iq3_xxs(r, d, I); else dequantize_row_q8_0(r, d, I);
+        else if (fmt == 10) dequantize_row_iq3_xxs(r, d, I);
+        else if (fmt == 11) dequantize_row_iq4_xs(r, d, I); else dequantize_row_q8_0(r, d, I);
     }
 }
 
@@ -177,6 +185,7 @@ int main(int argc, char **argv) {
     f |= run_fmt<GEMMF_IQ6_K>(quick);
     f |= run_fmt<GEMMF_IQ4_K>(quick);
     f |= run_fmt<GEMMF_IQ3_XXS>(quick);
+    f |= run_fmt<GEMMF_IQ4_XS>(quick);
     printf(f ? "FAILED\n" : "all ok\n");
     return f;
 }

@@ -42,6 +42,7 @@ static size_t row_bytes_of(int fmt, int I) {
     case 7: return (size_t)(I / 256) * 212;   /* IQ6_K */
     case 9: return (size_t)(I / 256) * 144;   /* IQ4_K */
     case 10: return (size_t)(I / 256) * 98;   /* IQ3_XXS */
+    case 11: return (size_t)(I / 256) * 136;  /* IQ4_XS */
     default: return (size_t)(I / 32) * 34;    /* Q8_0 */
     }
 }
@@ -70,6 +71,11 @@ static void make_weights(std::vector<uint8_t> &w, int fmt, int I, int O) {
                                   * a valid grid index / scale-sign byte). */
                 memcpy(blk, &d, 2);
                 b += 98; }
+            else if (fmt == 11) { /* IQ4_XS: d at 0, uint16 scales_h, scales_l[4]
+                                  * (random bytes cover all 6-bit scale fields);
+                                  * qs stays random. */
+                memcpy(blk, &d, 2);
+                b += 136; }
             else { memcpy(blk, &d, 2); b += 34; }
         }
 }
@@ -88,7 +94,8 @@ static void check(const float *y, int ys, const std::vector<float> &x, int S, in
         if (fmt == 5) dequantize_row_q5_K(r, Wr[j].data(), I); else if (fmt == 6) dequantize_row_q6_K(r, Wr[j].data(), I);
         else if (fmt == 7) dequantize_row_iq6_k(r, Wr[j].data(), I);
         else if (fmt == 9) dequantize_row_iq4_k(r, Wr[j].data(), I);
-        else if (fmt == 10) dequantize_row_iq3_xxs(r, Wr[j].data(), I); else dequantize_row_q8_0(r, Wr[j].data(), I);
+        else if (fmt == 10) dequantize_row_iq3_xxs(r, Wr[j].data(), I);
+        else if (fmt == 11) dequantize_row_iq4_xs(r, Wr[j].data(), I); else dequantize_row_q8_0(r, Wr[j].data(), I);
         for (int k = 0; k < I; k++) Wr[j][k] = h2f(f2h(Wr[j][k]));
     }
     *worst_rel = 0; *nonfinite_total = 0;
@@ -178,8 +185,8 @@ int main(void) {
     if (prop.major < 8) { printf("needs sm_80+: skipped\n"); return 0; }
     fp16_table_init();     /* quant.c's Q6_K / Q8_0 dequantisers read d through a lookup table */
     int f = 0;
-    const int fmts[6] = {5, 6, 7, 9, 10, 8};
-    for (int i = 0; i < 6; i++) {
+    const int fmts[7] = {5, 6, 7, 9, 10, 11, 8};
+    for (int i = 0; i < 7; i++) {
         const int fmt = fmts[i];
         /* correctness: ragged shapes, then the real Qwen3.6-27B projections */
         f |= run(fmt, 100, 512, 136, "ragged");
