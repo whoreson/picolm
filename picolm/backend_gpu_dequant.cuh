@@ -515,6 +515,37 @@ __device__ static inline float dequant_iq3_xxs(const void *blk, int i) {
     return db * val * (((signs >> j) & 1) ? -1.0f : 1.0f);
 }
 
+/* IQ3_K dequant: 256 values in 110 bytes. 3-bit non-linear codes (2-bit
+ * low parts from qs + 1 high bit from qh) with per-sub-block odd-magnitude
+ * scales and per-half LUT-half select + sign. Ported from
+ * dequantize_row_iq3_k() in quant.c.
+ *
+ * Layout: d (fp16, 0) + extra (uint16, 2, LUT-half select, 2 bits per
+ * sub-block) + scales_h (uint16, 4, sign bits, 2 bits per sub-block) +
+ * scales_l[8] (6, two 4-bit magnitudes per byte) + qs[64] (14) + qh[32] (78).
+ * Per sub-block ib32: dl1/dl2 = d*(2*magnitude+1)*(sign) for values 0..15 /
+ * 16..31, shift_l = 2*(ib32&3), shift_h = ib32&7; qs chunk g = ib32>>2
+ * (bytes 0..15 = dl1 half, 16..31 = dl2 half); qh byte j is shared by all
+ * 8 sub-blocks (bit ib32 = high bit of value 32*ib32+j). */
+__device__ static inline float dequant_iq3_k(const void *blk, int i) {
+    const uint8_t *b = (const uint8_t *)blk;
+    const float d = gpu_fp16_to_fp32((uint16_t)(b[0] | ((uint16_t)b[1] << 8)));
+    const uint16_t extra = (uint16_t)(b[2] | ((uint16_t)b[3] << 8));
+    const uint16_t sh = (uint16_t)(b[4] | ((uint16_t)b[5] << 8));
+    const int ib32 = i >> 5, rem = i & 31;
+    const int lo = rem >> 4, j = rem & 15;
+    const uint8_t slb = b[6 + ib32];
+    const int shb = 2 * ib32 + lo;
+    const float dl = d * (float)((2 * (int)((lo ? (slb >> 4) : slb) & 0xFu) + 1) *
+                                 (((sh >> shb) & 1) ? -1.0f : 1.0f));
+    const int tb = (int)((extra >> shb) & 1u) * 8;
+    const int shift_l = 2 * (ib32 & 3), shift_h = ib32 & 7;
+    const uint8_t *qs = b + 14 + 32 * (ib32 >> 2) + 16 * lo;
+    const uint8_t *qh = b + 78 + 16 * lo;
+    const int idx = (int)((qs[j] >> shift_l) & 3u) | (int)(((qh[j] >> shift_h) & 1u) << 2);
+    return dl * (float)(int)iq3nl_values_dev[tb + idx];
+}
+
 /* IQ4_XS dequant: 256 values in 136 bytes. Non-linear 4-bit with one
  * 6-bit scale per 32-value sub-block. Ported from dequantize_row_iq4_xs()
  * in quant.c.

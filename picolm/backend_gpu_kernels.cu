@@ -33,6 +33,7 @@ picolm_quant_matmul(float *y, const float *x, const void *weights,
         case 141:            bytes_per_block = GPU_BLOCK_IQ6_K_SIZE; break; /* IQ6_K: 212 */
         case 139:            bytes_per_block = 144; break;   /* IQ4_K: 144 bytes per 256 */
         case 18:             bytes_per_block = 98; break;    /* IQ3_XXS: 98 bytes per 256 */
+        case 138:            bytes_per_block = 110; break;   /* IQ3_K: 110 bytes per 256 */
         case 41:             bytes_per_block = 18; break;      /* Q1_0 */
         case 42:             bytes_per_block = 34; break;      /* Q2_0 */
         case GGUF_TYPE_IQ4_NL: bytes_per_block = GPU_BLOCK_Q4_0_SIZE; break;  /* IQ4_NL: 18 */
@@ -225,6 +226,24 @@ picolm_quant_matmul(float *y, const float *x, const void *weights,
                 for (int j = 0; j < 256; j++) {
                     int i = bi * 256 + j;
                     sum += x[rs*s+i] * dequant_iq3_xxs(blk, j);
+                }
+            }
+        }
+        break;
+
+    case 138: /* GGUF_TYPE_IQ3_K -- 110 bytes per 256 values, 3-bit non-linear
+              * codes with odd-magnitude per-sub-block scales, sign bits and
+              * LUT-half select (dequant_iq3_k in backend_gpu_dequant.cuh).
+              * Per-element fallback so S==1 and f16-GEMM-declined shapes
+              * still produce correct output instead of hitting the
+              * output-zeroing default:. */
+        {
+            int n_blocks = I / 256;
+            for (int bi = gpuThreadIdx_x; bi < n_blocks; bi += gpuBlockDim_x) {
+                const void *blk = wrow + (size_t)bi * bytes_per_block;
+                for (int j = 0; j < 256; j++) {
+                    int i = bi * 256 + j;
+                    sum += x[rs*s+i] * dequant_iq3_k(blk, j);
                 }
             }
         }
@@ -7653,7 +7672,7 @@ int picolm_gpu_gemm_f16_launch(gpuStream_t stream, int fmt, float *y, const floa
 #else
     if (S < 1 || O < 8 || (O & 1)) return 0;
     if (fmt == GEMMF_Q5_K || fmt == GEMMF_Q6_K || fmt == GEMMF_IQ6_K || fmt == GEMMF_IQ4_K ||
-        fmt == GEMMF_IQ3_XXS || fmt == GEMMF_IQ4_XS) { if (I % 256) return 0; }
+        fmt == GEMMF_IQ3_XXS || fmt == GEMMF_IQ4_XS || fmt == GEMMF_IQ3_K) { if (I % 256) return 0; }
     else if (fmt == GEMMF_Q8_0) { if (I % 64) return 0; }
     else return 0;
     const int xs = x_stride > 0 ? x_stride : I, ys = y_stride > 0 ? y_stride : O;
@@ -7668,6 +7687,8 @@ int picolm_gpu_gemm_f16_launch(gpuStream_t stream, int fmt, float *y, const floa
                                        so only the base pointer needs checking */
     if (fmt == GEMMF_IQ4_XS && ((uintptr_t)w & 3)) return 0;  /* 136 = 8*17: rows 8-aligned,
                                        so only the base pointer needs checking */
+    if (fmt == GEMMF_IQ3_K && ((uintptr_t)w & 1)) return 0;   /* 110 = 2*55: rows 2-aligned only,
+                                       the kernel stages through the alignment window */
     if (fmt == GEMMF_IQ3_XXS && ((uintptr_t)w & 1)) return 0; /* 98 = 2*49: rows 2-aligned only;
                                        the Q6_K-style window handles the rest */
     int dev = 0, nsm = 0, bm = 0, bn = 0;
@@ -7680,6 +7701,7 @@ int picolm_gpu_gemm_f16_launch(gpuStream_t stream, int fmt, float *y, const floa
     if (fmt == GEMMF_IQ6_K) return gemmf_launch_fmt<GEMMF_IQ6_K>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     if (fmt == GEMMF_IQ4_K) return gemmf_launch_fmt<GEMMF_IQ4_K>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     if (fmt == GEMMF_IQ4_XS) return gemmf_launch_fmt<GEMMF_IQ4_XS>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
+    if (fmt == GEMMF_IQ3_K) return gemmf_launch_fmt<GEMMF_IQ3_K>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     if (fmt == GEMMF_IQ3_XXS) return gemmf_launch_fmt<GEMMF_IQ3_XXS>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     return gemmf_launch_fmt<GEMMF_Q8_0>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
 #endif
