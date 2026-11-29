@@ -2360,8 +2360,10 @@ int main(int argc, char **argv) {
                 if (d) snprintf(dbuf, sizeof(dbuf), "%s", d);
             }
             /* Special/control tokens decode to "" -- they are never emitted
-             * as text, so leave them empty (the grammar treats an empty token
-             * as always acceptable, which is what we want for EOS/BOS). */
+             * as text, so leave them empty. The grammar engine REJECTS empty
+             * tokens (like llama.cpp does); EOS alone is passed separately
+             * via gbnf_set_vocab() and is allowed only once the grammar is
+             * complete. */
             gbnf_vocab[i] = strdup(dbuf);
         }
         gbnf_set_vocab(&gbnf, gbnf_vocab, vsz, (int)tokenizer.eos_id);

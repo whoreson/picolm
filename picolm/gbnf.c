@@ -23,9 +23,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #define GBNF_NEG_INF (-1e30f)
-#define GBNF_MAX_REPETITIONS 1000
+#define GBNF_MAX_REPETITIONS 2000   /* llama.cpp MAX_REPETITION_THRESHOLD */
 #define GBNF_MAX_DEPTH 1000
 
 /* ------------------------------------------------------------------ */
@@ -33,6 +36,7 @@
 /* ------------------------------------------------------------------ */
 
 static void gbnf_build_class_bits(gbnf_t *g);
+static int is_end_of_sequence(const gbnf_element *e);
 
 static int prof_on(void) {
     static int on = -1;
@@ -47,36 +51,121 @@ static int prof_on(void) {
 extern double get_time_ms(void);
 static double now_ms(void) { return get_time_ms(); }
 
-/* Length and value bits of a UTF-8 lead byte. *len is always >= 1 so callers
- * make progress even on garbage. */
+/* Length and value bits of a UTF-8 lead byte, exactly as llama.cpp's
+ * decode_utf8() classifies it (lookup[b >> 4] = 1,1,1,1,1,1,1,1,0,0,0,0,2,2,3,4):
+ *   0x00-0x7F  1 byte
+ *   0x80-0xBF  *len = 0: a continuation byte cannot start a character, the
+ *              sequence is invalid (llama.cpp rejects the whole token)
+ *   0xC0-0xDF  2 bytes
+ *   0xE0-0xEF  3 bytes
+ *   0xF0-0xFF  4 bytes (llama.cpp does not special-case 0xF8-0xFF)
+ * The value mask is (1 << (7 - n_remain)) - 1, as in llama.cpp. */
 static uint32_t lead_byte(uint8_t b, int *len) {
-    if (b < 0x80)          { *len = 1; return b; }
-    if ((b & 0xE0) == 0xC0) { *len = 2; return b & 0x1Fu; }
-    if ((b & 0xF0) == 0xE0) { *len = 3; return b & 0x0Fu; }
-    if ((b & 0xF8) == 0xF0) { *len = 4; return b & 0x07u; }
-    *len = 1; return b;
+    if (b < 0x80)  { *len = 1; return b; }
+    if (b < 0xC0)  { *len = 0; return 0; }
+    if (b < 0xE0)  { *len = 2; return b & 0x1Fu; }
+    if (b < 0xF0)  { *len = 3; return b & 0x0Fu; }
+    *len = 4; return b & 0x0Fu;
 }
 
 /* ------------------------------------------------------------------ */
 /* Pushdown stack sets                                                */
 /* ------------------------------------------------------------------ */
 
-/* Add a stack unless an identical one is already present. */
-static void stacks_add(gbnf_stacks *ss, const gbnf_element *const *ptrs, int n) {
-    for (int i = 0; i < ss->n; i++) {
-        if (ss->v[i].n != n) continue;
-        if (n == 0 || memcmp(ss->v[i].ptrs, ptrs, (size_t)n * sizeof(*ptrs)) == 0)
-            return;
-    }
-    if (ss->n >= GBNF_MAX_STACKS) { ss->overflow = 1; return; }
-    if (n > GBNF_MAX_STACK_DEPTH) { ss->overflow = 1; return; }
-    gbnf_stack *d = &ss->v[ss->n];
-    if (n) memcpy(d->ptrs, ptrs, (size_t)n * sizeof(*ptrs));
-    d->n = n;
-    ss->n++;
+static int stack_warned = 0;
+
+static void stacks_warn_overflow(void) {
+    if (stack_warned) return;
+    stack_warned = 1;
+    fprintf(stderr, "gbnf: WARNING: a parse stack grew past %d entries and was dropped. "
+                    "The grammar is probably left-recursive or recurses without consuming "
+                    "input; output may be truncated.\n", GBNF_MAX_STACK_DEPTH);
 }
 
-static void stacks_clear(gbnf_stacks *ss) { ss->n = 0; ss->overflow = 0; }
+static const gbnf_element *const *stack_ptrs(const gbnf_stacks *ss, int i) {
+    return (const gbnf_element *const *)(ss->pool + ss->v[i].off);
+}
+static int stack_len(const gbnf_stacks *ss, int i) { return ss->v[i].len; }
+/* Top of stack i, or NULL for an empty (finished) stack. */
+static const gbnf_element *stack_top(const gbnf_stacks *ss, int i) {
+    return ss->v[i].len ? ss->pool[ss->v[i].off + ss->v[i].len - 1] : NULL;
+}
+
+static void stacks_clear(gbnf_stacks *ss) { ss->n = 0; ss->pool_n = 0; ss->overflow = 0; }
+
+static void stacks_free(gbnf_stacks *ss) {
+    free(ss->pool); free(ss->v);
+    memset(ss, 0, sizeof(*ss));
+}
+
+/* Deep copy; dst keeps its own buffers (grown as needed). */
+static int stacks_copy(gbnf_stacks *dst, const gbnf_stacks *src) {
+    if (dst == src) return 0;
+    if (src->pool_n > dst->pool_cap) {
+        int nc = src->pool_n;
+        const gbnf_element **np = (const gbnf_element **)realloc((void *)dst->pool, (size_t)nc * sizeof(*np));
+        if (!np) return -1;
+        dst->pool = np; dst->pool_cap = nc;
+    }
+    if (src->n > dst->cap) {
+        int nc = src->n;
+        gbnf_stack *nv = (gbnf_stack *)realloc(dst->v, (size_t)nc * sizeof(*nv));
+        if (!nv) return -1;
+        dst->v = nv; dst->cap = nc;
+    }
+    if (src->pool_n) memcpy((void *)dst->pool, (const void *)src->pool, (size_t)src->pool_n * sizeof(*src->pool));
+    if (src->n)      memcpy(dst->v, src->v, (size_t)src->n * sizeof(*src->v));
+    dst->pool_n = src->pool_n; dst->n = src->n; dst->overflow = src->overflow;
+    return 0;
+}
+
+/* Add a stack unless an identical one is already present. A stack deeper than
+ * GBNF_MAX_STACK_DEPTH (runaway recursion) is dropped with a warning; running
+ * out of memory is treated the same way. */
+static int stacks_add(gbnf_stacks *ss, const gbnf_element *const *ptrs, int n) {
+    for (int i = 0; i < ss->n; i++) {
+        if (ss->v[i].len != n) continue;
+        if (n == 0) return 0;
+        const gbnf_element *const *q = stack_ptrs(ss, i);
+        /* tops differ for almost every distinct stack: compare them first */
+        if (q[n - 1] != ptrs[n - 1]) continue;
+        if (memcmp(q, ptrs, (size_t)n * sizeof(*ptrs)) == 0) return 0;
+    }
+    if (n > GBNF_MAX_STACK_DEPTH) { ss->overflow = 1; stacks_warn_overflow(); return 0; }
+    if (ss->n >= ss->cap) {
+        int nc = ss->cap ? ss->cap * 2 : 16;
+        gbnf_stack *nv = (gbnf_stack *)realloc(ss->v, (size_t)nc * sizeof(*nv));
+        if (!nv) { ss->overflow = 1; return 0; }
+        ss->v = nv; ss->cap = nc;
+    }
+    if (ss->pool_n + n > ss->pool_cap) {
+        int nc = ss->pool_cap ? ss->pool_cap : 256;
+        while (nc < ss->pool_n + n) nc *= 2;
+        const gbnf_element **np = (const gbnf_element **)realloc((void *)ss->pool, (size_t)nc * sizeof(*np));
+        if (!np) { ss->overflow = 1; return 0; }
+        ss->pool = np; ss->pool_cap = nc;
+    }
+    if (n) memcpy((void *)(ss->pool + ss->pool_n), (const void *)ptrs, (size_t)n * sizeof(*ptrs));
+    ss->v[ss->n].off = ss->pool_n;
+    ss->v[ss->n].len = n;
+    ss->pool_n += n;
+    ss->n++;
+    return 1;
+}
+
+/* Per-thread scratch: two stack sets for the byte walk to ping-pong between,
+ * and the work list for advance_stack(). Caller-owned (no _Thread_local, which
+ * MSVC's C mode and old gcc lack); buffers persist across calls so the hot
+ * path does not allocate. */
+typedef struct {
+    gbnf_stacks a, b;
+    gbnf_stacks todo;
+    gbnf_stacks seen;   /* every stack advance_stack() has already expanded */
+} gbnf_work;
+
+static void work_free(gbnf_work *w) {
+    stacks_free(&w->a); stacks_free(&w->b); stacks_free(&w->todo); stacks_free(&w->seen);
+}
 
 /* ------------------------------------------------------------------ */
 /* Parser                                                             */
@@ -195,7 +284,7 @@ static const char *parse_char(const char *src, uint32_t *out) {
     uint8_t b = (uint8_t)*src;
     int len;
     uint32_t c = lead_byte(b, &len);
-    if (len == 1) { *out = c; return src + 1; }
+    if (len <= 1) { *out = b; return src + 1; }
     for (int i = 1; i < len; i++) {
         if (((uint8_t)src[i] & 0xC0) != 0x80) { *out = b; return src + 1; }
         c = (c << 6) | (uint32_t)((uint8_t)src[i] & 0x3F);
@@ -239,8 +328,8 @@ static int handle_repetitions(parser_t *ps, const char *rule_name,
         for (int e = 0; e < prev.n; e++)
             rule_add_elem(rule, prev.elems[e].type, prev.elems[e].value);
 
+    /* The parser guarantees max >= min (see the '{' case), as llama.cpp does. */
     uint64_t n_opt = no_max ? 1 : (max_times - min_times);
-    if (n_opt > GBNF_MAX_REPETITIONS) n_opt = GBNF_MAX_REPETITIONS;
 
     uint32_t last_rec = 0;
     int have_rec = 0;
@@ -389,8 +478,10 @@ static const char *parse_sequence(parser_t *ps, const char *src,
                 ps->err = "expecting ','";
                 return NULL;
             }
+            /* Same three checks, in the same order, as llama.cpp. */
             if (mn > GBNF_MAX_REPETITIONS) { ps->err = "repetition count too large"; return NULL; }
             if (mx != UINT64_MAX && mx > GBNF_MAX_REPETITIONS) mx = UINT64_MAX;
+            if (mx < mn) { ps->err = "incorrect number of repetitions"; return NULL; }
             if (handle_repetitions(ps, rule_name, rule, last_sym_start, mn, mx)) return NULL;
         } else {
             break;
@@ -423,6 +514,72 @@ static const char *parse_rule(parser_t *ps, const char *src) {
     else if (*pos) { ps->err = "expecting newline or end of input"; return NULL; }
 
     return parse_space(pos, 1);
+}
+
+/* ------------------------------------------------------------------ */
+/* Left recursion                                                     */
+/* ------------------------------------------------------------------ */
+
+/* Port of llama.cpp's llama_grammar_detect_left_recursion(). llama.cpp refuses
+ * left-recursive grammars at load time ("unsupported grammar, left recursion
+ * detected"). Without this check the expansion in advance_stack() never
+ * terminates on its own for `a ::= a "x" | "y"`: each round pushes one more
+ * element, so the stack just grows until it hits GBNF_MAX_STACK_DEPTH and is
+ * dropped, silently yielding a grammar that matches nothing. */
+static int lr_detect(const gbnf_t *g, int ri, uint8_t *visited, uint8_t *in_progress,
+                     uint8_t *may_be_empty, int depth) {
+    if (in_progress[ri]) return 1;
+    if (depth > GBNF_MAX_DEPTH) return 1;     /* chained absurdly deep: refuse */
+    in_progress[ri] = 1;
+
+    const gbnf_rule *rule = &g->rules[ri];
+
+    int at_start = 1;
+    for (int i = 0; i < rule->n; i++) {
+        if (is_end_of_sequence(&rule->elems[i])) {
+            if (at_start) { may_be_empty[ri] = 1; break; }
+            at_start = 1;
+        } else {
+            at_start = 0;
+        }
+    }
+
+    int recurse = 1;
+    for (int i = 0; i < rule->n; i++) {
+        const gbnf_element *e = &rule->elems[i];
+        if (e->type == GRETYPE_RULE_REF && recurse) {
+            if (lr_detect(g, (int)e->value, visited, in_progress, may_be_empty, depth + 1))
+                return 1;
+            if (!may_be_empty[e->value]) recurse = 0;
+        } else if (is_end_of_sequence(e)) {
+            recurse = 1;
+        } else {
+            recurse = 0;
+        }
+    }
+
+    in_progress[ri] = 0;
+    visited[ri] = 1;
+    return 0;
+}
+
+static int gbnf_has_left_recursion(const gbnf_t *g) {
+    int n = g->n_rules;
+    uint8_t *buf = (uint8_t *)calloc((size_t)n * 3, 1);
+    if (!buf) return 0;
+    uint8_t *visited = buf, *in_progress = buf + n, *may_be_empty = buf + 2 * (size_t)n;
+    int bad = 0;
+    for (int i = 0; i < n && !bad; i++) {
+        if (visited[i]) continue;
+        if (lr_detect(g, i, visited, in_progress, may_be_empty, 0)) {
+            const char *nm = "?";
+            for (int k = 0; k < g->n_names; k++) if (g->name_ids[k] == i) { nm = g->names[k]; break; }
+            fprintf(stderr, "gbnf: unsupported grammar, left recursion detected for nonterminal '%s'\n", nm);
+            bad = 1;
+        }
+    }
+    free(buf);
+    return bad;
 }
 
 int gbnf_parse(gbnf_t *g, const char *text, const char *root_name) {
@@ -483,6 +640,11 @@ int gbnf_parse(gbnf_t *g, const char *text, const char *root_name) {
         gbnf_free(g);
         return -1;
     }
+    if (gbnf_has_left_recursion(g)) {
+        gbnf_free(g);
+        return -1;
+    }
+    g->root_id = (int)root_id;
     return (int)root_id;
 }
 
@@ -499,17 +661,21 @@ int gbnf_parse(gbnf_t *g, const char *text, const char *root_name) {
 static void gbnf_build_class_bits(gbnf_t *g) {
     for (int r = 0; r < g->n_rules; r++) {
         gbnf_rule *rule = &g->rules[r];
-        for (int i = 0; i < rule->n; i++) {
+        int i = 0;
+        while (i < rule->n) {
             gbnf_element *e = &rule->elems[i];
             if (!(e->type == GRETYPE_CHAR || e->type == GRETYPE_CHAR_NOT ||
-                  e->type == GRETYPE_CHAR_ANY))
+                  e->type == GRETYPE_CHAR_ANY)) {
+                i++;
                 continue;
-            /* Only the first element of a class carries the bitmap; the rest
-             * are CHAR_ALT / CHAR_RNG_UPPER continuations. */
-            if (i > 0) {
-                uint8_t pt = rule->elems[i - 1].type;
-                if (pt == GRETYPE_CHAR_ALT || pt == GRETYPE_CHAR_RNG_UPPER) continue;
             }
+            /* e starts a class (or a single literal char, which is a class of
+             * one). Consume the whole class, then continue AFTER it. The old
+             * code decided "is this a head?" by looking at the previous
+             * element, which misclassified a literal or class that directly
+             * follows a range ([a-z] "x"): its predecessor is a
+             * CHAR_RNG_UPPER, so it never got a bitmap. Correct, but it
+             * silently took the slow path. */
             e->is_class_head = 1;
             memset(e->bits, 0, sizeof(e->bits));
             e->has_high = 0;
@@ -538,6 +704,7 @@ static void gbnf_build_class_bits(gbnf_t *g) {
                 if (p->type != GRETYPE_CHAR_ALT) break;
             }
             e->class_len = (uint16_t)clen;
+            i += clen;
         }
     }
 }
@@ -585,59 +752,67 @@ static int match_char(const gbnf_element *pos, uint32_t chr, const gbnf_element 
 
 /* Expand rule references until every stack ends on a terminal, pushing the
  * remainder of each sequence under the expansion. The only place that grows
- * the stack; dedup stops ambiguous grammars exploding. */
+ * the stack; dedup stops ambiguous grammars exploding. `todo` is scratch. */
 static void advance_stack(const gbnf_rule *rules, const gbnf_element *const *stack, int n,
-                          gbnf_stacks *out) {
-    gbnf_stacks todo;
-    stacks_clear(&todo);
-    stacks_add(&todo, stack, n);
+                          gbnf_stacks *out, gbnf_work *w) {
+    gbnf_stacks *todo = &w->todo, *seen = &w->seen;
+    const gbnf_element *cur[GBNF_MAX_STACK_DEPTH + 2];
+    const gbnf_element *ns[GBNF_MAX_STACK_DEPTH + 2];
 
-    while (todo.n > 0) {
-        todo.n--;
-        gbnf_stack cur = todo.v[todo.n];
+    stacks_clear(todo);
+    stacks_clear(seen);
+    stacks_add(todo, stack, n);
 
-        if (cur.n == 0) { stacks_add(out, NULL, 0); continue; }
+    while (todo->n > 0) {
+        /* pop the last stack (LIFO), copying it out because stacks_add() below
+         * may move the pool */
+        todo->n--;
+        int cn = todo->v[todo->n].len;
+        if (cn) memcpy(cur, todo->pool + todo->v[todo->n].off, (size_t)cn * sizeof(*cur));
+        todo->pool_n = todo->v[todo->n].off;
 
-        const gbnf_element *top = cur.ptrs[cur.n - 1];
+        /* llama.cpp keeps a `seen` set of every stack it has expanded. Without\n         * it a cycle that does not grow the stack (reachable through nullable\n         * rules, e.g. root ::= a b, a ::= \"x\"?, b ::= root | ...) is expanded\n         * forever. Dedup against the pending list alone is not enough: popped\n         * stacks are forgotten. */
+        if (!stacks_add(seen, cur, cn)) continue;
+
+        if (cn == 0) { stacks_add(out, NULL, 0); continue; }
+
+        const gbnf_element *top = cur[cn - 1];
         if (top->type == GRETYPE_RULE_REF) {
             const gbnf_rule *sub = &rules[top->value];
-            const gbnf_element *base[GBNF_MAX_STACK_DEPTH];
-            int base_n = cur.n - 1;
-            for (int i = 0; i < base_n; i++) base[i] = cur.ptrs[i];
+            int base_n = cn - 1;
 
             for (int alt = 0; alt < sub->n; ) {
                 const gbnf_element *subpos = &sub->elems[alt];
-                const gbnf_element *ns[GBNF_MAX_STACK_DEPTH];
-                int nn = 0;
-                for (int i = 0; i < base_n; i++) ns[nn++] = base[i];
+                int nn = base_n;
+                if (base_n) memcpy(ns, cur, (size_t)base_n * sizeof(*ns));
                 if (!is_end_of_sequence(top + 1)) ns[nn++] = top + 1;
                 if (!is_end_of_sequence(subpos)) ns[nn++] = subpos;
-                stacks_add(&todo, ns, nn);
+                stacks_add(todo, ns, nn);
 
                 while (!is_end_of_sequence(subpos)) subpos++;
                 if (subpos->type == GRETYPE_ALT) alt = (int)(subpos - sub->elems) + 1;
                 else break;
             }
         } else {
-            stacks_add(out, cur.ptrs, cur.n);
+            stacks_add(out, cur, cn);
         }
     }
 }
 
 /* Feed one code point to one stack, producing any resulting stacks. */
 static void accept_chr(const gbnf_rule *rules, const gbnf_element *const *stack, int n,
-                       uint32_t chr, gbnf_stacks *out) {
+                       uint32_t chr, gbnf_stacks *out, gbnf_work *w) {
     if (n == 0) return;
     const gbnf_element *top = stack[n - 1];
     if (!is_char_element(top)) return;
 
     const gbnf_element *next = NULL;
     if (match_char(top, chr, &next)) {
-        const gbnf_element *ns[GBNF_MAX_STACK_DEPTH];
+        const gbnf_element *ns[GBNF_MAX_STACK_DEPTH + 2];
         int nn = 0;
         for (int i = 0; i < n - 1; i++) ns[nn++] = stack[i];
         if (!is_end_of_sequence(next)) ns[nn++] = next;
-        advance_stack(rules, ns, nn, out);
+        advance_stack(rules, ns, nn, out, w);
     }
 }
 
@@ -670,18 +845,16 @@ static void accept_chr(const gbnf_rule *rules, const gbnf_element *const *stack,
 static int match_partial_char_range(const gbnf_element *pos, uint32_t low, uint32_t high) {
     int positive = (pos->type == GRETYPE_CHAR || pos->type == GRETYPE_CHAR_ANY);
 
-    if (pos->is_class_head) {
-        /* Bitmap-based char class: check if any bit in [low, high] is set.
-         * The bitmap only covers 0-255, so if low > 255 there is no overlap
-         * (a bitmap class can never match above-U+00FF characters). */
-        if (low > 255) return !positive;
-        uint32_t hi = high > 255 ? 255 : high;
-        for (uint32_t c = low; c <= hi; c++) {
-            if ((pos->bits[c >> 3] >> (c & 7)) & 1) return positive;
-        }
-        return !positive;
-    }
-
+    /* Deliberately NOT using the 0..255 bitmap here. A partial sequence is by
+     * definition a lead byte of a MULTI-byte character, i.e. it can only
+     * complete to a code point >= 0x80 and usually > 0xFF; the bitmap says
+     * nothing about those. The old shortcut returned !positive whenever
+     * low > 255, which (a) rejected every partial prefix of a character the
+     * class does list (a-class containing U+0151 refused the lone lead byte
+     * 0xC5, so o-double-acute could never be generated) and (b) accepted every
+     * partial prefix for a negated class, even when the completed character
+     * (an em dash, say) is exactly what the class forbids. Partial checks are
+     * rare, so the plain element walk is fine. */
     /* Walk the element list (char, range, alt, ...) */
     int found = 0;
     for (;;) {
@@ -708,8 +881,8 @@ static int walk_bytes(const gbnf_rule *rules,
                       const uint8_t *bytes, int n_bytes,
                       gbnf_utf8 *partial,
                       gbnf_stacks *commit_stacks,
-                      gbnf_stacks scratch[2]) {
-    gbnf_stacks *cur = &scratch[0], *nxt = &scratch[1];
+                      gbnf_work *w) {
+    gbnf_stacks *cur = &w->a, *nxt = &w->b;
     stacks_clear(cur);
     stacks_add(cur, stack, n);
 
@@ -731,6 +904,7 @@ static int walk_bytes(const gbnf_rule *rules,
         } else {
             uint8_t b = bytes[i];
             chr = lead_byte(b, &need);
+            if (need == 0) { p.n_remain = -1; break; }   /* stray continuation byte */
             if (need == 1) i += 1;
             else if (i + need > n_bytes) {
                 /* ends mid-character: remember the prefix and stop */
@@ -761,7 +935,7 @@ static int walk_bytes(const gbnf_rule *rules,
 
         stacks_clear(nxt);
         for (int s = 0; s < cur->n; s++)
-            accept_chr(rules, cur->v[s].ptrs, cur->v[s].n, chr, nxt);
+            accept_chr(rules, stack_ptrs(cur, s), stack_len(cur, s), chr, nxt, w);
         gbnf_stacks *t = cur; cur = nxt; nxt = t;
     }
 
@@ -772,6 +946,11 @@ static int walk_bytes(const gbnf_rule *rules,
      * Without this, a token like " \xf0\x9f" (space + 2 bytes of emoji)
      * would be accepted because the space matches and the trailing
      * partial bytes are never checked against the grammar. */
+    if (ok && p.n_remain == 1 && p.value < 2) {
+        /* 0xC0/0xC1 lead: would complete to a 7-bit character (overlong).
+         * llama.cpp: "7-bit char split across 2 bytes (overlong)". */
+        ok = 0;
+    }
     if (ok && p.n_remain > 0) {
         /* Compute [low, high]: the range of codepoints this partial
          * UTF-8 sequence could complete to. */
@@ -788,7 +967,7 @@ static int walk_bytes(const gbnf_rule *rules,
          * some codepoint in [low, high]. */
         int any_ok = 0;
         for (int s = 0; s < (int)cur->n && !any_ok; s++) {
-            const gbnf_element *top = cur->v[s].n > 0 ? cur->v[s].ptrs[cur->v[s].n - 1] : NULL;
+            const gbnf_element *top = stack_top(cur, s);
             if (!top) continue;
             if (is_char_element(top)) {
                 if (match_partial_char_range(top, low, high))
@@ -799,7 +978,7 @@ static int walk_bytes(const gbnf_rule *rules,
     }
 
     *partial = p;
-    if (ok && commit_stacks) *commit_stacks = *cur;
+    if (ok && commit_stacks && stacks_copy(commit_stacks, cur) < 0) ok = 0;
     return ok;
 }
 
@@ -818,35 +997,41 @@ static void build_first_byte_filter(gbnf_t *g) {
 
     for (int b = 0; b < 0x80; b++) {
         for (int s = 0; s < g->stacks.n; s++) {
-            if (g->stacks.v[s].n == 0) continue;
-            const gbnf_element *top = g->stacks.v[s].ptrs[g->stacks.v[s].n - 1];
-            if (!is_char_element(top)) continue;
+            const gbnf_element *top = stack_top(&g->stacks, s);
+            if (!top || !is_char_element(top)) continue;
             const gbnf_element *next = NULL;
             if (match_char(top, (uint32_t)b, &next)) { g->first_ok[b] = 1; break; }
         }
     }
     int any = 0;
-    for (int s = 0; s < g->stacks.n; s++)
-        if (g->stacks.v[s].n > 0 &&
-            is_char_element(g->stacks.v[s].ptrs[g->stacks.v[s].n - 1])) any = 1;
+    for (int s = 0; s < g->stacks.n; s++) {
+        const gbnf_element *top = stack_top(&g->stacks, s);
+        if (top && is_char_element(top)) any = 1;
+    }
     for (int b = 0xC0; b < 0x100; b++) g->first_partial[b] = (uint8_t)any;
 }
 
-static int token_accepted_now(const gbnf_t *g, int i) {
+static int token_accepted_now(const gbnf_t *g, int i, gbnf_work *w) {
     const uint8_t *bytes = g->token_bytes[i];
     if (!bytes) return 0;
     int n = g->token_len[i];
-    if (n == 0) return 1;               /* consumes nothing */
+    /* A token with no text (BOS, PAD, <unk>, chat-control tokens that decode
+     * to "", out-of-tokenizer-range ids) must be REJECTED, as llama.cpp does
+     * (`piece.empty() || piece[0] == 0` -> -INFINITY). Accepting them "because
+     * they consume nothing" let the model emit invisible special tokens at any
+     * point, and an empty token never advances the grammar so it can loop
+     * forever. EOS is the one exception and is handled in gbnf_apply(),
+     * gated on the grammar being complete. */
+    if (n == 0) return 0;
 
     uint8_t b0 = bytes[0];
     if (b0 < 0x80) { if (!g->first_ok[b0]) return 0; }
     else if (!g->first_partial[b0]) return 0;
 
-    gbnf_stacks scratch[2];
     for (int s = 0; s < g->stacks.n; s++) {
         gbnf_utf8 partial = g->partial_utf8;
-        if (walk_bytes(g->rules, g->stacks.v[s].ptrs, g->stacks.v[s].n,
-                       bytes, n, &partial, NULL, scratch))
+        if (walk_bytes(g->rules, stack_ptrs(&g->stacks, s), stack_len(&g->stacks, s),
+                       bytes, n, &partial, NULL, w))
             return 1;
     }
     return 0;
@@ -859,9 +1044,11 @@ static uint64_t gbnf_state_sig(const gbnf_t *g) {
     h ^= ((uint64_t)g->partial_utf8.value << 8) ^ (uint64_t)(g->partial_utf8.n_remain + 2);
     h *= 1099511628211ull;
     for (int s = 0; s < g->stacks.n; s++) {
-        h ^= (uint64_t)g->stacks.v[s].n; h *= 1099511628211ull;
-        for (int q = 0; q < g->stacks.v[s].n; q++) {
-            h ^= (uint64_t)(uintptr_t)g->stacks.v[s].ptrs[q];
+        const gbnf_element *const *q = stack_ptrs(&g->stacks, s);
+        int len = stack_len(&g->stacks, s);
+        h ^= (uint64_t)len; h *= 1099511628211ull;
+        for (int k = 0; k < len; k++) {
+            h ^= (uint64_t)(uintptr_t)q[k];
             h *= 1099511628211ull;
         }
     }
@@ -893,6 +1080,16 @@ void gbnf_refresh_cache(gbnf_t *g, int n_threads) {
     build_first_byte_filter(g);
     double t1 = prof ? now_ms() : 0.0;
 
+    /* One scratch set per OpenMP thread; its buffers grow on first use and are
+     * then reused for the whole sweep. */
+    int nthr = 1;
+#ifdef _OPENMP
+    nthr = omp_get_max_threads();
+    if (nthr < 1) nthr = 1;
+#endif
+    gbnf_work *works = (gbnf_work *)calloc((size_t)nthr, sizeof(gbnf_work));
+    if (!works) return;
+
     /* MSVC's OpenMP requires the loop variable to be declared outside the
      * for and rejects the C99 form (`for (int i = ...)`) with C3015. The rest
      * of the tree writes these loops the same way -- see the DOTPROD gemv
@@ -901,12 +1098,19 @@ void gbnf_refresh_cache(gbnf_t *g, int n_threads) {
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static)
 #endif
-    for (i = 0; i < vs; i++)
-        g->accept_cache[i] = (uint8_t)token_accepted_now(g, i);
+    for (i = 0; i < vs; i++) {
+        int tid = 0;
+#ifdef _OPENMP
+        tid = omp_get_thread_num();
+#endif
+        g->accept_cache[i] = (uint8_t)token_accepted_now(g, i, &works[tid]);
+    }
+    for (int t = 0; t < nthr; t++) work_free(&works[t]);
+    free(works);
 
     if (prof) {
         int acc = 0;
-        for (int i = 0; i < vs; i++) acc += g->accept_cache[i];
+        for (int k = 0; k < vs; k++) acc += g->accept_cache[k];
         fprintf(stderr, "[GBNF] state MISS %016llx filter=%.2fms walks=%.2fms accepted=%d/%d\n",
                 (unsigned long long)sig, t1 - t0, now_ms() - t1, acc, vs);
     }
@@ -921,7 +1125,7 @@ void gbnf_refresh_cache(gbnf_t *g, int n_threads) {
     }
     if (!g->state_cache[slot]) {
         g->state_cache[slot] = (uint8_t *)malloc((size_t)vs);
-        if (!g->state_cache[slot]) return;
+        if (!g->state_cache[slot]) { g->state_sig[slot] = 0; return; }
     }
     memcpy(g->state_cache[slot], g->accept_cache, (size_t)vs);
     g->state_sig[slot] = sig;
@@ -932,13 +1136,29 @@ void gbnf_refresh_cache(gbnf_t *g, int n_threads) {
 /* ------------------------------------------------------------------ */
 
 int gbnf_start(gbnf_t *g) {
-    uint32_t root = 0;
-    for (int k = 0; k < g->n_names; k++)
-        if (strcmp(g->names[k], "root") == 0) { root = (uint32_t)g->name_ids[k]; break; }
+    /* The start rule is whatever gbnf_parse() was told (root_name), not
+     * necessarily one literally called "root". */
+    uint32_t root = (uint32_t)g->root_id;
 
-    const gbnf_element *start = g->rules[root].elems;
+    /* One initial stack PER ALTERNATIVE of the start rule, as llama.cpp does.
+     * Seeding only rules[root].elems (the first alternative) made
+     * `root ::= "a" | "b"` start out accepting only "a". An empty alternative
+     * contributes an empty (already complete) stack. */
+    const gbnf_rule *rr = &g->rules[root];
+    gbnf_work sw;
+    memset(&sw, 0, sizeof(sw));
     stacks_clear(&g->stacks);
-    advance_stack(g->rules, &start, 1, &g->stacks);
+    for (int alt = 0; alt < rr->n; ) {
+        const gbnf_element *pos = &rr->elems[alt];
+        const gbnf_element *init[1];
+        int ni = 0;
+        if (!is_end_of_sequence(pos)) init[ni++] = pos;
+        advance_stack(g->rules, init, ni, &g->stacks, &sw);
+        while (!is_end_of_sequence(pos)) pos++;
+        if (pos->type == GRETYPE_ALT) alt = (int)(pos - rr->elems) + 1;
+        else break;
+    }
+    work_free(&sw);
     g->partial_utf8.value = 0;
     g->partial_utf8.n_remain = 0;
     g->started = 0;
@@ -1000,7 +1220,7 @@ void gbnf_apply(const gbnf_t *g, float *logits, int vocab_size) {
      * property of the state, not of a token. */
     int complete = 0;
     for (int s = 0; s < g->stacks.n; s++)
-        if (g->stacks.v[s].n == 0) { complete = 1; break; }
+        if (stack_len(&g->stacks, s) == 0) { complete = 1; break; }
 
     int i;
 #ifdef _OPENMP
@@ -1023,24 +1243,28 @@ void gbnf_accept_token(gbnf_t *g, int token) {
     if (!bytes || n == 0) return;
 
     /* Commit: walk each live stack and adopt the union of the survivors. */
-    gbnf_stacks acc;
-    gbnf_stacks scratch[2];
-    stacks_clear(&acc);
+    gbnf_stacks acc, out;
+    gbnf_work w;
+    memset(&acc, 0, sizeof(acc));
+    memset(&out, 0, sizeof(out));
+    memset(&w, 0, sizeof(w));
     gbnf_utf8 result_partial = g->partial_utf8;
 
     for (int s = 0; s < g->stacks.n; s++) {
         gbnf_utf8 partial = g->partial_utf8;
-        gbnf_stacks out;
         stacks_clear(&out);
-        if (walk_bytes(g->rules, g->stacks.v[s].ptrs, g->stacks.v[s].n,
-                       bytes, n, &partial, &out, scratch)) {
+        if (walk_bytes(g->rules, stack_ptrs(&g->stacks, s), stack_len(&g->stacks, s),
+                       bytes, n, &partial, &out, &w)) {
             for (int k = 0; k < out.n; k++)
-                stacks_add(&acc, out.v[k].ptrs, out.v[k].n);
+                stacks_add(&acc, stack_ptrs(&out, k), stack_len(&out, k));
             result_partial = partial;   /* all survivors agree on this */
         }
     }
 
-    g->stacks = acc;
+    stacks_free(&g->stacks);
+    g->stacks = acc;            /* take ownership of acc's buffers */
+    stacks_free(&out);
+    work_free(&w);
     g->partial_utf8 = result_partial;
     g->started = 1;
     gbnf_refresh_cache(g, 0);
@@ -1058,7 +1282,7 @@ int gbnf_is_complete(const gbnf_t *g) {
      * root ::= a (b)*, after "a" one stack is empty while others can still
      * take "b". Returning 1 there ended generation after one token. */
     for (int s = 0; s < g->stacks.n; s++)
-        if (g->stacks.v[s].n != 0) return 0;
+        if (stack_len(&g->stacks, s) != 0) return 0;
     return 1;
 }
 
@@ -1076,5 +1300,6 @@ void gbnf_free(gbnf_t *g) {
     free(g->token_len);
     free(g->accept_cache);
     for (int i = 0; i < GBNF_STATE_CACHE_SLOTS; i++) free(g->state_cache[i]);
+    stacks_free(&g->stacks);
     memset(g, 0, sizeof(*g));
 }

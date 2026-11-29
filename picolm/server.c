@@ -16,7 +16,7 @@
 #include "tensor.h"
 #include "tokenizer.h"
 #include "sampler.h"
-#include "grammar.h"
+#include "gbnf.h"
 #include "cJSON.h"
 #include "qwen_tokenize.h"
 #ifdef PICOLM_VIZ
@@ -3251,6 +3251,69 @@ static void kv_cache_mismatch_debug(const int *ptokens, int cache_start, int min
     }
 }
 
+/* ------------------------------------------------------------- */
+/* Per-request GBNF grammar context                                   */
+/* ------------------------------------------------------------- */
+
+typedef struct {
+    gbnf_t   g;
+    char   **vocab;   /* per-token decoded strings, owned by us */
+    int      vocab_size;
+    int      active;
+} server_gbnf_t;
+
+static void server_gbnf_init(server_gbnf_t *sg, const char *grammar_str,
+                              const char *grammar_root) {
+    memset(sg, 0, sizeof(*sg));
+    if (!grammar_str || grammar_str[0] == '\0') return;
+
+    int root_id = gbnf_parse(&sg->g, grammar_str, grammar_root);
+    if (root_id < 0) return;
+
+    int vsz = srv.model.config.vocab_size;
+    sg->vocab = (char **)calloc((size_t)vsz, sizeof(char *));
+    if (!sg->vocab) return;
+    sg->vocab_size = vsz;
+
+    char dbuf[512];
+    for (int i = 0; i < vsz; i++) {
+        dbuf[0] = '\0';
+        if (srv.use_qwen_tok) {
+            qwen_tokenize_decode2(&srv.qwen_enc, i, dbuf, (int)sizeof(dbuf), 0);
+        } else if (srv.tokenizer.vocab && i < srv.tokenizer.vocab_size) {
+            const char *d = tokenizer_decode(&srv.tokenizer, -1, i);
+            if (d) snprintf(dbuf, sizeof(dbuf), "%s", d);
+        }
+        sg->vocab[i] = strdup(dbuf);
+    }
+    gbnf_set_vocab(&sg->g, sg->vocab, vsz, (int)srv.tokenizer.eos_id);
+    (void)gbnf_start(&sg->g);
+    sg->active = 1;
+}
+
+static void server_gbnf_apply(server_gbnf_t *sg, float *logits) {
+    if (sg->active) gbnf_apply(&sg->g, logits, sg->vocab_size);
+}
+
+static void server_gbnf_accept(server_gbnf_t *sg, int token) {
+    if (sg->active) gbnf_accept_token(&sg->g, token);
+}
+
+static int server_gbnf_done(server_gbnf_t *sg) {
+    return sg->active && gbnf_is_complete(&sg->g);
+}
+
+static void server_gbnf_free(server_gbnf_t *sg) {
+    if (sg->active) {
+        gbnf_free(&sg->g);
+        if (sg->vocab) {
+            for (int i = 0; i < sg->vocab_size; i++) free(sg->vocab[i]);
+            free(sg->vocab);
+        }
+    }
+    memset(sg, 0, sizeof(*sg));
+}
+
 /* ---- Endpoint: POST /v1/completions and /v1/chat/completions ---- */
 
 static void handle_completion(SOCKET sock, const char *request_body, int is_chat) {
@@ -3360,6 +3423,16 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
 
     if ((item = cJSON_GetObjectItem(req, "model")) && cJSON_IsString(item))
         model_name = strdup(item->valuestring);
+
+    /* Grammar constraint */
+    char *grammar_str = NULL;
+    char *grammar_root = NULL;
+    if ((item = cJSON_GetObjectItem(req, "grammar")) && cJSON_IsString(item))
+        grammar_str = strdup(item->valuestring);
+    if ((item = cJSON_GetObjectItem(req, "grammar_root")) && cJSON_IsString(item))
+        grammar_root = strdup(item->valuestring);
+    server_gbnf_t sg = {0};
+
     cJSON_Delete(req);
     fprintf(stderr, "[server] %.1fms: params parsed (stream=%d, max_tok=%d, n=%d)\n", get_time_ms() - t0, do_stream, max_tokens, n_choices);
 
@@ -3390,6 +3463,14 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
         n_prompt = 1;
     }
 
+    /* Init grammar after tokenization (need vocab + eos_id) */
+    if (grammar_str) {
+        server_gbnf_init(&sg, grammar_str, grammar_root);
+        if (sg.active)
+            fprintf(stderr, "[server] %.1fms: GBNF grammar loaded (%d rules, %d start states)\n",
+                    get_time_ms() - t0, sg.g.n_rules, sg.g.stacks.n);
+    }
+
     /* Reject if prompt exceeds context size */
     if (n_prompt > model->config.max_seq_len) {
         fprintf(stderr, "[server] ERROR: prompt too large: %d tokens exceeds context size %d, rejecting\n",
@@ -3401,6 +3482,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
         http_send(sock, 413, "application/json", errmsg);
         free(ptokens); free(model_name); free((void *)(uintptr_t)prompt);
         stop_matcher_free(&sm);
+        server_gbnf_free(&sg);
         return;
     }
 
@@ -3524,6 +3606,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
             /* Client disconnected during prefill */
             fprintf(stderr, "[server] prefill cancelled at token %d/%d\n", n_processed, n_prompt);
             stop_matcher_free(&sm);
+            server_gbnf_free(&sg);
             free(chat_prompt); free(raw_prompt_copy); free(model_name); free(ptokens);
             return;
         }
@@ -3568,7 +3651,9 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
         for (int pos = n_prompt; pos < n_prompt + max_tokens && logits; pos++) {
             if (!client_alive(sock)) break;
 
+            server_gbnf_apply(&sg, logits);
             int next = sampler_sample(&sampler, logits, model->config.vocab_size);
+            server_gbnf_accept(&sg, next);
             debug_print_token(next);
             static char qwen_buf[64];
             const char *piece;
@@ -3648,7 +3733,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
             /* Rolling checkpoint: time-based, independent of token interval */
             checkpoint_rolling_update(n_prompt + gen_count - 1);
 
-            if (stopped || next == (int)tokenizer->eos_id) break;
+            if (stopped || next == (int)tokenizer->eos_id || server_gbnf_done(&sg)) break;
             token = next;
             logits = server_model_forward(model, token, pos);
             gen_written++;                      /* see KV_WRITTEN above */
@@ -3810,6 +3895,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
                 fprintf(stderr, "[server] prefill cancelled at token %d/%d\n", n_processed_ns, n_prompt);
                 free(chat_prompt); free(raw_prompt_copy); free(model_name); free(ptokens);
                 stop_matcher_free(&sm);
+                server_gbnf_free(&sg);
                 return;
             }
 
@@ -3836,7 +3922,9 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
                     break;
                 }
 
+                server_gbnf_apply(&sg, logits_ns);
                 int next = sampler_sample(&sampler, logits_ns, model->config.vocab_size);
+                server_gbnf_accept(&sg, next);
                 debug_print_token(next);
                 if (gen_count < max_pt - n_prompt) ptokens[n_prompt + gen_count] = next;
                 static char qwen_buf2[64];
@@ -3870,6 +3958,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
                 if (strcmp(finish_reason, "stop") == 0) break;
 
                 if (next == (int)tokenizer->eos_id) { finish_reason = "stop"; break; }
+                if (server_gbnf_done(&sg)) { finish_reason = "stop"; break; }
                 if (gen_count >= max_tokens) { finish_reason = "length"; break; }
                 token = next;
                 gen_count_ns++;
@@ -3963,6 +4052,9 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
     free(model_name);
     free(ptokens);
     stop_matcher_free(&sm);
+    server_gbnf_free(&sg);
+    free(grammar_str);
+    free(grammar_root);
 
     /* Deactivate benchmark callback */
     g_sbench_active = 0;
@@ -4068,6 +4160,14 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
     if ((item = cJSON_GetObjectItem(req, "model")) && cJSON_IsString(item))
         model_name = strdup(item->valuestring);
 
+    /* Grammar constraint */
+    char *llama_grammar_str = NULL;
+    char *llama_grammar_root = NULL;
+    if ((item = cJSON_GetObjectItem(req, "grammar")) && cJSON_IsString(item))
+        llama_grammar_str = strdup(item->valuestring);
+    if ((item = cJSON_GetObjectItem(req, "grammar_root")) && cJSON_IsString(item))
+        llama_grammar_root = strdup(item->valuestring);
+
     stop_matcher_t sm;
     cJSON *stop_item = cJSON_GetObjectItem(req, "stop");
     stop_matcher_init(&sm, stop_item);
@@ -4130,6 +4230,15 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
     }
     fprintf(stderr, "[server] %.1fms: tokenized %d tokens (%.1fms)\n", get_time_ms() - t0, n_prompt, get_time_ms() - t_tok);
 
+    /* Init grammar after tokenization */
+    server_gbnf_t sg_llama = {0};
+    if (llama_grammar_str) {
+        server_gbnf_init(&sg_llama, llama_grammar_str, llama_grammar_root);
+        if (sg_llama.active)
+            fprintf(stderr, "[server] %.1fms: GBNF grammar loaded (%d rules, %d start states)\n",
+                    get_time_ms() - t0, sg_llama.g.n_rules, sg_llama.g.stacks.n);
+    }
+
     /* Reject if prompt exceeds context size */
     if (n_prompt > model->config.max_seq_len) {
         fprintf(stderr, "[server] ERROR: prompt too large: %d tokens exceeds context size %d, rejecting\n",
@@ -4141,6 +4250,7 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
         http_send(sock, 413, "application/json", errmsg);
         free(ptokens); free(model_name); free((void *)(uintptr_t)prompt);
         stop_matcher_free(&sm);
+        server_gbnf_free(&sg_llama);
         return;
     }
 
@@ -4306,6 +4416,7 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
             fprintf(stderr, "[server] prefill cancelled at token %d/%d\n", n_processed, n_prompt);
             free(model_name); free((void *)(uintptr_t)prompt); free(ptokens);
             stop_matcher_free(&sm);
+            server_gbnf_free(&sg_llama);
             return;
         }
 
@@ -4335,7 +4446,9 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
                 break;
             }
 
+            server_gbnf_apply(&sg_llama, logits);
             int next = sampler_sample(&sampler, logits, model->config.vocab_size);
+            server_gbnf_accept(&sg_llama, next);
             debug_print_token(next);
             if (gen_tok_count < n_predict + 1) gen_tok_buf[gen_tok_count++] = next;
             static char qwen_buf3[64];
@@ -4375,7 +4488,7 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
                 cJSON_AddItemToObject(resp, "tokens", tok_arr);
             }
 
-            if (stopped || next == (int)tokenizer->eos_id) {
+            if (stopped || next == (int)tokenizer->eos_id || server_gbnf_done(&sg_llama)) {
                 if (!stopped) stop_type = "eos";
                 cJSON_AddBoolToObject(resp, "stop", 1);
                 { char *rj = cJSON_PrintUnformatted(resp); sse_send(sock, rj, NULL); free(rj); }
@@ -4533,6 +4646,7 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
             free(gen_token_ids);
             free(model_name); free((void *)(uintptr_t)prompt); free(token_prompt); free(ptokens);
             stop_matcher_free(&sm);
+            server_gbnf_free(&sg_llama);
             return;
         }
 
@@ -4562,7 +4676,9 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
                 break;
             }
 
+            server_gbnf_apply(&sg_llama, logits_ns2);
             int next = sampler_sample(&sampler, logits_ns2, model->config.vocab_size);
+            server_gbnf_accept(&sg_llama, next);
             debug_print_token(next);
             static char qwen_buf4[64];
             const char *piece;
@@ -4602,6 +4718,7 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
                 stop_type = "eos";
                 break;
             }
+            if (server_gbnf_done(&sg_llama)) { stop_type = "stop"; break; }
             if (gen_count >= n_predict) { stop_type = "limit"; break; }
             token = next;
             logits_ns2 = server_model_forward(model, token, pos);
@@ -4686,6 +4803,9 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
     free(model_name);
     free(ptokens);
     stop_matcher_free(&sm);
+    server_gbnf_free(&sg_llama);
+    free(llama_grammar_str);
+    free(llama_grammar_root);
 
     /* Deactivate benchmark callback */
     g_sbench_active = 0;

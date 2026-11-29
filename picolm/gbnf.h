@@ -75,30 +75,37 @@ typedef struct {
     gbnf_utf8 partial; /* partial UTF-8 state after this token */
 } gbnf_candidate;
 
-/* Pushdown stacks, arena-backed.
+/* Pushdown stacks.
  *
  * The matcher is run once per vocabulary entry per generated token (~150k x
  * per token), so per-stack malloc/free is not affordable: the first version
- * did exactly that and cost 1.6 s/token while pinning one core. Everything
- * here is a fixed-size array inside one struct, allocated once per thread.
+ * did exactly that and cost 1.6 s/token while pinning one core.
  *
- * Capacities are generous relative to real grammars (a stack is one pointer
- * per nested rule reference plus per pending continuation) and overflow is
- * handled by DROPPING the excess stack rather than corrupting memory: for
- * masking purposes a dropped stack can only make us reject a token, which is
- * visible as truncated output, not as a crash or wrong accept. */
-#define GBNF_MAX_STACK_DEPTH  128
-#define GBNF_MAX_STACKS        32
+ * A stack set is therefore ONE flat pool of element pointers plus a table of
+ * (offset, length) pairs. Both grow geometrically on demand and are reused
+ * (cleared, not freed) between calls, so steady state does no allocation.
+ *
+ * Capacity used to be fixed (32 stacks of depth 128) and overflow silently
+ * DROPPED the excess. That is not harmless: a rule that is just a list of
+ * single-character alternatives ("a" | "b" | ... , 65 of them) produces one
+ * stack per alternative, so alternatives 33..65 vanished and every token
+ * starting with those characters was masked -- a whitelist quietly became a
+ * smaller whitelist. llama.cpp has no such limit, so neither do we; only a
+ * pathological runaway (left recursion, or stacks deeper than
+ * GBNF_MAX_STACK_DEPTH) is cut off, and that now prints a warning. */
+#define GBNF_MAX_STACK_DEPTH 1024
 
 typedef struct {
-    const gbnf_element *ptrs[GBNF_MAX_STACK_DEPTH];
-    int                 n;
+    int off;   /* start of this stack in pool[] */
+    int len;   /* number of elements; the TOP of the stack is pool[off+len-1] */
 } gbnf_stack;
 
 typedef struct {
-    gbnf_stack v[GBNF_MAX_STACKS];
-    int        n;
-    int        overflow;   /* set when a stack was dropped */
+    const gbnf_element **pool;
+    int                  pool_n, pool_cap;
+    gbnf_stack          *v;
+    int                  n, cap;
+    int                  overflow;   /* set when a runaway stack was dropped */
 } gbnf_stacks;
 
 typedef struct {
@@ -124,6 +131,7 @@ typedef struct {
     gbnf_utf8   partial_utf8;
 
     int started;   /* fed at least one token */
+    int root_id;   /* id of the start rule (set by gbnf_parse) */
 
     /* Per-token verdict cache for the CURRENT state.
      *
