@@ -1740,6 +1740,11 @@ void dequantize_row_f32(const void *src, float *dst, int n);
 
 /* Generic dispatch by type */
 void dequantize_row(const void *src, float *dst, int n, gguf_type_t type);
+/* Like dequantize_row but takes the tensor base pointer so it can resolve
+ * the row-within-group for R4/R8 interleaved types. For non-interleaved
+ * types this is identical to dequantize_row(). `base` is the start of the
+ * tensor data (first row's bytes); `src` is the per-row pointer. */
+void dequantize_row_ex(const void *base, const void *src, float *dst, int n, gguf_type_t type);
 
 /* Block size (number of weights per block) */
 int gguf_type_block_size(gguf_type_t type);

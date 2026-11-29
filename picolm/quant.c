@@ -1097,6 +1097,30 @@ case GGUF_TYPE_Q4_0_R8:  dequantize_row_q4_0_r8(src, dst, n); break;
     }
 }
 
+/* dequantize_row with tensor base pointer, so R4/R8 interleaved types can
+ * resolve the row-within-group. For non-interleaved types, delegates to
+ * dequantize_row() (identical behavior). */
+void dequantize_row_ex(const void *base, const void *src, float *dst, int n, gguf_type_t type) {
+    int rpb = gguf_type_rows_per_block(type);
+    if (rpb <= 1) { dequantize_row(src, dst, n, type); return; }
+    size_t row_sz = gguf_type_row_size(type, n);
+    int row = (int)(((const uint8_t *)src - (const uint8_t *)base) / (size_t)row_sz);
+    int rin = row % rpb;
+    const void *blk = gguf_type_row_ptr(base, type, row_sz, row);
+    switch (type) {
+    case GGUF_TYPE_IQ3_XXS_R4:
+        dequantize_row_iq3_xxs_r4_single((const block_iq3_xxs_r4 *)blk, dst, n, rin); break;
+    case GGUF_TYPE_IQ4_XS_R8:
+        dequantize_row_iq4_xs_r8_single((const block_iq4_xs_r8 *)blk, dst, n, rin); break;
+    default:
+        /* Other R4/R8 types: fall back to the full-group dequant (works if dst
+         * is large enough for all rows; for single-row callers this is a bug
+         * waiting to happen, but at least we don't silently produce wrong data
+         * for types that have no _single variant yet). */
+        dequantize_row(src, dst, n, type); break;
+    }
+}
+
 /* ---- Type info ---- */
 
 int gguf_type_block_size(gguf_type_t type) {

@@ -162,8 +162,8 @@ static int ds2_build_kv_b(int NH, int NOPE, int HV, int KVL,
     if (!wrow) { free(wk); free(wv); return -1; }
 
     for (int c = 0; c < ncol; c++) {
-        dequantize_row((const uint8_t *)wkv_b + (size_t)c * wkv_row_sz,
-                       wrow, KVL, qt);
+        dequantize_row_ex(wkv_b, (const uint8_t *)wkv_b + (size_t)c * wkv_row_sz,
+                          wrow, KVL, qt);
         /* wrow[r] = wkv_b[r, c]. Distribute column c:
          *   wk[h*KVL*NOPE + r*NOPE + off] = wkv_b[r, h*per_head + off]
          *   wv[h*HV*KVL + dv*KVL + r]     = wkv_b[r, h*per_head + NOPE + dv]
