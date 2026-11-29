@@ -24,6 +24,10 @@
 extern "C" {
 #include "quant.h"
 }
+/* quant.c's picolm_iq3xxs_cols_gate() (commit f19fb9b) calls this, but its
+ * definition lives in sgemm_iq6_k.c which this standalone link does not
+ * include. Stub with the runtime default (enabled). */
+extern "C" int picolm_iq3xxs_vdec_enabled(void) { return 1; }
 
 static uint32_t rs = 4242;
 static uint32_t rnd() { rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return rs; }
@@ -37,6 +41,7 @@ static size_t row_bytes_of(int fmt, int I) {
     case 6: return (size_t)(I / 256) * 210;   /* Q6_K */
     case 7: return (size_t)(I / 256) * 212;   /* IQ6_K */
     case 9: return (size_t)(I / 256) * 144;   /* IQ4_K */
+    case 10: return (size_t)(I / 256) * 98;   /* IQ3_XXS */
     default: return (size_t)(I / 32) * 34;    /* Q8_0 */
     }
 }
@@ -61,6 +66,10 @@ static void make_weights(std::vector<uint8_t> &w, int fmt, int I, int O) {
                                   * combinations); qs stays random. */
                 memcpy(blk, &d, 2);
                 b += 144; }
+            else if (fmt == 10) { /* IQ3_XXS: d at 0, qs[96] random (every byte is
+                                  * a valid grid index / scale-sign byte). */
+                memcpy(blk, &d, 2);
+                b += 98; }
             else { memcpy(blk, &d, 2); b += 34; }
         }
 }
@@ -78,7 +87,8 @@ static void check(const float *y, int ys, const std::vector<float> &x, int S, in
         const uint8_t *r = &w[(size_t)oo[j] * rb];
         if (fmt == 5) dequantize_row_q5_K(r, Wr[j].data(), I); else if (fmt == 6) dequantize_row_q6_K(r, Wr[j].data(), I);
         else if (fmt == 7) dequantize_row_iq6_k(r, Wr[j].data(), I);
-        else if (fmt == 9) dequantize_row_iq4_k(r, Wr[j].data(), I); else dequantize_row_q8_0(r, Wr[j].data(), I);
+        else if (fmt == 9) dequantize_row_iq4_k(r, Wr[j].data(), I);
+        else if (fmt == 10) dequantize_row_iq3_xxs(r, Wr[j].data(), I); else dequantize_row_q8_0(r, Wr[j].data(), I);
         for (int k = 0; k < I; k++) Wr[j][k] = h2f(f2h(Wr[j][k]));
     }
     *worst_rel = 0; *nonfinite_total = 0;
@@ -168,8 +178,8 @@ int main(void) {
     if (prop.major < 8) { printf("needs sm_80+: skipped\n"); return 0; }
     fp16_table_init();     /* quant.c's Q6_K / Q8_0 dequantisers read d through a lookup table */
     int f = 0;
-    const int fmts[5] = {5, 6, 7, 9, 8};
-    for (int i = 0; i < 5; i++) {
+    const int fmts[6] = {5, 6, 7, 9, 10, 8};
+    for (int i = 0; i < 6; i++) {
         const int fmt = fmts[i];
         /* correctness: ragged shapes, then the real Qwen3.6-27B projections */
         f |= run(fmt, 100, 512, 136, "ragged");

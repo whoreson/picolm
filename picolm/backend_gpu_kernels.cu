@@ -31,6 +31,8 @@ picolm_quant_matmul(float *y, const float *x, const void *weights,
         case 13:             bytes_per_block = GPU_BLOCK_Q5_K_SIZE; break;  /* Q5_K: 176 */
         case 14:             bytes_per_block = GPU_BLOCK_Q6_K_SIZE; break;  /* Q6_K: 210 */
         case 141:            bytes_per_block = GPU_BLOCK_IQ6_K_SIZE; break; /* IQ6_K: 212 */
+        case 139:            bytes_per_block = 144; break;   /* IQ4_K: 144 bytes per 256 */
+        case 18:             bytes_per_block = 98; break;    /* IQ3_XXS: 98 bytes per 256 */
         case 41:             bytes_per_block = 18; break;      /* Q1_0 */
         case 42:             bytes_per_block = 34; break;      /* Q2_0 */
         case GGUF_TYPE_IQ4_NL: bytes_per_block = GPU_BLOCK_Q4_0_SIZE; break;  /* IQ4_NL: 18 */
@@ -191,6 +193,38 @@ picolm_quant_matmul(float *y, const float *x, const void *weights,
                 for (int j = 0; j < 256; j++) {
                     int i = bi * 256 + j;
                     sum += x[rs*s+i] * dequant_iq6_K(blk, j);
+                }
+            }
+        }
+        break;
+
+    case 139: /* GGUF_TYPE_IQ4_K -- 144 bytes per 256 values, non-linear 4-bit
+               * with per-sub-block scales (dequant_iq4_K in
+               * backend_gpu_dequant.cuh). Per-element fallback so S==1 and
+               * f16-GEMM-declined shapes still produce correct output instead
+               * of hitting the output-zeroing default:. */
+        {
+            int n_blocks = I / 256;
+            for (int bi = gpuThreadIdx_x; bi < n_blocks; bi += gpuBlockDim_x) {
+                const void *blk = wrow + (size_t)bi * bytes_per_block;
+                for (int j = 0; j < 256; j++) {
+                    int i = bi * 256 + j;
+                    sum += x[rs*s+i] * dequant_iq4_K(blk, j);
+                }
+            }
+        }
+        break;
+
+    case 18: /* GGUF_TYPE_IQ3_XXS -- 98 bytes per 256 values, 3-bit grid
+              * codes + per-sub-block scale and sign fields
+              * (dequant_iq3_xxs in backend_gpu_dequant.cuh). */
+        {
+            int n_blocks = I / 256;
+            for (int bi = gpuThreadIdx_x; bi < n_blocks; bi += gpuBlockDim_x) {
+                const void *blk = wrow + (size_t)bi * bytes_per_block;
+                for (int j = 0; j < 256; j++) {
+                    int i = bi * 256 + j;
+                    sum += x[rs*s+i] * dequant_iq3_xxs(blk, j);
                 }
             }
         }
@@ -7600,7 +7634,8 @@ int picolm_gpu_gemm_f16_launch(gpuStream_t stream, int fmt, float *y, const floa
     return 0;
 #else
     if (S < 1 || O < 8 || (O & 1)) return 0;
-    if (fmt == GEMMF_Q5_K || fmt == GEMMF_Q6_K || fmt == GEMMF_IQ6_K || fmt == GEMMF_IQ4_K) { if (I % 256) return 0; }
+    if (fmt == GEMMF_Q5_K || fmt == GEMMF_Q6_K || fmt == GEMMF_IQ6_K || fmt == GEMMF_IQ4_K ||
+        fmt == GEMMF_IQ3_XXS) { if (I % 256) return 0; }
     else if (fmt == GEMMF_Q8_0) { if (I % 64) return 0; }
     else return 0;
     const int xs = x_stride > 0 ? x_stride : I, ys = y_stride > 0 ? y_stride : O;
@@ -7613,6 +7648,8 @@ int picolm_gpu_gemm_f16_launch(gpuStream_t stream, int fmt, float *y, const floa
                                        every row of an IQ6_K tensor is 4-aligned whenever the base is */
     if (fmt == GEMMF_IQ4_K && ((uintptr_t)w & 3)) return 0;   /* 144 = 16*9: rows 16-aligned,
                                        so only the base pointer needs checking */
+    if (fmt == GEMMF_IQ3_XXS && ((uintptr_t)w & 1)) return 0; /* 98 = 2*49: rows 2-aligned only;
+                                       the Q6_K-style window handles the rest */
     int dev = 0, nsm = 0, bm = 0, bn = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev);
@@ -7622,6 +7659,7 @@ int picolm_gpu_gemm_f16_launch(gpuStream_t stream, int fmt, float *y, const floa
     if (fmt == GEMMF_Q6_K) return gemmf_launch_fmt<GEMMF_Q6_K>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     if (fmt == GEMMF_IQ6_K) return gemmf_launch_fmt<GEMMF_IQ6_K>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     if (fmt == GEMMF_IQ4_K) return gemmf_launch_fmt<GEMMF_IQ4_K>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
+    if (fmt == GEMMF_IQ3_XXS) return gemmf_launch_fmt<GEMMF_IQ3_XXS>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     return gemmf_launch_fmt<GEMMF_Q8_0>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
 #endif
 }

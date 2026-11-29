@@ -546,6 +546,7 @@ static int gguf_block_size(gguf_type_t qtype) {
     case 203: return 34;
     case 141: return GPU_BLOCK_IQ6_K_SIZE; /* IQ6_K: 212 bytes per 256 values */
     case 139: return 144;  /* IQ4_K: d(2)+extra(2)+scales_h(4)+scales_l(8)+qs(128) per 256 */
+    case 18: return 98;    /* IQ3_XXS: d(2)+qs(96) per 256 -- 64 grid + 32 scale/sign */
     default: return 0;
     }
 }
@@ -577,7 +578,8 @@ int picolm_gpu_tensor_upload(void **tensor,
     } else if (qtype == 1 || qtype == 30) {
         row_bytes = (size_t)I * sizeof(uint16_t);
         vals_per_block = 1;
-    } else if (qtype == 10 || qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 141) {
+    } else if (qtype == 10 || qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 141 ||
+               qtype == 139 || qtype == 18) {
         vals_per_block = 256;
         row_bytes = (size_t)((I + vals_per_block - 1) / vals_per_block) * bs;
     } else if (qtype == 41 || qtype == 42) {
@@ -669,9 +671,10 @@ int picolm_gpu_tensor_upload(void **tensor,
     /* Native K-quant upload path. All K-quant types (Q2_K through Q6_K)
      * use native IMMA fast path when eligible. Fall back to scalar
      * dequant when IMMA cannot fire (small S/O, non-256-aligned I). */
-    if ((qtype == 10 || qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 141 || qtype == 139) && (I % 256) == 0 && O >= 8) {
+    if ((qtype == 10 || qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 141 || qtype == 139 || qtype == 18) && (I % 256) == 0 && O >= 8) {
         size_t blk_size = (qtype == 141) ? GPU_BLOCK_IQ6_K_SIZE :
                           (qtype == 139) ? 144 :
+                          (qtype == 18) ? 98 :
                           (qtype == 14) ? GPU_BLOCK_Q6_K_SIZE :
                           (qtype == 13) ? GPU_BLOCK_Q5_K_SIZE :
                           (qtype == 12) ? GPU_BLOCK_Q4_K_SIZE :
@@ -698,6 +701,7 @@ int picolm_gpu_tensor_upload(void **tensor,
                                     (qtype == 12) ? "Q4_K" :
                                     (qtype == 13) ? "Q5_K" :
                                     (qtype == 139) ? "IQ4_K" :
+                                    (qtype == 18) ? "IQ3_XXS" :
                                     (qtype == 141) ? "IQ6_K" : "Q6_K";
                 /* Check if IMMA is available on this GPU */
                 const char *path = "GPU dequant + IMMA";
@@ -1684,7 +1688,8 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
             const int fmt = t->qtype == GGUF_TYPE_Q5_K ? 5 : t->qtype == GGUF_TYPE_Q6_K ? 6
                           : t->qtype == GGUF_TYPE_IQ6_K ? 7
                           : t->qtype == GGUF_TYPE_Q8_0 ? 8
-                          : t->qtype == GGUF_TYPE_IQ4_K ? 9 : 0;
+                          : t->qtype == GGUF_TYPE_IQ4_K ? 9
+                          : t->qtype == GGUF_TYPE_IQ3_XXS ? 10 : 0;
             if (fmt && picolm_gpu_gemm_f16_launch(ctx->stream, fmt, y_dev, x_dev, t->weights,
                                                   S, I, O, (size_t)t->row_bytes, x_stride, y_stride)) {
                 gpu_dispatch_print("matmul_f16_gemm_dev");

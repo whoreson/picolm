@@ -47,13 +47,15 @@
 #define GEMMF_BK      64
 
 enum { GEMMF_Q5_K = 5, GEMMF_IQ6_K = 7, GEMMF_Q6_K = 6, GEMMF_Q8_0 = 8,
-       GEMMF_IQ4_K = 9 };
+       GEMMF_IQ4_K = 9, GEMMF_IQ3_XXS = 10 };
 
 /* smem bytes per row per raw stage (includes Q6_K's alignment window; IQ6_K
- * blocks are 212 bytes too, but 4-byte aligned so no window is needed) */
+ * blocks are 212 bytes too, but 4-byte aligned so no window is needed.
+ * IQ3_XXS is 98 bytes = Q6_K's 210 mod 4 situation: blocks are 2-aligned only,
+ * so 98 + 2 window slack). */
 static inline FA3_HD int gemmf_stage_bytes(int fmt) {
     return fmt == GEMMF_Q5_K ? 176 : (fmt == GEMMF_Q6_K || fmt == GEMMF_IQ6_K) ? 212
-         : fmt == GEMMF_IQ4_K ? 144 : 68;
+         : fmt == GEMMF_IQ4_K ? 144 : fmt == GEMMF_IQ3_XXS ? 100 : 68;
 }
 /* 64-wide K slabs per raw stage */
 static inline FA3_HD int gemmf_slabs_per_stage(int fmt) { return fmt == GEMMF_Q8_0 ? 1 : 4; }
@@ -100,6 +102,20 @@ static const int8_t gemmf_iq4k_lut[32] = {
 #define gemmf_iq4k_lut iq4k_values_dev
 #endif
 
+/* IQ3_XXS tables: the 1 KiB packed 4-value grid plus the 128-entry sign-byte
+ * table. The device build aliases the __device__ copies in
+ * backend_gpu_dequant.cuh; the emulator has no __device__ and no dequant.cuh
+ * include, but it links quant.c, so it pulls the tables through that TU's
+ * existing accessors (picolm_iq3xxs_grid / picolm_iq3xxs_ksigns, quant.h) --
+ * pointers to static storage, initialised before main(), read-only after. */
+#ifdef PICOLM_FA3_EMU
+static const uint32_t *const gemmf_iq3g  = picolm_iq3xxs_grid();
+static const uint8_t  *const gemmf_iq3sg = picolm_iq3xxs_ksigns();
+#else
+#define gemmf_iq3g  picolm_iq3xxs_grid_dev
+#define gemmf_iq3sg picolm_ksigns_iq2xs_dev
+#endif
+
 template <int FMT, int BM, int BN>
 __global__ void __launch_bounds__(GEMMF_THREADS, 1)
 picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
@@ -113,7 +129,7 @@ picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
     constexpr int XU = BN * 8 / GEMMF_THREADS;        /* X chunks (8 values) per thread per slab */
     constexpr int WU = BM * 8 / GEMMF_THREADS;        /* W chunks per thread per slab */
     constexpr int CB = FMT == GEMMF_Q5_K ? 176 : (FMT == GEMMF_Q6_K || FMT == GEMMF_IQ6_K) ? 212
-                 : FMT == GEMMF_IQ4_K ? 144 : 68;
+                 : FMT == GEMMF_IQ4_K ? 144 : FMT == GEMMF_IQ3_XXS ? 100 : 68;
     constexpr int SPS = FMT == GEMMF_Q8_0 ? 1 : 4;    /* slabs per raw stage */
 
     FA3_DYN_SMEM_PTR(sm);
@@ -166,6 +182,23 @@ picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
             for (int u = tid; u < BM * 36; u += GEMMF_THREADS) {
                 const int r = u / 36, k = u - r * 36, o = tile_o0 + r;
                 if (o < O) fa3_cp4(dst0 + r * CB + k * 4, w + (size_t)o * row_bytes + (size_t)c * 144 + k * 4);
+            }
+        } else if (FMT == GEMMF_IQ3_XXS) {
+            /* IQ3_XXS block = 98 bytes at a 2-byte-aligned address only
+             * (98 = 2*49): the Q6_K-style alignment window with 98 in place
+             * of 210. Payload lands at stage offset (A & 3); CB = 100 covers
+             * the worst case (A&3)==2 since 98 = 2 (mod 4) keeps A&3 in
+             * {0, 2} for every row and chunk. */
+            for (int u = tid; u < BM * 25; u += GEMMF_THREADS) {
+                const int r = u / 25, k = u - r * 25, o = tile_o0 + r;
+                if (o < O) {
+                    const size_t A = (size_t)o * row_bytes + (size_t)c * 98;
+                    const size_t wa = A & ~(size_t)3;
+                    const int nb = (int)(A & 3) + 98, fw = nb >> 2;
+                    if (k < fw) fa3_cp4(dst0 + r * CB + k * 4, w + wa + k * 4);
+                    else if ((nb & 3) && k == fw)
+                        *(uint16_t *)(dst0 + r * CB + k * 4) = *(const uint16_t *)(w + wa + k * 4);
+                }
             }
         } else {
             /* Q6_K superblock = 210 bytes at a 2-byte-aligned address: copy through a
@@ -331,6 +364,44 @@ picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
                 for (int t = 0; t < 8; t++) {
                     const uint32_t byte = (qs4[t >> 2] >> (8 * (t & 3))) & 0xFFu;
                     v[t] = dl * (float)(int)gemmf_iq4k_lut[tb + ((byte >> (4 * lo)) & 0xFu)];
+                }
+                for (int e = 0; e < 4; e++) o4[e] = fa3_pack2(v[2 * e], v[2 * e + 1]);
+            } else if (FMT == GEMMF_IQ3_XXS) {
+                /* IQ3_XXS (GGUF 18): 98-byte block per 256 values = 4 slabs of
+                 * 64, staged through the alignment window, so the payload
+                 * starts at rr + (A & 3) with A recomputed per row exactly as
+                 * in issue_raw. block_iq3_xxs layout: d(2) qs[96], qs[0..63]
+                 * grid indices, qs[64..95] scales_and_signs. Per 32-value
+                 * sub-block ib32:
+                 *   aux32 = u32 at sas + 4*ib32 (LE)
+                 *   db    = d * (0.5f + (aux32 >> 28)) * 0.5f
+                 *   l = 0..3: signs = ksigns_iq2xs[(aux32 >> 7*l) & 127]
+                 *             g1 = grid[qs[8*ib32 + 2*l]] (4 int8 values)
+                 *             g2 = grid[qs[8*ib32 + 2*l + 1]]
+                 *             values 8l..8l+3   = db * g1[j] * (signs>>j    &1 ? -1 : 1)
+                 *             values 8l+4..8l+7 = db * g2[j] * (signs>>j+4 &1 ? -1 : 1)
+                 * Thread c8 covers slab values 8*c8..8*c8+7 = exactly one
+                 * l-group: ib32 = 2*sub + (c8>>2), l = c8&3. Its two grid
+                 * bytes sit at qs[8*ib32 + 2*l] and +1 (one uint16 load);
+                 * grid entry bytes j = 0..3 little-endian give values j. */
+                const int ib32 = 2 * sub + (c8 >> 2), l = c8 & 3;
+                const size_t A3 = (size_t)(tile_o0 + r) * row_bytes + (size_t)c * 98;
+                const uint8_t *r3 = rr + (A3 & 3);          /* payload start in the window */
+                const float d = fa3_f16_to_f32(gemmf_ld16(r3));
+                const uint32_t aux32 = (uint32_t)r3[66 + 4 * ib32]
+                                     | ((uint32_t)r3[67 + 4 * ib32] << 8)
+                                     | ((uint32_t)r3[68 + 4 * ib32] << 16)
+                                     | ((uint32_t)r3[69 + 4 * ib32] << 24);
+                const float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+                const uint32_t signs = gemmf_iq3sg[(aux32 >> (7 * l)) & 127u];
+                const uint32_t g1 = gemmf_iq3g[r3[2 + 8 * ib32 + 2 * l]];
+                const uint32_t g2 = gemmf_iq3g[r3[2 + 8 * ib32 + 2 * l + 1]];
+                float v[8];
+                for (int j = 0; j < 4; j++) {
+                    const float s1 = ((signs >> j) & 1u) ? -1.f : 1.f;
+                    const float s2 = ((signs >> (j + 4)) & 1u) ? -1.f : 1.f;
+                    v[j]     = db * (float)(int)(uint8_t)(g1 >> (8 * j)) * s1;
+                    v[j + 4] = db * (float)(int)(uint8_t)(g2 >> (8 * j)) * s2;
                 }
                 for (int e = 0; e < 4; e++) o4[e] = fa3_pack2(v[2 * e], v[2 * e + 1]);
             } else {

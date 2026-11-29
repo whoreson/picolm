@@ -19,6 +19,10 @@
  * bytes past the tensor would be reported). */
 #include "emu_prims.h"
 #define PICOLM_FA3_EMU 1
+/* quant.c's picolm_iq3xxs_cols_gate() (commit f19fb9b) calls this, but its
+ * definition lives in sgemm_iq6_k.c which this standalone link does not
+ * include. Stub with the runtime default (enabled). */
+extern "C" int picolm_iq3xxs_vdec_enabled(void) { return 1; }
 extern "C" {
 #include "quant.h"
 }
@@ -35,6 +39,7 @@ static size_t row_bytes_of(int fmt, int I) {
     case 6: return (size_t)(I / 256) * 210;   /* Q6_K */
     case 7: return (size_t)(I / 256) * 212;   /* IQ6_K */
     case 9: return (size_t)(I / 256) * 144;   /* IQ4_K */
+    case 10: return (size_t)(I / 256) * 98;   /* IQ3_XXS */
     default: return (size_t)(I / 32) * 34;    /* Q8_0 */
     }
 }
@@ -63,6 +68,12 @@ static void make_weights(std::vector<uint8_t> &w, int fmt, int I, int O) {
                                   * range for any lut value, no clamping needed. */
                 memcpy(blk, &d, 2);                       /* d at byte 0 */
                 b += 144; }
+            else if (fmt == 10) { /* IQ3_XXS: d at 0, qs[96] random (every byte is a
+                                  * valid grid index / scale-sign byte: scale =
+                                  * aux32>>28 in [0,15], db = d*(0.5+s)*0.5 <= d*7.75,
+                                  * grid values <= 62 -- all products stay fp16-safe). */
+                memcpy(blk, &d, 2);
+                b += 98; }
             else { memcpy(blk, &d, 2); b += 34; }
         }
 }
@@ -73,7 +84,8 @@ static void ref_dequant(const std::vector<uint8_t> &w, int fmt, int I, int O, st
         const uint8_t *r = &w[(size_t)o * rb]; float *d = &out[(size_t)o * I];
         if (fmt == 5) dequantize_row_q5_K(r, d, I); else if (fmt == 6) dequantize_row_q6_K(r, d, I);
         else if (fmt == 7) dequantize_row_iq6_k(r, d, I);
-        else if (fmt == 9) dequantize_row_iq4_k(r, d, I); else dequantize_row_q8_0(r, d, I);
+        else if (fmt == 9) dequantize_row_iq4_k(r, d, I);
+        else if (fmt == 10) dequantize_row_iq3_xxs(r, d, I); else dequantize_row_q8_0(r, d, I);
     }
 }
 
@@ -164,6 +176,7 @@ int main(int argc, char **argv) {
     f |= run_fmt<GEMMF_Q6_K>(quick);
     f |= run_fmt<GEMMF_IQ6_K>(quick);
     f |= run_fmt<GEMMF_IQ4_K>(quick);
+    f |= run_fmt<GEMMF_IQ3_XXS>(quick);
     printf(f ? "FAILED\n" : "all ok\n");
     return f;
 }
