@@ -43,6 +43,7 @@ static size_t row_bytes_of(int fmt, int I) {
     case 11: return (size_t)(I / 256) * 136;  /* IQ4_XS */
     case 12: return (size_t)(I / 256) * 110;  /* IQ3_K */
     case 13: return (size_t)(I / 256) * 76;   /* IQ2_K */
+    case 14: return (size_t)(I / 256) * 110;  /* IQ3_S */
     default: return (size_t)(I / 32) * 34;    /* Q8_0 */
     }
 }
@@ -96,6 +97,15 @@ static void make_weights(std::vector<uint8_t> &w, int fmt, int I, int O) {
                                   * fp16-safe for the sane d. */
                 memcpy(blk, &d, 2);
                 b += 76; }
+            else if (fmt == 14) { /* IQ3_S: d at 0; qs, qh, signs, scales stay
+                                  * random. Scale magnitudes are 2*(0..15)+1
+                                  * (odd, 1..31), grid values |v| <= 43ish,
+                                  * signs flip -- all products stay fp16-safe
+                                  * for the sane d. Grid indices are 9-bit
+                                  * (qs byte | qh bit << 8) and can address
+                                  * the full 512-entry table. */
+                memcpy(blk, &d, 2);
+                b += 110; }
             else { memcpy(blk, &d, 2); b += 34; }
         }
 }
@@ -110,7 +120,8 @@ static void ref_dequant(const std::vector<uint8_t> &w, int fmt, int I, int O, st
         else if (fmt == 10) dequantize_row_iq3_xxs(r, d, I);
         else if (fmt == 11) dequantize_row_iq4_xs(r, d, I);
         else if (fmt == 12) dequantize_row_iq3_k(r, d, I);
-        else if (fmt == 13) dequantize_row_iq2_k(r, d, I); else dequantize_row_q8_0(r, d, I);
+        else if (fmt == 13) dequantize_row_iq2_k(r, d, I);
+        else if (fmt == 14) dequantize_row_iq3_s(r, d, I); else dequantize_row_q8_0(r, d, I);
     }
 }
 
@@ -205,6 +216,7 @@ int main(int argc, char **argv) {
     f |= run_fmt<GEMMF_IQ4_XS>(quick);
     f |= run_fmt<GEMMF_IQ3_K>(quick);
     f |= run_fmt<GEMMF_IQ2_K>(quick);
+    f |= run_fmt<GEMMF_IQ3_S>(quick);
     printf(f ? "FAILED\n" : "all ok\n");
     return f;
 }
