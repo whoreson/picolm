@@ -47,7 +47,8 @@
 #define GEMMF_BK      64
 
 enum { GEMMF_Q5_K = 5, GEMMF_IQ6_K = 7, GEMMF_Q6_K = 6, GEMMF_Q8_0 = 8,
-       GEMMF_IQ4_K = 9, GEMMF_IQ3_XXS = 10, GEMMF_IQ4_XS = 11, GEMMF_IQ3_K = 12 };
+       GEMMF_IQ4_K = 9, GEMMF_IQ3_XXS = 10, GEMMF_IQ4_XS = 11, GEMMF_IQ3_K = 12,
+       GEMMF_IQ2_K = 13 };
 
 /* smem bytes per row per raw stage (includes Q6_K's alignment window; IQ6_K
  * blocks are 212 bytes too, but 4-byte aligned so no window is needed.
@@ -56,7 +57,8 @@ enum { GEMMF_Q5_K = 5, GEMMF_IQ6_K = 7, GEMMF_Q6_K = 6, GEMMF_Q8_0 = 8,
 static inline FA3_HD int gemmf_stage_bytes(int fmt) {
     return fmt == GEMMF_Q5_K ? 176 : (fmt == GEMMF_Q6_K || fmt == GEMMF_IQ6_K) ? 212
          : fmt == GEMMF_IQ4_K ? 144 : fmt == GEMMF_IQ3_XXS ? 100
-         : fmt == GEMMF_IQ4_XS ? 136 : fmt == GEMMF_IQ3_K ? 112 : 68;
+         : fmt == GEMMF_IQ4_XS ? 136 : fmt == GEMMF_IQ3_K ? 112
+         : fmt == GEMMF_IQ2_K ? 76 : 68;
 }
 /* 64-wide K slabs per raw stage */
 static inline FA3_HD int gemmf_slabs_per_stage(int fmt) { return fmt == GEMMF_Q8_0 ? 1 : 4; }
@@ -124,6 +126,16 @@ static const int8_t gemmf_iq3k_lut[16] = {
 #define gemmf_iq3k_lut iq3nl_values_dev
 #endif
 
+/* IQ2_K 8-entry LUT (iq2nl_values in quant.c): the per-sub-block `extra`
+ * bit selects between the first and second 4-entry half (tb*4 base). */
+#ifdef PICOLM_FA3_EMU
+static const int8_t gemmf_iq2k_lut[8] = {
+   -31,  -13,    1,   17,  -26,   -8,    6,   22,
+};
+#else
+#define gemmf_iq2k_lut iq2nl_values_dev
+#endif
+
 /* IQ3_XXS tables: the 1 KiB packed 4-value grid plus the 128-entry sign-byte
  * table. The device build aliases the __device__ copies in
  * backend_gpu_dequant.cuh; the emulator has no __device__ and no dequant.cuh
@@ -152,7 +164,8 @@ picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
     constexpr int WU = BM * 8 / GEMMF_THREADS;        /* W chunks per thread per slab */
     constexpr int CB = FMT == GEMMF_Q5_K ? 176 : (FMT == GEMMF_Q6_K || FMT == GEMMF_IQ6_K) ? 212
                  : FMT == GEMMF_IQ4_K ? 144 : FMT == GEMMF_IQ3_XXS ? 100
-                 : FMT == GEMMF_IQ4_XS ? 136 : FMT == GEMMF_IQ3_K ? 112 : 68;
+                 : FMT == GEMMF_IQ4_XS ? 136 : FMT == GEMMF_IQ3_K ? 112
+                 : FMT == GEMMF_IQ2_K ? 76 : 68;
     constexpr int SPS = FMT == GEMMF_Q8_0 ? 1 : 4;    /* slabs per raw stage */
 
     FA3_DYN_SMEM_PTR(sm);
@@ -229,6 +242,13 @@ picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
                     else if ((nb & 3) && k == fw)
                         *(uint16_t *)(dst0 + r * CB + k * 4) = *(const uint16_t *)(w + wa + k * 4);
                 }
+            }
+        } else if (FMT == GEMMF_IQ2_K) {
+            /* IQ2_K block = 76 bytes = 19 four-byte chunks, 4-byte aligned
+             * (76 = 4*19, so row_bytes is 4-aligned whenever I % 256 == 0). */
+            for (int u = tid; u < BM * 19; u += GEMMF_THREADS) {
+                const int r = u / 19, k = u - r * 19, o = tile_o0 + r;
+                if (o < O) fa3_cp4(dst0 + r * CB + k * 4, w + (size_t)o * row_bytes + (size_t)c * 76 + k * 4);
             }
         } else if (FMT == GEMMF_IQ3_XXS) {
             /* IQ3_XXS block = 98 bytes at a 2-byte-aligned address only
@@ -534,6 +554,41 @@ picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
                     const uint32_t hby = (qh4[t >> 2] >> (8 * (t & 3))) & 0xFFu;
                     const int idx = (int)((qby >> shift_l) & 3u) | (int)((hby >> shift_h) & 1u) << 2;
                     v[t] = dl * (float)(int)gemmf_iq3k_lut[tb + idx];
+                }
+                for (int e = 0; e < 4; e++) o4[e] = fa3_pack2(v[2 * e], v[2 * e + 1]);
+            } else if (FMT == GEMMF_IQ2_K) {
+                /* IQ2_K (GGUF 137): 76-byte block per 256 values = 4 slabs
+                 * of 64. block_iq2_k layout: d(2) extra(2) scales[8] qs[64].
+                 * Per 32-value sub-block ib32:
+                 *   dl1 = d * ((scales[ib32] & 0xf) - 8)   -- values 0..15
+                 *   dl2 = d * ((scales[ib32] >> 4)    - 8) -- values 16..31
+                 *   LUT half for values 0..15  = extra bit 2*ib32
+                 *   LUT half for values 16..31 = extra bit 2*ib32+1
+                 *   (4-entry halves of iq2nl_values, 2-bit codes 0..3)
+                 *   value 32*ib32 + j    = dl1 * lut2[tb1 + ((qs[j] >> shift) & 3)]
+                 *   value 32*ib32 + j+16 = dl2 * lut2[tb2 + ((qs[j+16] >> shift) & 3)]
+                 * with shift = 2*(ib32 & 3); qs chunk g = ib32>>2 advances 32
+                 * bytes (bytes 0..15 = dl1 half, 16..31 = dl2 half).
+                 * Thread mapping identical to IQ3_K: ib32 = 2*sub + (c8>>2),
+                 * lo = (c8>>1)&1 selects the dl1/dl2 half (scale nibble,
+                 * extra bit AND qs half together), bo = (c8&1)*8, two
+                 * uint32 loads (12 + 32*(ib32>>2) + 16*lo + bo is 4-aligned). */
+                const int ib32 = 2 * sub + (c8 >> 2);
+                const int lo = (c8 >> 1) & 1, bo = (c8 & 1) * 8;
+                const float d = fa3_f16_to_f32(gemmf_ld16(rr));
+                const uint32_t extra = gemmf_ld16(rr + 2);
+                const uint8_t slb = rr[4 + ib32];
+                const float dl = d * (float)((int)((slb >> (4 * lo)) & 0xFu) - 8);
+                const int tb = (int)((extra >> (2 * ib32 + lo)) & 1u) * 4;
+                const int qo = 12 + 32 * (ib32 >> 2) + 16 * lo + bo;
+                const uint32_t qa = *(const uint32_t *)(rr + qo);
+                const uint32_t qb = *(const uint32_t *)(rr + qo + 4);
+                const uint32_t qs4[2] = { qa, qb };
+                const int shift = 2 * (ib32 & 3);
+                float v[8];
+                for (int t = 0; t < 8; t++) {
+                    const uint32_t qby = (qs4[t >> 2] >> (8 * (t & 3))) & 0xFFu;
+                    v[t] = dl * (float)(int)gemmf_iq2k_lut[tb + (int)((qby >> shift) & 3u)];
                 }
                 for (int e = 0; e < 4; e++) o4[e] = fa3_pack2(v[2 * e], v[2 * e + 1]);
             } else {

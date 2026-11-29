@@ -546,6 +546,31 @@ __device__ static inline float dequant_iq3_k(const void *blk, int i) {
     return dl * (float)(int)iq3nl_values_dev[tb + idx];
 }
 
+/* IQ2_K dequant: 256 values in 76 bytes. 2-bit non-linear codes with
+ * signed 4-bit per-sub-block scales and per-half LUT-half select. Ported
+ * from dequantize_row_iq2_k() in quant.c.
+ *
+ * Layout: d (fp16, 0) + extra (uint16, 2, LUT-half select, 2 bits per
+ * sub-block) + scales[8] (4, two signed 4-bit magnitudes per byte,
+ * offset -8) + qs[64] (12, 256 2-bit codes, 4 per byte).
+ * Per sub-block ib32: dl1 = d*((scales[ib32]&0xf)-8) for values 0..15,
+ * dl2 = d*((scales[ib32]>>4)-8) for values 16..31; LUT half = extra bit
+ * 2*ib32 (+0) resp. 2*ib32+1 (+4); shift = 2*(ib32&3); qs chunk
+ * g = ib32>>2 advances 32 bytes (bytes 0..15 = dl1 half, 16..31 = dl2). */
+__device__ static inline float dequant_iq2_k(const void *blk, int i) {
+    const uint8_t *b = (const uint8_t *)blk;
+    const float d = gpu_fp16_to_fp32((uint16_t)(b[0] | ((uint16_t)b[1] << 8)));
+    const uint16_t extra = (uint16_t)(b[2] | ((uint16_t)b[3] << 8));
+    const int ib32 = i >> 5, rem = i & 31;
+    const int lo = rem >> 4, j = rem & 15;
+    const uint8_t slb = b[4 + ib32];
+    const float dl = d * (float)((int)((lo ? (slb >> 4) : slb) & 0xFu) - 8);
+    const int tb = (int)((extra >> (2 * ib32 + lo)) & 1u) * 4;
+    const int shift = 2 * (ib32 & 3);
+    const uint8_t *qs = b + 12 + 32 * (ib32 >> 2) + 16 * lo;
+    return dl * (float)(int)iq2nl_values_dev[tb + (int)((qs[j] >> shift) & 3u)];
+}
+
 /* IQ4_XS dequant: 256 values in 136 bytes. Non-linear 4-bit with one
  * 6-bit scale per 32-value sub-block. Ported from dequantize_row_iq4_xs()
  * in quant.c.
