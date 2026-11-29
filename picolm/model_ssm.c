@@ -6185,9 +6185,22 @@ static int _prefill_gpu_ubatch(model_t *m, run_state_t *s, gpu_weights_t *gw,
 #endif
             { static int pw3 = -1;
               if (pw3 < 0) { const char *e = getenv("PICOLM_PREFILL_WALL"); pw3 = (e && atoi(e) >= 2) ? 1 : 0; }
-              if (pw3) { static double acc = 0; static long n = 0;
-                         acc += ssm_now_ms() - _ph0; n++;
-                         if (n == 48) { fprintf(stderr, "[PWALL2] SSM layers: %.1f ms total (%.2f ms/layer)\n", acc, acc/n); } } }
+              /* Report PER UBATCH. The old version accumulated into function-scope
+               * statics that were never reset and printed only on the exact
+               * condition `n == 48`, so every ubatch after the first produced no
+               * line at all: the 10-token tail of a chunked prefill was invisible,
+               * which is how it stayed un-diagnosed while costing 2x the full
+               * 306-token batch. Now: reset whenever start_pos changes, and report
+               * the running total on every SSM layer so a single layer that
+               * suddenly costs 40 ms is visible instead of averaged away. */
+              if (pw3) {
+                  static double acc = 0; static long n = 0; static int last_sp = -1;
+                  if (start_pos != last_sp) { acc = 0; n = 0; last_sp = start_pos; }
+                  acc += ssm_now_ms() - _ph0; n++;
+                  if (n == 1 || (n % 8) == 0 || n == 48)
+                      fprintf(stderr, "[PWALL2] ubatch@%d n=%d ssm[%ld]: %.1f ms total (%.2f ms/layer)\n",
+                              start_pos, n_ubatch, n, acc, acc / n);
+              } }
             continue;
         }
 
@@ -6686,6 +6699,15 @@ after_qkv:
 
         /* Increment attention ordinal for next layer */
         attn_ord++;
+
+        { static int pw3 = -1;
+          if (pw3 < 0) { const char *e = getenv("PICOLM_PREFILL_WALL"); pw3 = (e && atoi(e) >= 2) ? 1 : 0; }
+          if (pw3) { static double acc = 0; static long n = 0; static int last_sp = -1;
+                     if (start_pos != last_sp) { acc = 0; n = 0; last_sp = start_pos; }
+                     acc += ssm_now_ms() - _ph0; n++;
+                     if (n <= 2 || n == 16)
+                         fprintf(stderr, "[PWALL2] ubatch@%d n=%d attn l=%d [%ld]: %.1f ms (%.2f ms/layer avg)\n",
+                                 start_pos, n_ubatch, l, n, acc, acc / n); } }
 
         /* KV store D2H handles its own batch end/begin internally. */
 
