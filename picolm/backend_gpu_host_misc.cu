@@ -1404,11 +1404,22 @@ attn_prefill_dev_impl(float *xb_out_dev, const float *q_dev,
             fprintf(stderr, "[FA3] not used: PICOLM_FA3_ATTN is unset (opt-in)\n");
         if (!no_fa3 && getenv("PICOLM_FA3_DEBUG") && !ctx->has_imma)
             fprintf(stderr, "[FA3] not used: device has no IMMA (needs sm_80+)\n");
-        if (!no_fa3 && getenv("PICOLM_FA3_DEBUG") && n_tokens < 32)
-            fprintf(stderr, "[FA3] not used: n_tokens=%d < 32\n", n_tokens);
         if (!no_fa3 && getenv("PICOLM_FA3_DEBUG") && getenv("PICOLM_FORCE_SCALAR_ATTN"))
             fprintf(stderr, "[FA3] not used: PICOLM_FORCE_SCALAR_ATTN is set\n");
-        if (!no_fa3 && ctx->has_imma && n_tokens >= 32 && !getenv("PICOLM_FORCE_SCALAR_ATTN")) {
+        /* No n_tokens lower bound: FA3 is correct for any batch size the
+         * launcher accepts. Query rows past n_tokens are zero-filled in the Q
+         * tile (`if (tq < n_tokens)`), dead warps skip every mma
+         * (`warp_alive`/`live`), kv_end is clamped to the batch, and the
+         * epilogue masks its stores (`if (t_a < n_tokens)`).
+         *
+         * The old `n_tokens >= 32` check predates those guards and forced the
+         * short tail batch of a chunked prefill onto the scalar warpgrp kernel
+         * (no tensor cores, 80 KB smem/block, 1 block/SM) even though FA3
+         * handles it. What FA3 lacks for small batches is *grid* parallelism
+         * -- grid is (n_heads, ceil(n_tokens/64)), so a tail of <=64 tokens is
+         * n_heads blocks however few tokens it holds -- which a KV split
+         * (blockIdx.z + log-sum-exp combine) would fix, not a threshold. */
+        if (!no_fa3 && ctx->has_imma && !getenv("PICOLM_FORCE_SCALAR_ATTN")) {
             if (picolm_gpu_attention_prefill_fa3_launch(
                     ctx->stream, xb_out_dev, q_dev, g_kv_k_dev[device], g_kv_v_dev[device],
                     layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, head_dim, max_seq_len,
