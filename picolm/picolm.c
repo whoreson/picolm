@@ -3424,7 +3424,9 @@ int main(int argc, char **argv) {
         if (model.gpu.kv_active && model.gpu.device >= 0 && total_tokens > 0) {
             int n_attn_ord = model.gpu.gpu_kv_layers;
             if (n_attn_ord <= 0) n_attn_ord = picolm_count_attn_layers(&model);
-            if (!picolm_gpu_kv_flush_to_cpu(model.state.key_cache, model.state.val_cache,
+            if (!kv_mirror_ensure(&model))
+                fprintf(stderr, "WARNING: cannot allocate the host KV mirror; the saved cache will be incomplete\n");
+            else if (!picolm_gpu_kv_flush_to_cpu(model.state.key_cache, model.state.val_cache,
                                             n_attn_ord, model.config.max_seq_len, total_tokens,
                                             model.state.kv_row_size_k, model.state.kv_row_size_v,
                                             model.gpu.device))

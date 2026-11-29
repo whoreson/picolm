@@ -140,6 +140,17 @@ int kvcache_save_ex(const model_t *m, const char *path, int n_pos, const int *to
 
     if (n_pos <= 0 || n_pos > c->max_seq_len) return -1;
 
+    /* The host KV mirror is lazy; a save reads it, so it must exist. The cast
+     * is deliberate: ensure() only allocates, it does not modify anything the
+     * caller can observe, and without it a save in a session that never ran a
+     * CPU attention path would read a NULL cache. */
+    if (!kv_mirror_ensure((model_t *)m)) {
+        fprintf(stderr, "kvcache_save: cannot allocate the host KV mirror\n");
+        _kv_errno = ENOMEM;
+        if (out_errno) *out_errno = ENOMEM;
+        return -1;
+    }
+
 #ifdef _WIN32
     int fd = _open(path, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, 0644);
 #else
@@ -340,6 +351,12 @@ int kvcache_load(model_t *m, const char *path, int **tokens_out) {
     *tokens_out = NULL;
     const model_config_t *c = &m->config;
     run_state_t *s = &m->state;
+
+    /* The host KV mirror is lazy; a load writes into it. */
+    if (!kv_mirror_ensure(m)) {
+        fprintf(stderr, "kvcache_load: cannot allocate the host KV mirror\n");
+        return 0;
+    }
 
 
 #ifdef _WIN32

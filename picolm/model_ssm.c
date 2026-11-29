@@ -5646,6 +5646,12 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                  * half-dispatch to the GPU again. */
                 fprintf(stderr, "WARN: GPU decode attention declined at layer %d pos %d -- "
                         "flushing the device KV cache and continuing on the CPU\n", l, pos);
+                if (!kv_mirror_ensure(m)) {
+                    fprintf(stderr, "ERROR: cannot allocate the host KV mirror to take over "
+                                    "from the GPU -- aborting this token rather than "
+                                    "reading a NULL mirror\n");
+                    return NULL;
+                }
                 picolm_gpu_sync(gpu_dev);
                 picolm_gpu_kv_flush_to_cpu(s->key_cache, s->val_cache,
                                            this_attn_ordinal, seq_len, pos + 1,
@@ -7027,6 +7033,12 @@ float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, in
      * Required on all GPU backends: GPU prefill writes to GPU KV cache only,
      * but CPU decode (model_forward_gpt2) reads from CPU KV cache. */
     if (gw->kv_active && !getenv("PICOLM_NO_GPU_FLUSH")) {
+        /* The host mirror is lazy now; create it before flushing into it. */
+        if (!kv_mirror_ensure(m)) {
+            fprintf(stderr, "WARN: cannot allocate the host KV mirror; skipping the GPU->CPU "
+                            "KV flush (CPU decode would read a NULL cache)\n");
+            return NULL;
+        }
         /* Flush only the layers the DEVICE holds. The device cache is sized
          * gpu_kv_layers and indexed from 0, so flushing "all attention layers"
          * reads past its end AND overwrites the host rows owned by the CPU half
@@ -7246,6 +7258,7 @@ void _kv_compare_prefills(model_t *m, int *tokens, int n_tokens, int device) {
 
     /* === STEP 2: CPU prefill === */
     fprintf(stderr, "[KV_COMP] CPU prefill starting...\n");
+    if (!kv_mirror_ensure(m)) { fprintf(stderr, "[KV_COMP] ERROR: no host KV mirror\n"); return; }
     memset(s->key_cache, 0, layer_k * (size_t)n_attn);
     memset(s->val_cache, 0, layer_v * (size_t)n_attn);
     model_forward_prefill(m, tokens, n_tokens, 0, NULL);

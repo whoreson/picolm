@@ -2025,6 +2025,13 @@ static void handle_slots_post(SOCKET sock, const char *body) {
             const int gpu_dev = model->gpu.device;
             int n_attn_ord = model->gpu.gpu_kv_layers;
             if (n_attn_ord <= 0) n_attn_ord = picolm_count_attn_layers(model);
+            /* The host mirror is lazy: this flush is about to write into it. */
+            if (!kv_mirror_ensure(model)) {
+                http_send(sock, 500, "application/json",
+                    "{\"error\":{\"message\":\"Cannot allocate the host KV mirror to save "
+                    "the slot\"}}");
+                return;
+            }
             if (!picolm_gpu_kv_flush_to_cpu(model->state.key_cache, model->state.val_cache,
                                             n_attn_ord, model->config.max_seq_len, srv.kv_pos,
                                             model->state.kv_row_size_k, model->state.kv_row_size_v,
@@ -2572,8 +2579,11 @@ static void handle_slots_post(SOCKET sock, const char *body) {
         srv.last_prompt_len = 0;
         checkpoint_clear();
 
-        /* Zero the KV cache */
-        memset(srv.model.state.key_cache, 0, srv.model.state.kv_size);
+        /* Zero the KV cache. With the lazy mirror this is a no-op when nothing
+         * ever needed the host side (pure GPU, no prior save/CPU fallback), which
+         * is exactly right: the device cache is cleared separately below/above. */
+        if (srv.model.state.key_cache && srv.model.state.kv_size)
+            memset(srv.model.state.key_cache, 0, srv.model.state.kv_size);
 
         cJSON *root = cJSON_CreateObject();
         cJSON_AddNumberToObject(root, "id_slot", 0);

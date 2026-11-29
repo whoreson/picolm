@@ -1048,6 +1048,22 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
     /* GQA layout: each position stores one GQA row, not n_kv_heads rows */
     size_t sz_kv = (size_t)kv_layers * c->max_seq_len * (sz_k_row + sz_v_row);
 
+    /* The host KV mirror (s->key_cache / s->val_cache) is LAZY: its storage is
+     * NOT part of this allocation any more. Its only readers are the paths
+     * where the CPU actually runs attention -- CPU prefill/decode, the GPU->CPU
+     * handover flush, a slot save, and PICOLM_KV_COMPARE. In pure GPU mode
+     * nothing reads it: the device cache is authoritative and, per the note
+     * above the KV store in model_ssm.c, the mirrors are deliberately not
+     * updated per token.
+     *
+     * It used to be allocated unconditionally at max_seq_len, which for
+     * Qwen3.6-27B at -c 100000 tq4 was 1757.81 MB of system RAM held for the
+     * whole process on top of the 1756 MB the GPU already had. Deferring costs
+     * nothing: the first CPU-attention path calls kv_mirror_ensure(), which
+     * allocates exactly the same buffer. Same pattern as the is_deepseek2 case
+     * above, which zeroes kv_layers to avoid paying for a cache never touched. */
+    s->kv_mirror_bytes = sz_kv;   /* what kv_mirror_ensure() must allocate */
+
     const char *kv_name_k = "f16";
     const char *kv_name_v = "f16";
     if (kv_type_k == KV_CACHE_Q8_0) kv_name_k = "q8_0";
@@ -1058,14 +1074,14 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
     else if (kv_type_v == KV_CACHE_Q4_0) kv_name_v = "q4_0";
     else if (kv_type_v == KV_CACHE_TQ3) kv_name_v = "tq3";
     else if (kv_type_v == KV_CACHE_TQ4) kv_name_v = "tq4";
-    fprintf(stderr, "Allocating %.2f MB for runtime state (+ %.2f MB KV cache [%s/%s])\n",
+    fprintf(stderr, "Allocating %.2f MB for runtime state (+ %.2f MB KV cache [%s/%s], lazy)\n",
             (double)total / (1024.0 * 1024.0),
             (double)sz_kv / (1024.0 * 1024.0), kv_name_k, kv_name_v);
 
     /* Use mmap on POSIX for large allocations to avoid address space
      * collisions with the GGUF file mmap. On Windows, use calloc. */
     {
-        size_t total_alloc = total + sz_kv;
+        size_t total_alloc = total;   /* KV mirror is lazy: see kv_mirror_ensure() */
         void *base = NULL;
 #ifdef _WIN32
         base = calloc(1, total_alloc);
@@ -1101,11 +1117,14 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
 #endif
 
         s->mem_block = base;
-        s->mem_size = total + sz_kv;
+        s->mem_size = total;
 
-        /* KV cache follows mem_block contiguously */
-        s->kv_block = (char *)base + total;
-        s->kv_size = sz_kv;
+        /* The KV mirror is a SEPARATE, lazily-created allocation (kv_mirror_ensure).
+         * It is deliberately not contiguous with mem_block any more: in GPU mode
+         * it is usually never created at all. Freeing is handled separately in
+         * the teardown path, which checks kv_block != NULL. */
+        s->kv_block = NULL;
+        s->kv_size = 0;
     }
 
     /* Populate KV layer mapping */
@@ -1231,11 +1250,15 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
     p += n_norm; /* skip norm weights area (includes output_norm in n_norm count) */
 
     /* KV cache pointers: K layers first, then V layers (all layers, SSM layers just don't use their slots)
-     * GQA layout: [layer][pos] * kv_row_size, with head offset = h * kv_head_stride */
-    size_t layer_stride_k = (size_t)c->max_seq_len * sz_k_row;
-    uint8_t *kb = (uint8_t *)s->kv_block;
-    s->key_cache = kb;
-    s->val_cache = kb + (size_t)kv_layers * layer_stride_k;
+     * GQA layout: [layer][pos] * kv_row_size, with head offset = h * kv_head_stride
+     *
+     * kv_block is NULL here: the mirror is created on demand by
+     * kv_mirror_ensure(), which also fills these two pointers. They must stay
+     * NULL until then so a stray read is a clean segfault in the one place
+     * that forgot to call it, not a silent write into unrelated memory. */
+    s->kv_layers_mirror = kv_layers;
+    s->key_cache = NULL;
+    s->val_cache = NULL;
 
     /* SSM state buffers (Qwen3.5) */
     if (c->has_ssm) {
@@ -1878,8 +1901,59 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
     return 0;
 }
 
-/* Forward declaration for SSM v-head remap function (used during GPU weight upload,
- * defined later in the file) */
+/* Create the host KV mirror on first use.
+ *
+ * s->key_cache / s->val_cache are the CPU-side copy of the KV cache. Only the
+ * paths where the CPU itself runs attention need them: CPU prefill/decode, the
+ * GPU->CPU handover flush (model_ssm.c), a slot save/restore, and
+ * PICOLM_KV_COMPARE. In pure GPU mode the device cache is authoritative and the
+ * mirrors are deliberately not updated per token, so allocating them at load
+ * time burned max_seq_len-of-KV worth of system RAM (1757.81 MB for
+ * Qwen3.6-27B at -c 100000 tq4) for nothing.
+ *
+ * Idempotent. Returns 1 if the mirror is usable afterwards, 0 on OOM. */
+int kv_mirror_ensure(model_t *m) {
+    if (!m) return 0;
+    run_state_t *s = &m->state;
+    model_config_t *c = &m->config;
+    if (s->key_cache) return 1;                       /* already created */
+    if (s->kv_mirror_bytes == 0) return 1;            /* nothing to hold (MLA / 0 KV layers) */
+
+    void *base = NULL;
+#ifdef _WIN32
+    base = calloc(1, s->kv_mirror_bytes);
+    if (!base) {
+        fprintf(stderr, "OOM: KV mirror calloc failed for %zu bytes\n", s->kv_mirror_bytes);
+        return 0;
+    }
+#elif defined(PICOLM_DOS)
+    base = calloc(1, s->kv_mirror_bytes);
+    if (!base) {
+        fprintf(stderr, "OOM: KV mirror malloc failed for %zu bytes\n", s->kv_mirror_bytes);
+        return 0;
+    }
+#else
+    /* mmap for the same reason the main arena uses it: a large anonymous mapping
+     * is cheap to reserve and only faults in the pages actually touched, so a
+     * CPU fallback at position 500 does not pay for max_seq_len. */
+    base = mmap(NULL, s->kv_mirror_bytes, PROT_READ|PROT_WRITE,
+                MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) {
+        fprintf(stderr, "OOM: KV mirror mmap failed for %zu bytes: %s\n",
+                s->kv_mirror_bytes, strerror(errno));
+        return 0;
+    }
+#endif
+
+    s->kv_block = base;
+    s->kv_size = s->kv_mirror_bytes;
+    /* Same layout the eager path used: K layers first, then V layers. */
+    const size_t layer_stride_k = (size_t)c->max_seq_len * s->kv_row_size_k;
+    s->key_cache = (uint8_t *)base;
+    s->val_cache = (uint8_t *)base + (size_t)s->kv_layers_mirror * layer_stride_k;
+    return 1;
+}
+
 
 /* ---- Public API ---- */
 
@@ -3644,6 +3718,9 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
                 pos, m->config.max_seq_len);
         return m->state.logits;
     }
+    /* The host KV mirror is lazy: this is the CPU attention path, so make sure
+     * it exists before any layer writes s->key_cache / s->val_cache. */
+    if (!kv_mirror_ensure(m)) return NULL;
     /* Gemma-3n has a fundamentally different architecture */
     if (m->config.is_gemma3n) {
         return model_forward_gemma3n(m, token, pos);
@@ -4409,7 +4486,9 @@ void model_free(model_t *m) {
     m->state.mm_down_alloc = 0;
 
     if (m->state.mem_block) {
-        /* mem_block and kv_block are contiguously allocated; release */
+        /* mem_block is its own allocation. kv_block (the lazy KV mirror) is a
+         * SEPARATE allocation made by kv_mirror_ensure(), so it is released
+         * separately -- in GPU mode it usually does not exist at all. */
 #ifdef _WIN32
         free(m->state.mem_block);
 #elif defined(PICOLM_DOS)
@@ -4418,8 +4497,20 @@ void model_free(model_t *m) {
         munmap(m->state.mem_block, m->state.mem_size);
 #endif
         m->state.mem_block = NULL;
+    }
+    if (m->state.kv_block) {
+#ifdef _WIN32
+        free(m->state.kv_block);
+#elif defined(PICOLM_DOS)
+        free(m->state.kv_block);
+#else
+        munmap(m->state.kv_block, m->state.kv_size);
+#endif
         m->state.kv_block = NULL;
     }
+    m->state.key_cache = NULL;
+    m->state.val_cache = NULL;
+    m->state.kv_size = 0;
     /* Unmap all split files */
     for (int i = 0; i < m->n_splits; i++) {
         munmap_one_file(&m->splits[i]);
@@ -5924,6 +6015,8 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
         fprintf(stderr, "WARN: prefill truncating %d->%d tokens (start_pos=%d, max_seq_len=%d)\n",
                 orig, n_tokens, start_pos, m->config.max_seq_len);
     }
+    /* CPU attention path: the host KV mirror is lazy, create it now. */
+    if (!kv_mirror_ensure(m)) return NULL;
 
     /* A one-token prefill is a decode step.
      *

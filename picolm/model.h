@@ -826,9 +826,15 @@ typedef struct {
     size_t mem_size;
     int mem_block_alloc_type; /* 0=calloc, 1=VirtualAlloc/mmap */
 
-    /* Separate allocation for KV cache */
+    /* Separate allocation for KV cache. LAZY: kv_block is NULL until
+     * kv_mirror_ensure() runs, and is never created at all when the GPU owns
+     * the KV cache and nothing falls back to a CPU attention path. */
     void *kv_block;
     size_t kv_size;
+    /* Bytes kv_mirror_ensure() must allocate when it is first called, and the
+     * number of KV layers the mirror holds. Set by allocate_run_state(). */
+    size_t kv_mirror_bytes;
+    int kv_layers_mirror;
 
     /* KV cache layer mapping (for SSM/mixed models).
      * kv_layer_map[l] = 1 if layer l has KV cache (attention layer), 0 if SSM layer.
@@ -984,6 +990,17 @@ size_t layer_weight_size(model_t *m, int l);
 /* Run one forward pass. Returns pointer to logits[vocab_size]. */
 int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv_type_v,
                        int k_cache_hadamard, int v_cache_hadamard, int n_threads);
+
+/* Create the host KV mirror (s->key_cache / s->val_cache) on first use.
+ *
+ * The mirror is lazy because in pure GPU mode nothing reads it: the device KV
+ * cache is authoritative and the host copy is deliberately not kept up to date
+ * per token. Only CPU-attention paths need it -- CPU prefill/decode, the
+ * GPU->CPU handover flush, slot save/restore, PICOLM_KV_COMPARE -- and each of
+ * those calls this first. Idempotent; returns 1 on success (including the
+ * already-created case), 0 on OOM. */
+int kv_mirror_ensure(model_t *m);
+
 float *model_forward(model_t *m, int token, int pos);
 
 /* Run only layers [l_lo, l_hi), optionally skipping the embedding lookup and
