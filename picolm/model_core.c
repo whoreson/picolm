@@ -6030,20 +6030,13 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
     /* CPU attention path: the host KV mirror is lazy, create it now. */
     if (!kv_mirror_ensure(m)) return NULL;
 
-    /* A one-token prefill is a decode step.
-     *
-     * The batched prefill paths below are built around amortising one weight
-     * pass over many activation columns, and they are only *validated* against
-     * the per-token forward. For n_tokens == 1 the amortisation is zero and the
-     * batched bookkeeping is pure overhead (on GLM-5: 441 ms per token through
-     * model_forward_prefill() vs 269 ms through model_forward()).
-     *
-     * This is not a corner case: the HTTP server's checkpoint-driven chunking
-     * cuts the prefill at n_prompt - checkpoint_tail_offset to keep a rewind
-     * point one token before the end, so every server request ends with a
-     * 1-token chunk. Routing it to model_forward() also makes the output of
-     * that last token identical to the decode path's, by construction. */
-    if (n_tokens == 1) {
+    /* A one-token prefill is a decode step — BUT ONLY when running the full
+     * layer range. When called as the CPU tail of a PICOLM_NGL hybrid split
+     * (l_lo > 0), delegating to model_forward() would rerun ALL layers from
+     * 0 with gpu_ok=1, clobbering the GPU prefill's work and poisoning the
+     * CUDA context. In that case, fall through to the batched prefill path
+     * which respects l_lo/l_hi. */
+    if (n_tokens == 1 && l_lo == 0 && l_hi == m->config.n_layers - m->config.n_mtp_layers) {
         return model_forward(m, tokens[0], start_pos);
     }
 
