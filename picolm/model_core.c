@@ -2341,6 +2341,23 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                      * Spark support; the weights are still uploaded so that work
                      * can start from a warm cache. */
                     if (c->is_spark25) { eligible = 0; el_reason = 9; }
+                    /* DeepSeek V3 (deepseek2): the MLA attention (partial
+                     * RoPE on compressed KV, q-projection via LORA-style
+                     * q_k_up/q_k_down, wkv_b combined bias) and MoE FFN with
+                     * shared+noupx experts have no GPU forward kernels.
+                     * Running model_forward_gpu would compute a plain
+                     * attention network and emit fluent-looking garbage.
+                     * Veto; weights stay uploaded for future kernel work. */
+                    if (c->is_deepseek2) { eligible = 0; el_reason = 12; }
+                    /* GLM-5 (glm5next): MLA attention with q/kv LORA projection,
+                     * KDA (knowledge distillation attention) layers mixed with MLA,
+                     * DSA indexer (top-k pool attention), hyper-connections with
+                     * Sinkhorn-normalized 2-stream routing, MoE FFN with clamped
+                     * SiGLU and per-expert scaling/renorm, plus nextn prediction.
+                     * None of this has GPU kernels. Running model_forward_gpu would
+                     * skip all the special machinery and emit fluent-looking garbage.
+                     * Veto; weights stay uploaded for future kernel work. */
+                    if (c->is_glm5) { eligible = 0; el_reason = 13; }
                     /* PICOLM_NGL with a partial layer count is NOT supported by
                      * the GPU pipeline. n_gpu_layers only limits how many layers
                      * get uploaded; model_forward_gpu()/_prefill_gpu_ubatch()
@@ -2698,6 +2715,10 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                         else if (el_reason == 2) reason = "KV cache not F16 (GPU attention requires F16 std430)";
                         else if (el_reason == 9) reason = "Spark-X2.5 not implemented by the GPU decode pipeline "
                                                         "(no head-wise attn gate / per-layer SWA rope dim)";
+                        else if (el_reason == 12) reason = "DeepSeek V3 not implemented by the GPU decode pipeline "
+                                                           "(no MLA attention / MoE FFN kernels)";
+                        else if (el_reason == 13) reason = "GLM-5 not implemented by the GPU decode pipeline "
+                                                           "(no MLA/KDA/DSA/hyper-connection/nextn kernels)";
                         else if (el_reason == 11) reason = "PICOLM_NGL is a partial layer count and the GPU "
                                                          "pipeline has no hybrid CPU/GPU layer split "
                                                          "(unset PICOLM_NGL to use the GPU)";
