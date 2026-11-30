@@ -5093,6 +5093,8 @@ int server_main(server_config_t *sc) {
     }
 
     /* Load model once at startup */
+    if (sc->ngl != -9999) model_set_ngl(sc->ngl);
+
     if (server_init(sc->model_path, sc->num_threads, sc->do_prefault, sc->context_override, sc->mem_mb,
                     sc->checkpoint_max, sc->checkpoint_interval, sc->checkpoint_interval_gen, sc->checkpoint_tail_offset,
                     sc->checkpoint_rolling_interval,

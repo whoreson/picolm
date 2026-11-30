@@ -396,10 +396,15 @@ void model_prefault(model_t *m) {
  * would otherwise need to be updated for. */
 static rope_cli_overrides_t g_rope_overrides;
 static int g_rope_overrides_set = 0;
+static int g_cli_ngl = -9999; /* -9999 = not set; 0 = no GPU layers; >0 = n layers; other <0 = all */
 
 void model_set_rope_overrides(const rope_cli_overrides_t *ov) {
     g_rope_overrides = *ov;
     g_rope_overrides_set = 1;
+}
+
+void model_set_ngl(int ngl) {
+    g_cli_ngl = ngl;
 }
 
 /* Apply CLI overrides on top of whatever parse_gguf() (or the safetensors
@@ -2126,15 +2131,38 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
             int q_dim = c->n_heads * c->head_dim;
             int kv_dim = c->n_kv_heads * c->head_dim;
             int uploaded = 0, attempted = 0;
-            /* PICOLM_NGL: number of GPU layers (like llama.cpp -ngl, 0 or -1 = all) */
+            /* NGL: number of GPU layers. Precedence: -ngl CLI > PICOLM_NGL env > default (all).
+             * Semantics: 0 = no GPU layers (weights on CPU, GPU available for dispatch),
+             *             N>0 = first N layers on GPU, N<0 = all layers on GPU. */
             int ngl = c->n_layers;
-            { const char *ngl_env = getenv("PICOLM_NGL");
-              if (ngl_env) { int v = atoi(ngl_env);
-                if (v > 0 && v < c->n_layers) ngl = v;
-                else if (v <= 0) ngl = c->n_layers; }
-              m->gpu.n_gpu_layers = ngl; }
-            if (ngl < c->n_layers)
-                fprintf(stderr, "INFO: GPU layers = %d/%d (PICOLM_NGL=%s)\n", ngl, c->n_layers, getenv("PICOLM_NGL"));
+            const char *ngl_source = NULL;
+            {
+                if (g_cli_ngl != -9999) {
+                    int v = g_cli_ngl;
+                    if (v < 0) { ngl = c->n_layers; ngl_source = "CLI"; }
+                    else if (v == 0) { ngl = 0; ngl_source = "CLI"; }
+                    else if (v < c->n_layers) { ngl = v; ngl_source = "CLI"; }
+                    else { ngl = c->n_layers; ngl_source = "CLI"; }
+                } else {
+                    const char *ngl_env = getenv("PICOLM_NGL");
+                    if (ngl_env) {
+                        int v = atoi(ngl_env);
+                        if (v < 0) { ngl = c->n_layers; ngl_source = "PICOLM_NGL"; }
+                        else if (v == 0) { ngl = 0; ngl_source = "PICOLM_NGL"; }
+                        else if (v < c->n_layers) { ngl = v; ngl_source = "PICOLM_NGL"; }
+                        else { ngl = c->n_layers; ngl_source = "PICOLM_NGL"; }
+                    }
+                }
+            }
+            m->gpu.n_gpu_layers = ngl;
+            if (ngl_source) {
+                if (ngl == 0)
+                    fprintf(stderr, "INFO: GPU layers = 0/%d (%s, no offload)\n", c->n_layers, ngl_source);
+                else if (ngl < c->n_layers)
+                    fprintf(stderr, "INFO: GPU layers = %d/%d (%s)\n", ngl, c->n_layers, ngl_source);
+                else
+                    fprintf(stderr, "INFO: GPU layers = %d/%d (all, %s)\n", ngl, c->n_layers, ngl_source);
+            }
 
             /* Output projection: [vocab_size, n_embd] */
             attempted++;

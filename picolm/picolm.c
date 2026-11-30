@@ -380,6 +380,9 @@ static void usage(const char *prog) {
     fprintf(stderr, "  -ctv <type>    Val cache type: f16, q8_0, q4_0, tq3, tq4 (default: f16)\n");
     fprintf(stderr, "  -khad          Apply Walsh-Hadamard rotation to K cache before quantization\n");
     fprintf(stderr, "  -vhad          Apply Walsh-Hadamard rotation to V cache before quantization\n");
+#ifdef PICOLM_GPU
+    fprintf(stderr, "  -ngl <int>      Layers to offload to GPU: 0=none, N>0=first N, <0=all\n");
+#endif
     fprintf(stderr, "\nSSM checkpoint options (Qwen3.5/3.6 only, no-op for other models):\n");
     fprintf(stderr, "  --checkpoint-max <N>        Max checkpoints to keep (default: 3 in --server, 0 otherwise)\n");
     fprintf(stderr, "  --checkpoint-every-nt <N>   Checkpoint every N tokens during prefill (default: 256)\n");
@@ -1567,6 +1570,7 @@ int main(int argc, char **argv) {
 #endif
     int    do_attn_diff = 0;  /* --gpu-attn-diff n_tok n_heads n_kv_heads head_dim */
     int    do_attn_scalar_diff = 0;  /* --gpu-attn-scalar-diff */
+    int    cli_ngl = -9999;    /* -ngl: GPU layer count (-9999=unset, 0=none, >0=n, <0=all) */
 #ifdef PICOLM_GPU
     int    attn_n_tok = 64, attn_n_heads = 40, attn_n_kv = 8, attn_head_dim = 128;
 #endif
@@ -1757,6 +1761,8 @@ int main(int argc, char **argv) {
             k_cache_hadamard = 1;
         } else if (strcmp(argv[i], "-vhad") == 0) {
             v_cache_hadamard = 1;
+        } else if (strcmp(argv[i], "-ngl") == 0 && i + 1 < argc) {
+            cli_ngl = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--checkpoint-max") == 0 && i + 1 < argc) {
             checkpoint_max = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--checkpoint-every-nt") == 0 && i + 1 < argc) {
@@ -1884,6 +1890,7 @@ int main(int argc, char **argv) {
      * code path that calls model_load()/model_load_safetensors() below,
      * including --benchmark-ctx's own separate model_load() call. */
     model_set_rope_overrides(&rope_ov);
+    if (cli_ngl != -9999) model_set_ngl(cli_ngl);
 
     /* --gpu-attn-diff: attention kernel diff test (FA2 vs scalar) */
 #ifdef PICOLM_GPU
@@ -2077,6 +2084,7 @@ int main(int argc, char **argv) {
         sc.benchmark_live = benchmark_live;
         sc.grammar_file = grammar_file;
         sc.grammar_root = grammar_root;
+        sc.ngl = cli_ngl;
         #ifdef PICOLM_SERVER
         return server_main(&sc);
 #else

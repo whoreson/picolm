@@ -35,6 +35,7 @@ typedef struct {
     int benchmark_live;  /* --benchmark-live: per-layer timing during generation */
     const char *grammar_file;      /* --grammar <file> for the server */
     const char *grammar_root;      /* --grammar-root <rule> for the server */
+    int ngl;                       /* -ngl: GPU layer count (0=unset) */
 } server_config_t;
 
 /* Start the HTTP server. Blocks until interrupted.
