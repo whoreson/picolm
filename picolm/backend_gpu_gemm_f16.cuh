@@ -48,7 +48,8 @@
 
 enum { GEMMF_Q5_K = 5, GEMMF_IQ6_K = 7, GEMMF_Q6_K = 6, GEMMF_Q8_0 = 8,
        GEMMF_IQ4_K = 9, GEMMF_IQ3_XXS = 10, GEMMF_IQ4_XS = 11, GEMMF_IQ3_K = 12,
-       GEMMF_IQ2_K = 13, GEMMF_IQ3_S = 14, GEMMF_IQ2_XS = 15, GEMMF_IQ2_S = 16 };
+       GEMMF_IQ2_K = 13, GEMMF_IQ3_S = 14, GEMMF_IQ2_XS = 15, GEMMF_IQ2_S = 16,
+    GEMMF_IQ2_XXS = 17 };
 
 /* smem bytes per row per raw stage (includes Q6_K's alignment window; IQ6_K
  * blocks are 212 bytes too, but 4-byte aligned so no window is needed.
@@ -59,7 +60,8 @@ static inline FA3_HD int gemmf_stage_bytes(int fmt) {
          : fmt == GEMMF_IQ4_K ? 144 : fmt == GEMMF_IQ3_XXS ? 100
          : fmt == GEMMF_IQ4_XS ? 136 : fmt == GEMMF_IQ3_K ? 112
          : fmt == GEMMF_IQ2_K ? 76 : fmt == GEMMF_IQ3_S ? 112
-         : fmt == GEMMF_IQ2_XS ? 76 : fmt == GEMMF_IQ2_S ? 84 : 68;
+         : fmt == GEMMF_IQ2_XS ? 76 : fmt == GEMMF_IQ2_S ? 84
+         : fmt == GEMMF_IQ2_XXS ? 68 : 68;
 }
 /* 64-wide K slabs per raw stage */
 static inline FA3_HD int gemmf_slabs_per_stage(int fmt) { return fmt == GEMMF_Q8_0 ? 1 : 4; }
@@ -141,6 +143,147 @@ static const uint32_t *const gemmf_iq3sg_grid = picolm_iq3s_grid();
  * copy in backend_gpu_dequant.cuh; the emulator has no __device__ and no
  * dequant.cuh include, and quant.c's table is static (no accessor), so it
  * carries its own copy (verified byte-identical by the identity test). */
+/* IQ2_XXS table: the 256-entry packed 8-byte grid (iq2xxs_grid in quant.c,
+ * byte j of the uint64 = value j). The device build aliases the __device__
+ * copy in backend_gpu_dequant.cuh; the emulator carries its own copy
+ * (verified byte-identical by the identity test). The sign table is shared
+ * with IQ2_XS (ksigns_iq2xs). */
+#ifdef PICOLM_FA3_EMU
+static const uint64_t gemmf_iq2xxsg[256] = {
+    0x0808080808080808ull, 0x080808080808082bull,
+    0x0808080808081919ull, 0x0808080808082b08ull,
+    0x0808080808082b2bull, 0x0808080808190819ull,
+    0x0808080808191908ull, 0x08080808082b0808ull,
+    0x08080808082b082bull, 0x08080808082b2b08ull,
+    0x08080808082b2b2bull, 0x0808080819080819ull,
+    0x0808080819081908ull, 0x0808080819190808ull,
+    0x0808080819192b08ull, 0x08080808192b0819ull,
+    0x08080808192b1908ull, 0x080808082b080808ull,
+    0x080808082b08082bull, 0x080808082b082b2bull,
+    0x080808082b2b082bull, 0x0808081908080819ull,
+    0x0808081908081908ull, 0x0808081908190808ull,
+    0x0808081908191919ull, 0x0808081919080808ull,
+    0x080808192b081908ull, 0x080808192b192b08ull,
+    0x0808082b08080808ull, 0x0808082b0808082bull,
+    0x0808082b082b082bull, 0x0808082b2b08082bull,
+    0x0808190808080819ull, 0x0808190808081908ull,
+    0x0808190808190808ull, 0x08081908082b0819ull,
+    0x08081908082b1908ull, 0x0808190819080808ull,
+    0x080819081908082bull, 0x0808190819082b08ull,
+    0x08081908192b0808ull, 0x080819082b080819ull,
+    0x080819082b081908ull, 0x080819082b190808ull,
+    0x080819082b2b1908ull, 0x0808191908080808ull,
+    0x080819190808082bull, 0x0808191908082b08ull,
+    0x08081919082b0808ull, 0x080819191908192bull,
+    0x08081919192b2b19ull, 0x080819192b080808ull,
+    0x080819192b190819ull, 0x0808192b08082b19ull,
+    0x0808192b08190808ull, 0x0808192b19080808ull,
+    0x0808192b2b081908ull, 0x0808192b2b2b1908ull,
+    0x08082b0808080808ull, 0x08082b0808081919ull,
+    0x08082b0808082b08ull, 0x08082b0808191908ull,
+    0x08082b08082b2b08ull, 0x08082b0819080819ull,
+    0x08082b0819081908ull, 0x08082b0819190808ull,
+    0x08082b081919082bull, 0x08082b082b082b08ull,
+    0x08082b1908081908ull, 0x08082b1919080808ull,
+    0x08082b2b0808082bull, 0x08082b2b08191908ull,
+    0x0819080808080819ull, 0x0819080808081908ull,
+    0x0819080808190808ull, 0x08190808082b0819ull,
+    0x0819080819080808ull, 0x08190808192b0808ull,
+    0x081908082b081908ull, 0x081908082b190808ull,
+    0x081908082b191919ull, 0x0819081908080808ull,
+    0x0819081908082b08ull, 0x08190819082b0808ull,
+    0x0819081919190808ull, 0x0819081919192b2bull,
+    0x081908192b080808ull, 0x0819082b082b1908ull,
+    0x0819082b19081919ull, 0x0819190808080808ull,
+    0x0819190808082b08ull, 0x08191908082b0808ull,
+    0x08191908082b1919ull, 0x0819190819082b19ull,
+    0x081919082b080808ull, 0x0819191908192b08ull,
+    0x08191919192b082bull, 0x0819192b08080808ull,
+    0x0819192b0819192bull, 0x08192b0808080819ull,
+    0x08192b0808081908ull, 0x08192b0808190808ull,
+    0x08192b0819080808ull, 0x08192b082b080819ull,
+    0x08192b1908080808ull, 0x08192b1908081919ull,
+    0x08192b192b2b0808ull, 0x08192b2b19190819ull,
+    0x082b080808080808ull, 0x082b08080808082bull,
+    0x082b080808082b2bull, 0x082b080819081908ull,
+    0x082b0808192b0819ull, 0x082b08082b080808ull,
+    0x082b08082b08082bull, 0x082b0819082b2b19ull,
+    0x082b081919082b08ull, 0x082b082b08080808ull,
+    0x082b082b0808082bull, 0x082b190808080819ull,
+    0x082b190808081908ull, 0x082b190808190808ull,
+    0x082b190819080808ull, 0x082b19081919192bull,
+    0x082b191908080808ull, 0x082b191919080819ull,
+    0x082b1919192b1908ull, 0x082b192b2b190808ull,
+    0x082b2b0808082b08ull, 0x082b2b08082b0808ull,
+    0x082b2b082b191908ull, 0x082b2b2b19081908ull,
+    0x1908080808080819ull, 0x1908080808081908ull,
+    0x1908080808190808ull, 0x1908080808192b08ull,
+    0x19080808082b0819ull, 0x19080808082b1908ull,
+    0x1908080819080808ull, 0x1908080819082b08ull,
+    0x190808081919192bull, 0x19080808192b0808ull,
+    0x190808082b080819ull, 0x190808082b081908ull,
+    0x190808082b190808ull, 0x1908081908080808ull,
+    0x19080819082b0808ull, 0x19080819192b0819ull,
+    0x190808192b080808ull, 0x190808192b081919ull,
+    0x1908082b08080819ull, 0x1908082b08190808ull,
+    0x1908082b19082b08ull, 0x1908082b1919192bull,
+    0x1908082b192b2b08ull, 0x1908190808080808ull,
+    0x1908190808082b08ull, 0x19081908082b0808ull,
+    0x190819082b080808ull, 0x190819082b192b19ull,
+    0x190819190819082bull, 0x19081919082b1908ull,
+    0x1908192b08080808ull, 0x19082b0808080819ull,
+    0x19082b0808081908ull, 0x19082b0808190808ull,
+    0x19082b0819080808ull, 0x19082b0819081919ull,
+    0x19082b1908080808ull, 0x19082b1919192b08ull,
+    0x19082b19192b0819ull, 0x19082b192b08082bull,
+    0x19082b2b19081919ull, 0x19082b2b2b190808ull,
+    0x1919080808080808ull, 0x1919080808082b08ull,
+    0x1919080808190819ull, 0x1919080808192b19ull,
+    0x19190808082b0808ull, 0x191908082b080808ull,
+    0x191908082b082b08ull, 0x1919081908081908ull,
+    0x191908191908082bull, 0x191908192b2b1908ull,
+    0x1919082b2b190819ull, 0x191919082b190808ull,
+    0x191919082b19082bull, 0x1919191908082b2bull,
+    0x1919192b08080819ull, 0x1919192b19191908ull,
+    0x19192b0808080808ull, 0x19192b0808190819ull,
+    0x19192b0808192b19ull, 0x19192b08192b1908ull,
+    0x19192b1919080808ull, 0x19192b2b08082b08ull,
+    0x192b080808081908ull, 0x192b080808190808ull,
+    0x192b080819080808ull, 0x192b0808192b2b08ull,
+    0x192b081908080808ull, 0x192b081919191919ull,
+    0x192b082b08192b08ull, 0x192b082b192b0808ull,
+    0x192b190808080808ull, 0x192b190808081919ull,
+    0x192b191908190808ull, 0x192b19190819082bull,
+    0x192b19192b081908ull, 0x192b2b081908082bull,
+    0x2b08080808080808ull, 0x2b0808080808082bull,
+    0x2b08080808082b2bull, 0x2b08080819080819ull,
+    0x2b0808082b08082bull, 0x2b08081908081908ull,
+    0x2b08081908192b08ull, 0x2b08081919080808ull,
+    0x2b08082b08190819ull, 0x2b08190808080819ull,
+    0x2b08190808081908ull, 0x2b08190808190808ull,
+    0x2b08190808191919ull, 0x2b08190819080808ull,
+    0x2b081908192b0808ull, 0x2b08191908080808ull,
+    0x2b0819191908192bull, 0x2b0819192b191908ull,
+    0x2b08192b08082b19ull, 0x2b08192b19080808ull,
+    0x2b08192b192b0808ull, 0x2b082b080808082bull,
+    0x2b082b1908081908ull, 0x2b082b2b08190819ull,
+    0x2b19080808081908ull, 0x2b19080808190808ull,
+    0x2b190808082b1908ull, 0x2b19080819080808ull,
+    0x2b1908082b2b0819ull, 0x2b1908190819192bull,
+    0x2b1908192b080808ull, 0x2b19082b19081919ull,
+    0x2b19190808080808ull, 0x2b191908082b082bull,
+    0x2b19190819081908ull, 0x2b19191919190819ull,
+    0x2b192b082b080819ull, 0x2b192b19082b0808ull,
+    0x2b2b08080808082bull, 0x2b2b080819190808ull,
+    0x2b2b08082b081919ull, 0x2b2b081908082b19ull,
+    0x2b2b082b08080808ull, 0x2b2b190808192b08ull,
+    0x2b2b2b0819190808ull, 0x2b2b2b1908081908ull,
+
+};
+#else
+#define gemmf_iq2xxsg picolm_iq2xxs_grid_dev
+#endif
+
 #ifdef PICOLM_FA3_EMU
 static const uint64_t gemmf_iq2sg[1024] = {
     0x0808080808080808ull, 0x080808080808082bull,
@@ -982,7 +1125,8 @@ picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
                  : FMT == GEMMF_IQ4_K ? 144 : FMT == GEMMF_IQ3_XXS ? 100
                  : FMT == GEMMF_IQ4_XS ? 136 : FMT == GEMMF_IQ3_K ? 112
                  : FMT == GEMMF_IQ2_K ? 76 : FMT == GEMMF_IQ3_S ? 112
-                 : FMT == GEMMF_IQ2_XS ? 76 : FMT == GEMMF_IQ2_S ? 84 : 68;
+                 : FMT == GEMMF_IQ2_XS ? 76 : FMT == GEMMF_IQ2_S ? 84
+                 : FMT == GEMMF_IQ2_XXS ? 68 : 68;
     constexpr int SPS = FMT == GEMMF_Q8_0 ? 1 : 4;    /* slabs per raw stage */
 
     FA3_DYN_SMEM_PTR(sm);
@@ -1109,6 +1253,21 @@ picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
                     const size_t A = (size_t)o * row_bytes + (size_t)c * 82;
                     const size_t wa = A & ~(size_t)3;
                     const int nb = (int)(A & 3) + 82, fw = nb >> 2;
+                    if (k < fw) fa3_cp4(dst0 + r * CB + k * 4, w + wa + k * 4);
+                    else if ((nb & 3) && k == fw)
+                        *(uint16_t *)(dst0 + r * CB + k * 4) = *(const uint16_t *)(w + wa + k * 4);
+                }
+            }
+        } else if (FMT == GEMMF_IQ2_XXS) {
+            /* IQ2_XXS block = 66 bytes = 16 four-byte chunks + 2 tail bytes,
+             * 2-byte aligned only (66 = 2*33): same alignment window, payload
+             * at stage offset (A & 3). CB = 68 covers the worst case (A&3)==2. */
+            for (int u = tid; u < BM * 17; u += GEMMF_THREADS) {
+                const int r = u / 17, k = u - r * 17, o = tile_o0 + r;
+                if (o < O) {
+                    const size_t A = (size_t)o * row_bytes + (size_t)c * 66;
+                    const size_t wa = A & ~(size_t)3;
+                    const int nb = (int)(A & 3) + 66, fw = nb >> 2;
                     if (k < fw) fa3_cp4(dst0 + r * CB + k * 4, w + wa + k * 4);
                     else if ((nb & 3) && k == fw)
                         *(uint16_t *)(dst0 + r * CB + k * 4) = *(const uint16_t *)(w + wa + k * 4);
@@ -1296,6 +1455,45 @@ picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
                     const uint32_t byte = (qs4[t >> 2] >> (8 * (t & 3))) & 0xFFu;
                     v[t] = dl * (float)(int)gemmf_iq4k_lut[tb + ((byte >> (4 * lo)) & 0xFu)];
                 }
+                for (int e = 0; e < 4; e++) o4[e] = fa3_pack2(v[2 * e], v[2 * e + 1]);
+            } else if (FMT == GEMMF_IQ2_XXS) {
+                /* IQ2_XXS (GGUF 16): 66-byte block per 256 values = 4 slabs
+                 * of 64, staged through the alignment window (payload at
+                 * rr + (A & 3), recomputed per row exactly as in issue_raw).
+                 * block_iq2_xxs layout: d(2) qs[32] as uint16 codes (2).
+                 * The reference memcpy's 8 bytes (4 consecutive uint16 codes
+                 * code0..code3) into aux32[2] per 32-value sub-block ib32:
+                 *   db = d * (0.5 + (aux32[1] >> 28)) * 0.25  (high nibble of
+                 *        code3 = the scale, 0..15)
+                 *   per l-group l = 0..3 (8 values):
+                 *     grid index = byte l of aux32[0] = low/high byte of
+                 *                  code0 (l=0,1) or code1 (l=2,3), 8-bit into
+                 *                  the 256-entry iq2xxs_grid
+                 *     signs = ksigns_iq2xs[(aux32[1] >> 7*l) & 127] (bits
+                 *             7*l..7*l+6 of code2|code3<<16, crossing the
+                 *             code2/code3 boundary for l >= 2)
+                 *     value 8l+j = db * grid_byte_j * (signs bit j ? -1 : 1)
+                 * Thread mapping: ib32 = 2*sub + (c8>>2), l = c8&3 (no scale
+                 * half split -- one scale per 32-value sub-block). All
+                 * loads uint16 (payload is only 2-aligned). */
+                const int ib32 = 2 * sub + (c8 >> 2), l = c8 & 3;
+                const size_t A2 = (size_t)(tile_o0 + r) * row_bytes + (size_t)c * 66;
+                const uint8_t *rk = rr + (A2 & 3);          /* payload start in the window */
+                const float d = fa3_f16_to_f32(gemmf_ld16(rk));
+                const int base = 2 + 8 * ib32;
+                const uint16_t code0 = (uint16_t)(rk[base] | ((uint16_t)rk[base + 1] << 8));
+                const uint16_t code1 = (uint16_t)(rk[base + 2] | ((uint16_t)rk[base + 3] << 8));
+                const uint32_t aux32b = (uint32_t)rk[base + 4] | ((uint32_t)rk[base + 5] << 8) |
+                                        ((uint32_t)rk[base + 6] << 16) | ((uint32_t)rk[base + 7] << 24);
+                const float db = d * (0.5f + (float)(aux32b >> 28)) * 0.25f;
+                const int gidx = (l < 2) ? ((l ? code0 >> 8 : code0) & 0xFF)
+                                         : ((l == 2 ? code1 : code1 >> 8) & 0xFF);
+                const uint8_t sg = gemmf_iq2xsgs[(aux32b >> (7 * l)) & 127u];
+                const uint64_t g = gemmf_iq2xxsg[gidx];
+                float v[8];
+                for (int t = 0; t < 8; t++)
+                    v[t] = db * (float)(int)(uint8_t)(g >> (8 * t)) *
+                           (((sg >> t) & 1u) ? -1.f : 1.f);
                 for (int e = 0; e < 4; e++) o4[e] = fa3_pack2(v[2 * e], v[2 * e + 1]);
             } else if (FMT == GEMMF_IQ3_XXS) {
                 /* IQ3_XXS (GGUF 18): 98-byte block per 256 values = 4 slabs of

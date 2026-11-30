@@ -37,6 +37,7 @@ picolm_quant_matmul(float *y, const float *x, const void *weights,
         case 21:             bytes_per_block = 110; break;   /* IQ3_S: 110 bytes per 256 */
         case 17:             bytes_per_block = 74; break;    /* IQ2_XS: 74 bytes per 256 */
         case 22:             bytes_per_block = 82; break;    /* IQ2_S: 82 bytes per 256 */
+        case 16:             bytes_per_block = 66; break;    /* IQ2_XXS: 66 bytes per 256 */
         case 137:            bytes_per_block = 76; break;    /* IQ2_K: 76 bytes per 256 */
         case 41:             bytes_per_block = 18; break;      /* Q1_0 */
         case 42:             bytes_per_block = 34; break;      /* Q2_0 */
@@ -320,6 +321,24 @@ picolm_quant_matmul(float *y, const float *x, const void *weights,
                 for (int j = 0; j < 256; j++) {
                     int i = bi * 256 + j;
                     sum += x[rs*s+i] * dequant_iq2_s(blk, j);
+                }
+            }
+        }
+        break;
+
+    case 16: /* GGUF_TYPE_IQ2_XXS -- 66 bytes per 256 values, 2-bit grid codes
+              * with per-32 scale (high nibble of code3) and 7-bit sign-byte
+              * lookup (dequant_iq2_xxs in backend_gpu_dequant.cuh).
+              * Per-element fallback so S==1 and f16-GEMM-declined shapes
+              * still produce correct output instead of hitting the
+              * output-zeroing default:. */
+        {
+            int n_blocks = I / 256;
+            for (int bi = gpuThreadIdx_x; bi < n_blocks; bi += gpuBlockDim_x) {
+                const void *blk = wrow + (size_t)bi * bytes_per_block;
+                for (int j = 0; j < 256; j++) {
+                    int i = bi * 256 + j;
+                    sum += x[rs*s+i] * dequant_iq2_xxs(blk, j);
                 }
             }
         }
@@ -7749,7 +7768,8 @@ int picolm_gpu_gemm_f16_launch(gpuStream_t stream, int fmt, float *y, const floa
     if (S < 1 || O < 8 || (O & 1)) return 0;
     if (fmt == GEMMF_Q5_K || fmt == GEMMF_Q6_K || fmt == GEMMF_IQ6_K || fmt == GEMMF_IQ4_K ||
         fmt == GEMMF_IQ3_XXS || fmt == GEMMF_IQ4_XS || fmt == GEMMF_IQ3_K || fmt == GEMMF_IQ2_K ||
-        fmt == GEMMF_IQ3_S || fmt == GEMMF_IQ2_XS || fmt == GEMMF_IQ2_S) { if (I % 256) return 0; }
+        fmt == GEMMF_IQ3_S || fmt == GEMMF_IQ2_XS || fmt == GEMMF_IQ2_S ||
+        fmt == GEMMF_IQ2_XXS) { if (I % 256) return 0; }
     else if (fmt == GEMMF_Q8_0) { if (I % 64) return 0; }
     else return 0;
     const int xs = x_stride > 0 ? x_stride : I, ys = y_stride > 0 ? y_stride : O;
@@ -7776,6 +7796,8 @@ int picolm_gpu_gemm_f16_launch(gpuStream_t stream, int fmt, float *y, const floa
                                        the Q6_K-style window handles the rest */
     if (fmt == GEMMF_IQ2_S && ((uintptr_t)w & 1)) return 0;   /* 82 = 2*41: rows 2-aligned only;
                                        the Q6_K-style window handles the rest */
+    if (fmt == GEMMF_IQ2_XXS && ((uintptr_t)w & 1)) return 0; /* 66 = 2*33: rows 2-aligned only;
+                                       the Q6_K-style window handles the rest */
     int dev = 0, nsm = 0, bm = 0, bn = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev);
@@ -7791,6 +7813,7 @@ int picolm_gpu_gemm_f16_launch(gpuStream_t stream, int fmt, float *y, const floa
     if (fmt == GEMMF_IQ3_S) return gemmf_launch_fmt<GEMMF_IQ3_S>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     if (fmt == GEMMF_IQ2_XS) return gemmf_launch_fmt<GEMMF_IQ2_XS>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     if (fmt == GEMMF_IQ2_S) return gemmf_launch_fmt<GEMMF_IQ2_S>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
+    if (fmt == GEMMF_IQ2_XXS) return gemmf_launch_fmt<GEMMF_IQ2_XXS>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     if (fmt == GEMMF_IQ3_XXS) return gemmf_launch_fmt<GEMMF_IQ3_XXS>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     return gemmf_launch_fmt<GEMMF_Q8_0>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
 #endif

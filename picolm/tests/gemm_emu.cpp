@@ -46,6 +46,7 @@ static size_t row_bytes_of(int fmt, int I) {
     case 14: return (size_t)(I / 256) * 110;  /* IQ3_S */
     case 15: return (size_t)(I / 256) * 74;   /* IQ2_XS */
     case 16: return (size_t)(I / 256) * 82;   /* IQ2_S */
+    case 17: return (size_t)(I / 256) * 66;   /* IQ2_XXS */
     default: return (size_t)(I / 32) * 34;    /* Q8_0 */
     }
 }
@@ -126,6 +127,14 @@ static void make_weights(std::vector<uint8_t> &w, int fmt, int I, int O) {
                                   * fp16-safe for the sane d. */
                 memcpy(blk, &d, 2);
                 b += 82; }
+            else if (fmt == 17) { /* IQ2_XXS: d at 0; qs (uint16 codes) stay
+                                  * random. Grid indices are 8-bit (full
+                                  * 256-entry table), sign indices 7-bit
+                                  * (full 128-entry table), scale nibble
+                                  * 0..15 -- all products stay fp16-safe
+                                  * for the sane d. */
+                memcpy(blk, &d, 2);
+                b += 66; }
             else { memcpy(blk, &d, 2); b += 34; }
         }
 }
@@ -143,7 +152,8 @@ static void ref_dequant(const std::vector<uint8_t> &w, int fmt, int I, int O, st
         else if (fmt == 13) dequantize_row_iq2_k(r, d, I);
         else if (fmt == 14) dequantize_row_iq3_s(r, d, I);
         else if (fmt == 15) dequantize_row_iq2_xs(r, d, I);
-        else if (fmt == 16) dequantize_row_iq2_s(r, d, I); else dequantize_row_q8_0(r, d, I);
+        else if (fmt == 16) dequantize_row_iq2_s(r, d, I);
+        else if (fmt == 17) dequantize_row_iq2_xxs(r, d, I); else dequantize_row_q8_0(r, d, I);
     }
 }
 
@@ -241,6 +251,7 @@ int main(int argc, char **argv) {
     f |= run_fmt<GEMMF_IQ3_S>(quick);
     f |= run_fmt<GEMMF_IQ2_XS>(quick);
     f |= run_fmt<GEMMF_IQ2_S>(quick);
+    f |= run_fmt<GEMMF_IQ2_XXS>(quick);
     printf(f ? "FAILED\n" : "all ok\n");
     return f;
 }
