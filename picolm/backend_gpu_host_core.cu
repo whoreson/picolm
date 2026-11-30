@@ -552,6 +552,7 @@ static int gguf_block_size(gguf_type_t qtype) {
     case 137: return 76;  /* IQ2_K: d(2)+extra(2)+scales(8)+qs(64) per 256 */
     case 21: return 110;  /* IQ3_S: d(2)+qs(64)+qh(8)+signs(32)+scales(4) per 256 */
     case 17: return 74;   /* IQ2_XS: d(2)+qs[32]u16(64)+scales(8) per 256 */
+    case 22: return 82;   /* IQ2_S: d(2)+qs(64)+qh(8)+scales(8) per 256 */
     default: return 0;
     }
 }
@@ -585,7 +586,7 @@ int picolm_gpu_tensor_upload(void **tensor,
         vals_per_block = 1;
     } else if (qtype == 10 || qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 141 ||
                qtype == 139 || qtype == 18 || qtype == 23 || qtype == 138 || qtype == 137 ||
-               qtype == 21 || qtype == 17) {
+               qtype == 21 || qtype == 17 || qtype == 22) {
         vals_per_block = 256;
         row_bytes = (size_t)((I + vals_per_block - 1) / vals_per_block) * bs;
     } else if (qtype == 41 || qtype == 42) {
@@ -686,6 +687,7 @@ int picolm_gpu_tensor_upload(void **tensor,
                           (qtype == 137) ? 76 :
                           (qtype == 21) ? 110 :
                           (qtype == 17) ? 74 :
+                          (qtype == 22) ? 82 :
                           (qtype == 14) ? GPU_BLOCK_Q6_K_SIZE :
                           (qtype == 13) ? GPU_BLOCK_Q5_K_SIZE :
                           (qtype == 12) ? GPU_BLOCK_Q4_K_SIZE :
@@ -718,6 +720,7 @@ int picolm_gpu_tensor_upload(void **tensor,
                                     (qtype == 137) ? "IQ2_K" :
                                     (qtype == 21) ? "IQ3_S" :
                                     (qtype == 17) ? "IQ2_XS" :
+                                    (qtype == 22) ? "IQ2_S" :
                                     (qtype == 141) ? "IQ6_K" : "Q6_K";
                 /* Check if IMMA is available on this GPU */
                 const char *path = "GPU dequant + IMMA";
@@ -1710,7 +1713,8 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
                           : t->qtype == GGUF_TYPE_IQ3_K ? 12
                           : t->qtype == GGUF_TYPE_IQ2_K ? 13
                           : t->qtype == GGUF_TYPE_IQ3_S ? 14
-                          : t->qtype == GGUF_TYPE_IQ2_XS ? 15 : 0;
+                          : t->qtype == GGUF_TYPE_IQ2_XS ? 15
+                          : t->qtype == GGUF_TYPE_IQ2_S ? 16 : 0;
             if (fmt && picolm_gpu_gemm_f16_launch(ctx->stream, fmt, y_dev, x_dev, t->weights,
                                                   S, I, O, (size_t)t->row_bytes, x_stride, y_stride)) {
                 gpu_dispatch_print("matmul_f16_gemm_dev");
