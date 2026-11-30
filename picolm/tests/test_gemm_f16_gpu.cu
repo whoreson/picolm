@@ -46,6 +46,7 @@ static size_t row_bytes_of(int fmt, int I) {
     case 12: return (size_t)(I / 256) * 110;  /* IQ3_K */
     case 13: return (size_t)(I / 256) * 76;   /* IQ2_K */
     case 14: return (size_t)(I / 256) * 110;  /* IQ3_S */
+    case 15: return (size_t)(I / 256) * 74;   /* IQ2_XS */
     default: return (size_t)(I / 32) * 34;    /* Q8_0 */
     }
 }
@@ -114,7 +115,8 @@ static void check(const float *y, int ys, const std::vector<float> &x, int S, in
         else if (fmt == 11) dequantize_row_iq4_xs(r, Wr[j].data(), I);
         else if (fmt == 12) dequantize_row_iq3_k(r, Wr[j].data(), I);
         else if (fmt == 13) dequantize_row_iq2_k(r, Wr[j].data(), I);
-        else if (fmt == 14) dequantize_row_iq3_s(r, Wr[j].data(), I); else dequantize_row_q8_0(r, Wr[j].data(), I);
+        else if (fmt == 14) dequantize_row_iq3_s(r, Wr[j].data(), I);
+        else if (fmt == 15) dequantize_row_iq2_xs(r, Wr[j].data(), I); else dequantize_row_q8_0(r, Wr[j].data(), I);
         for (int k = 0; k < I; k++) Wr[j][k] = h2f(f2h(Wr[j][k]));
     }
     *worst_rel = 0; *nonfinite_total = 0;
@@ -204,8 +206,8 @@ int main(void) {
     if (prop.major < 8) { printf("needs sm_80+: skipped\n"); return 0; }
     fp16_table_init();     /* quant.c's Q6_K / Q8_0 dequantisers read d through a lookup table */
     int f = 0;
-    const int fmts[10] = {5, 6, 7, 9, 10, 11, 12, 13, 14, 8};
-    for (int i = 0; i < 10; i++) {
+    const int fmts[11] = {5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 8};
+    for (int i = 0; i < 11; i++) {
         const int fmt = fmts[i];
         /* correctness: ragged shapes, then the real Qwen3.6-27B projections */
         f |= run(fmt, 100, 512, 136, "ragged");
