@@ -3763,6 +3763,18 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
 #ifdef PICOLM_GPU
     int gpu_ok = m->gpu.active;
     int gpu_dev = m->gpu.device;
+    /* A PARTIAL layer range is the CPU half of the PICOLM_NGL hybrid split.
+     * The GPU owns the KV cache of layers [0, n_gpu_layers) only: the device
+     * cache is sized gpu_kv_layers and indexed from 0, and the weight handles
+     * of every later layer are NULL. With gpu_ok left at 1 this tail would
+     * (a) store K/V into the DEVICE cache at its model-wide ordinal, i.e. past
+     * the end of that allocation (heap/VRAM corruption), and (b) run GPU
+     * attention over those out-of-range rows -- harmless-looking on the first
+     * token, garbage from the second one on. The batched
+     * model_forward_prefill_range() already clears the flag for the same
+     * reason; the single-token path must too. */
+    if (l_lo > 0 || l_hi < m->config.n_layers - m->config.n_mtp_layers)
+        gpu_ok = 0;
 #endif
     int q_full_dim = c->has_ssm ? (n_heads * head_dim * 2) : q_dim;
     int kv_dim = n_kv_heads * head_dim;

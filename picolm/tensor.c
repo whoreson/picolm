@@ -4544,9 +4544,14 @@ void matmul_dual_batch(float *out1, float *out2, const float *x, int n_batch,
     if (!W1 && !W2) return;
 
 #ifdef PICOLM_GPU
-    if (getenv("PICOLM_GPU")) {
-        fprintf(stderr, "WARN: matmul_dual_batch (CPU only, no GPU path) n=%d d=%d batch=%d qtype=%d/%d\n",
-            n, d, n_batch, qtype1, qtype2);
+    {
+        static int dual_cpu_warn;
+        if (!dual_cpu_warn && getenv("PICOLM_GPU")) {
+            dual_cpu_warn = 1;
+            fprintf(stderr,
+                "INFO: matmul_dual_batch is CPU-only (no fused GPU path); "
+                "this is expected and harmless for NGL splits\n");
+        }
     }
 #endif
 

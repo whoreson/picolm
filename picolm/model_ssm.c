@@ -5928,6 +5928,14 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
      * layers it runs, the way llama.cpp shards the cache per layer onto that
      * layer's buffer. */
     if (n_gpu_layers < c->n_layers) {
+        /* Close the recorded batch BEFORE reading the residual back. This is
+         * the same call the full-offload path makes ahead of its logits
+         * matmul: on Vulkan it ends + submits + fence-waits the command
+         * buffer (without it the dispatches are never submitted and the
+         * backend stays stuck "in batch", so the next token's
+         * batch_begin() is a no-op); on CUDA/HIP it is the stream sync that
+         * orders the kernels before the default-stream D2H below. */
+        picolm_gpu_batch_end(gpu_dev);
         picolm_gpu_memcpy(s->x, pipe_x, (size_t)dim * sizeof(float), -1, gpu_dev);
         model_forward_range(m, token, pos, n_gpu_layers,
                             c->n_layers - c->n_mtp_layers, 0, 0);
@@ -5943,13 +5951,17 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
     extern int picolm_gpu_matmul_logits(picolm_gpu_tensor_t *t,
                                          float *logits_dev, const float *x_dev,
                                          int device);
-    /* Final RMSNorm/LayerNorm */
+    /* Final RMSNorm/LayerNorm. Normalise into pipe_xb, NOT in place: the Vulkan
+     * rmsnorm shader has every thread read all of x[] for the sum of squares
+     * and then write y[i], with no barrier between the phases, so out == x is a
+     * data race (the decode logits came out scaled by ~1.5 on llvmpipe while the
+     * per-layer, out-of-place norms were fine). pipe_xb is free here. */
     if (gw->output_norm_bias_dev && c->is_gpt2) {
-        picolm_gpu_layernorm_dev(pipe_x, pipe_x,
+        picolm_gpu_layernorm_dev(pipe_xb, pipe_x,
             (float *)gw->output_norm_dev, (float *)gw->output_norm_bias_dev,
             dim, c->rms_norm_eps, gpu_dev);
     } else {
-        picolm_gpu_rmsnorm_dev(pipe_x, pipe_x,
+        picolm_gpu_rmsnorm_dev(pipe_xb, pipe_x,
                                 (float *)gw->output_norm_dev,
                                 dim, c->rms_norm_eps, gpu_dev);
     }
@@ -5962,7 +5974,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
     int logits_ok = 0;
     if (pipe_logits) {
         logits_ok = picolm_gpu_matmul_logits((picolm_gpu_tensor_t *)gw->output,
-                                                  pipe_logits, pipe_x, gpu_dev);
+                                                  pipe_logits, pipe_xb, gpu_dev);
     }
 
     if (logits_ok) {
@@ -5974,7 +5986,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
         }
     } else {
         /* Fallback: D2H hidden, CPU matmul */
-        picolm_gpu_memcpy(s->x, pipe_x, dim * sizeof(float), -1, gpu_dev);
+        picolm_gpu_memcpy(s->x, pipe_xb, dim * sizeof(float), -1, gpu_dev);
         tensor_set_repacked(m->repack_used[1] ? m->repack_buffers[1] : NULL);
         tensor_set_gpu_tensor((picolm_gpu_tensor_t *)gw->output, gpu_dev);
         matmul(s->logits, s->x, w->output, dim, c->vocab_size, w->type_output);

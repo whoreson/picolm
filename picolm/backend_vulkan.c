@@ -3574,7 +3574,7 @@ static int _kv_store_native(int is_k, int lo, int sp, int np,
 }
 
 int picolm_gpu_kv_upload_layer(int is_k, int lo, int np,
-                                const uint16_t *hr, int nkh,
+                                const void *hr, int nkh,
                                 int hd, int msl, int device) {
     if (!hr || np == 0) return 0;
     return picolm_gpu_kv_store_rows(is_k, lo, 0, np, hr,
@@ -4263,3 +4263,64 @@ int picolm_gpu_matmul_logits(picolm_gpu_tensor_t *t, float *logits_dev,
     }
     return 1;
 }
+
+// ---------------------------------------------------------------------------
+// API-conformance entry points (backend_gpu.h).
+//
+// These exist so the Vulkan backend LINKS against the current header; before
+// this the symbols were simply missing and `make vulkan` failed at link time.
+// Each one is either a real implementation or an explicit, honest refusal --
+// never a silent no-op that lets a caller believe a feature is present.
+// ---------------------------------------------------------------------------
+
+// Device KV rows are F16 only on Vulkan (the attention shaders read F16).
+// Refuse everything else (returns 0) so model_load() declines the GPU KV path
+// instead of running shaders over bytes they cannot decode.
+int picolm_gpu_kv_set_type(int kv_type_k, int kv_type_v,
+                           size_t kv_head_stride_k, size_t kv_head_stride_v,
+                           int device) {
+    (void)kv_head_stride_k; (void)kv_head_stride_v; (void)device;
+    return kv_type_k == 0 && kv_type_v == 0;   // KV_CACHE_F16 == 0
+}
+
+// The Vulkan attention shaders hard-code the default 1/sqrt(head_dim) scale.
+// 0 means "default" and is the only supported value; anything else would give
+// silently wrong attention, so say so once.
+void picolm_gpu_set_attn_scale(float scale) {
+    static int warned = 0;
+    if (scale != 0.0f && !warned++)
+        fprintf(stderr, "WARN: [VK] model-specified attention scale %g is not "
+                        "supported by the Vulkan attention shaders; output will "
+                        "be wrong (use the CPU path for this model)\n", scale);
+}
+
+// Hadamard rotation is only used with TQ3/TQ4 KV, which kv_set_type() refuses
+// on this backend, so these are unreachable; fail loudly if that ever changes.
+int picolm_gpu_hadamard(float *x, int n_heads, int head_dim, int nrot, int device) {
+    (void)x; (void)n_heads; (void)head_dim; (void)nrot; (void)device;
+    return 0;
+}
+int picolm_gpu_hadamard_batched(float *x, int S, int n_heads, int head_dim, int nrot,
+                                int x_stride, int device) {
+    (void)x; (void)S; (void)n_heads; (void)head_dim; (void)nrot; (void)x_stride; (void)device;
+    return 0;
+}
+
+// Host->device whole-cache upload (GPT-2 CPU-prefill -> GPU-decode). Not
+// implemented for Vulkan: report failure so the caller stays on the CPU.
+int picolm_gpu_kv_upload_from_cpu(const uint8_t *cpu_k, const uint8_t *cpu_v,
+                                  int n_attn_ord, int max_seq_len, int n_pos,
+                                  size_t row_sz_k, size_t row_sz_v, int device) {
+    (void)cpu_k; (void)cpu_v; (void)n_attn_ord; (void)max_seq_len; (void)n_pos;
+    (void)row_sz_k; (void)row_sz_v; (void)device;
+    return 0;
+}
+
+// Profiling / debug hooks: the Vulkan backend has no per-slot timers.
+void picolm_gpu_set_dbg_layer(int l) { (void)l; }
+int  picolm_gpu_prof_slot(const char *name) { (void)name; return -1; }
+void picolm_gpu_prof_begin(int device) { (void)device; }
+void picolm_gpu_prof_end(int slot) { (void)slot; }
+
+// Called from model_load() under PICOLM_TQ_SELFTEST only (TQ KV is CUDA/HIP).
+int picolm_gpu_tq_selftest(int device) { (void)device; return 0; }
