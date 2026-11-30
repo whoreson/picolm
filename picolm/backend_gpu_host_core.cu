@@ -1058,7 +1058,6 @@ void *picolm_gpu_upload_int(const int *host, size_t n, int device) {
     return dev;
 }
 
-extern "C"
 static int matmul_host_impl(picolm_gpu_tensor_t *t, float *y, const float *x, int S, int device) {
     if (!t || !y || !x || S < 1) return 0;
     /* Minimum I for GPU to be worthwhile vs CPU kernel launch overhead.

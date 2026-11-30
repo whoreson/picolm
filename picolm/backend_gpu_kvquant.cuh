@@ -93,6 +93,7 @@ __device__ static inline uint8_t tq4_nearest(float v) {
  *           TQ3: 3 bytes  idx0..idx7 -> 24 bits, little-endian bit stream
  *           TQ4: 4 bytes  idx0..idx7 -> 8 nibbles, low nibble first
  */
+#if defined(__CUDA_ARCH__)
 __device__ static inline void tq_quant_block_warp(float v_in, int lane,
                                                   int is_tq4, uint8_t *dst) {
     /* 1-2. rms reduction across the warp. */
@@ -146,5 +147,6 @@ __device__ static inline void tq_quant_block_warp(float v_in, int lane,
         }
     }
 }
+#endif /* __CUDA_ARCH__ */
 
 #endif /* BACKEND_GPU_KVQUANT_CUH */

@@ -109,6 +109,37 @@ static inline hipError_t picolm_hipMemcpy2D(void *dst, size_t dpitch,
 #define gpuGetLastError hipGetLastError
 #define gpuLaunchBlockPerMultiprocessor hipDeviceAttributeMaxThreadsPerMultiProcessor
 #define gpuSyncthreads __syncthreads
+/* HIP: no __syncwarp; AMD warp-synchronous model makes it a no-op */
+#define gpuSyncwarp() do {} while(0)
+/*
+ * TODO(HIP shuffle intrinsics):
+ *
+ * HIP/ROCm 6.3.3 does NOT provide any warp-shuffle intrinsics:
+ *   hipShflSync, __shfl_sync, __shfl_up_sync, __shfl_down_sync, __shfl_xor_sync
+ * are all absent.  The correct replacement is __builtin_amdgcn_ds_bpermute()
+ * (byte-indexed permute across the wavefront scratch space).
+ *
+ * However, ds_bpermute has different semantics than CUDA shuffles:
+ * - Wavefront size: 64 on CDNA/gfx9, 32 on RDNA. CUDA shuffles use warp=32.
+ * - ds_bpermute uses absolute lane indices (byte offsets), not relative offsets.
+ * - CUDA shuffles support a "width" parameter for sub-warp groups; ds_bpermute
+ *   does not -- it always operates on the full 256-byte wavefront scratch.
+ * - The mask parameter in CUDA shuffles controls which lanes participate;
+ *   ds_bpermute has no equivalent mask.
+ *
+ * Currently the existing shuffle calls (in backend_gpu_kernels.cu) are
+ * guarded by "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 300" so
+ * they are compiled out on HIP entirely. The new kvquant code
+ * (backend_gpu_kvquant.cuh) uses shuffles WITHOUT this guard and will
+ * break on HIP. It is guarded with #if defined(__CUDA_ARCH__) for now.
+ *
+ * To properly support shuffles on HIP, implement wrappers using
+ * __builtin_amdgcn_ds_bpermute with correct lane-index remapping for
+ * 64-lane wavefronts. See CUDA PTX "shfl.sync" vs AMD ISA "ds_bpermute".
+ */
+/* hipShflSync / hipShflUpSync are defined here for the benefit of any
+ * code that somehow reaches them -- but they should not be reached.
+ * All callers must be behind __CUDA_ARCH__ guards. */
 #define gpuShflSync hipShflSync
 #define gpuShflUpSync hipShflUpSync
 /* HIP has __shfl_down(var, delta, width) but no __shfl_down_sync.
@@ -228,6 +259,7 @@ static inline cudaError_t picolm_cudaMemcpy2D(void *dst, size_t dpitch,
 #define gpuEventElapsedTime cudaEventElapsedTime
 #define gpuGetLastError cudaGetLastError
 #define gpuSyncthreads __syncthreads
+#define gpuSyncwarp() __syncwarp()
 #define gpuThreadIdx_x threadIdx.x
 #define gpuThreadIdx_y threadIdx.y
 #define gpuBlockIdx_x blockIdx.x
@@ -293,10 +325,29 @@ static inline cudaError_t picolm_cudaMemcpy2D(void *dst, size_t dpitch,
 #ifdef __HIP__
 #include <hip/hip_fp16.h>
 __host__ __device__ static inline float gpu_fp16_to_fp32(uint16_t h) {
+#ifdef __HIP_DEVICE_COMPILE__
     return (float)__ushort_as_half(h);
+#else
+    /* Host-side: __ushort_as_half is device-only. Use IEEE 754 conversion. */
+    union { uint16_t u; uint8_t b[2]; } s = { h };
+    uint32_t sign = (s.b[1] >> 7) & 1;
+    int exp = ((s.b[1] >> 2) & 0x1f);
+    int mant = ((s.b[1] & 0x03) << 8) | s.b[0];
+    if (exp == 0) {
+        if (mant == 0) { uint32_t r = sign << 31; return *(float*)&r; }
+        while ((mant & 0x400) == 0) { mant <<= 1; exp--; }
+        exp++; mant &= 0x3ff;
+    }
+    uint32_t r = (sign << 31) | ((exp + 127 - 15) << 23) | (mant << 13);
+    return *(float*)&r;
+#endif
 }
 __host__ __device__ static inline uint16_t gpu_fp32_to_fp16(float f) {
+#ifdef __HIP_DEVICE_COMPILE__
     return __half_as_ushort(__float2half(f));
+#else
+    (void)f; return 0;
+#endif
 }
 
 /* Native FP16 FMA: acc += v * u, operating on half2 pairs.

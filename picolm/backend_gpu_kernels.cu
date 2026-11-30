@@ -6346,7 +6346,7 @@ picolm_gpu_attention_prefill_hmma_kernel(
         }
         for (int n = 0; n < FAV_D / 16; n++)
             for (int j = 0; j < 8; j++) o[n][j] *= alpha[(j >> 1) & 1];
-        __syncwarp();
+        gpuSyncwarp();
 
         /* O += P V. */
 #pragma unroll
@@ -6355,7 +6355,7 @@ picolm_gpu_attention_prefill_hmma_kernel(
             for (int n = 0; n < FAV_D / 16; n++)
                 fav_mma(o[n], a, *(const uint2 *)&vt_sh[16 * n + 8 * (qp >> 1) + r][k]);
         }
-        __syncwarp();   /* p_sh is rewritten next tile */
+        gpuSyncwarp();   /* p_sh is rewritten next tile */
     }
 
     for (int u = 0; u < 2; u++) {
@@ -7925,7 +7925,7 @@ picolm_gpu_attention_prefill_fa2_kernel(
         { for (int i = lt; i < 16 * FA2_TILE_K; i += 32) score_sh[(warp*FA2_TILE_Q) * FA2_TILE_K + i] = 0.0f; }
         /* Warp-level sync: each warp only reads its own score_sh region */
 #ifndef __HIP__
-        __syncwarp();
+        gpuSyncwarp();
 #else
         gpuSyncthreads();
 #endif
@@ -7972,7 +7972,7 @@ picolm_gpu_attention_prefill_fa2_kernel(
         }
         /* Warp-level sync: each warp only reads its own score_sh region */
 #ifndef __HIP__
-        __syncwarp();
+        gpuSyncwarp();
 #else
         gpuSyncthreads();
 #endif
