@@ -33,6 +33,8 @@ typedef struct {
     int viz_width;
     int viz_height;
     int benchmark_live;  /* --benchmark-live: per-layer timing during generation */
+    const char *grammar_file;      /* --grammar <file> for the server */
+    const char *grammar_root;      /* --grammar-root <rule> for the server */
 } server_config_t;
 
 /* Start the HTTP server. Blocks until interrupted.

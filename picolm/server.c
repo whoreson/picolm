@@ -679,6 +679,12 @@ static struct _server_state {
     int rolling_checkpoint_active;        /* 1 = updates enabled (set at decode start) */
     int rolling_checkpoint_valid;         /* 1 = buffer holds a real snapshot at rolling_checkpoint_n_tokens */
 
+    /* Global grammar (from --grammar / --grammar-root). Parsed once at init,
+     * the raw string is reused per-request so each request gets its own
+     * gbnf_t with fresh stacks. */
+    char *grammar_str;                    /* grammar file contents, owned by us */
+    char *grammar_root;                   /* root rule name, owned by us */
+
 #ifdef PICOLM_VIZ
     int viz_initialized;                  /* 1 if viz_init succeeded */
 #endif
@@ -1548,7 +1554,8 @@ static int server_init(const char *model_path, int num_threads, int do_prefault,
                        int checkpoint_rolling_interval,
                        kv_cache_type_t kv_type_k, kv_cache_type_t kv_type_v,
                        int k_cache_hadamard, int v_cache_hadamard,
-                       int viz_port, int viz_width, int viz_height) {
+                       int viz_port, int viz_width, int viz_height,
+                       const char *grammar_file, const char *grammar_root) {
 #ifndef PICOLM_VIZ
     (void)viz_port; (void)viz_width; (void)viz_height;
 #endif
@@ -1658,6 +1665,29 @@ static int server_init(const char *model_path, int num_threads, int do_prefault,
 
     srv.model_loaded = 1;
 
+    /* Load grammar from --grammar file */
+    if (grammar_file) {
+        FILE *gf = fopen(grammar_file, "rb");
+        if (!gf) {
+            fprintf(stderr, "[server] ERROR: cannot open grammar file '%s'\n", grammar_file);
+        } else {
+            fseek(gf, 0, SEEK_END);
+            long gs = ftell(gf);
+            rewind(gf);
+            srv.grammar_str = (char *)malloc((size_t)gs + 1);
+            if (srv.grammar_str) {
+                if ((long)fread(srv.grammar_str, 1, (size_t)gs, gf) != gs) {
+                    fprintf(stderr, "[server] ERROR: failed to read grammar file '%s'\n", grammar_file);
+                    free(srv.grammar_str); srv.grammar_str = NULL;
+                } else {
+                    srv.grammar_str[gs] = '\0';
+                }
+            }
+            fclose(gf);
+        }
+        if (grammar_root) srv.grammar_root = strdup(grammar_root);
+    }
+
 #ifdef PICOLM_VIZ
     /* Start visualization server if requested */
     srv.viz_initialized = 0;
@@ -1740,6 +1770,8 @@ static void server_free(void) {
     srv.rolling_checkpoint_active = 0;
     free(srv.checkpoint_scratch);
     srv.checkpoint_scratch = NULL;
+    free(srv.grammar_str);  srv.grammar_str = NULL;
+    free(srv.grammar_root); srv.grammar_root = NULL;
 
     if (srv.model_loaded) {
 #ifdef PICOLM_VIZ
@@ -3424,13 +3456,16 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
     if ((item = cJSON_GetObjectItem(req, "model")) && cJSON_IsString(item))
         model_name = strdup(item->valuestring);
 
-    /* Grammar constraint */
+    /* Grammar constraint: request-level override, or fall back to --grammar */
     char *grammar_str = NULL;
     char *grammar_root = NULL;
     if ((item = cJSON_GetObjectItem(req, "grammar")) && cJSON_IsString(item))
         grammar_str = strdup(item->valuestring);
     if ((item = cJSON_GetObjectItem(req, "grammar_root")) && cJSON_IsString(item))
         grammar_root = strdup(item->valuestring);
+    /* If no request-level grammar but server has --grammar, use it */
+    const char *eff_grammar = grammar_str ? grammar_str : srv.grammar_str;
+    const char *eff_root = grammar_root ? grammar_root : srv.grammar_root;
     server_gbnf_t sg = {0};
 
     cJSON_Delete(req);
@@ -3464,8 +3499,8 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
     }
 
     /* Init grammar after tokenization (need vocab + eos_id) */
-    if (grammar_str) {
-        server_gbnf_init(&sg, grammar_str, grammar_root);
+    if (eff_grammar) {
+        server_gbnf_init(&sg, eff_grammar, eff_root);
         if (sg.active)
             fprintf(stderr, "[server] %.1fms: GBNF grammar loaded (%d rules, %d start states)\n",
                     get_time_ms() - t0, sg.g.n_rules, sg.g.stacks.n);
@@ -4160,13 +4195,15 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
     if ((item = cJSON_GetObjectItem(req, "model")) && cJSON_IsString(item))
         model_name = strdup(item->valuestring);
 
-    /* Grammar constraint */
+    /* Grammar constraint: request-level override, or fall back to --grammar */
     char *llama_grammar_str = NULL;
     char *llama_grammar_root = NULL;
     if ((item = cJSON_GetObjectItem(req, "grammar")) && cJSON_IsString(item))
         llama_grammar_str = strdup(item->valuestring);
     if ((item = cJSON_GetObjectItem(req, "grammar_root")) && cJSON_IsString(item))
         llama_grammar_root = strdup(item->valuestring);
+    const char *llama_eff_grammar = llama_grammar_str ? llama_grammar_str : srv.grammar_str;
+    const char *llama_eff_root = llama_grammar_root ? llama_grammar_root : srv.grammar_root;
 
     stop_matcher_t sm;
     cJSON *stop_item = cJSON_GetObjectItem(req, "stop");
@@ -4232,8 +4269,8 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
 
     /* Init grammar after tokenization */
     server_gbnf_t sg_llama = {0};
-    if (llama_grammar_str) {
-        server_gbnf_init(&sg_llama, llama_grammar_str, llama_grammar_root);
+    if (llama_eff_grammar) {
+        server_gbnf_init(&sg_llama, llama_eff_grammar, llama_eff_root);
         if (sg_llama.active)
             fprintf(stderr, "[server] %.1fms: GBNF grammar loaded (%d rules, %d start states)\n",
                     get_time_ms() - t0, sg_llama.g.n_rules, sg_llama.g.stacks.n);
@@ -5060,7 +5097,8 @@ int server_main(server_config_t *sc) {
                     sc->checkpoint_max, sc->checkpoint_interval, sc->checkpoint_interval_gen, sc->checkpoint_tail_offset,
                     sc->checkpoint_rolling_interval,
                     sc->kv_type_k, sc->kv_type_v, sc->k_cache_hadamard, sc->v_cache_hadamard,
-                    sc->viz_port, sc->viz_width, sc->viz_height) != 0) {
+                    sc->viz_port, sc->viz_width, sc->viz_height,
+                    sc->grammar_file, sc->grammar_root) != 0) {
         return -1;
     }
 

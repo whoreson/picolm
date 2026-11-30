@@ -2075,6 +2075,8 @@ int main(int argc, char **argv) {
         sc.viz_width = srv_viz_width;
         sc.viz_height = srv_viz_height;
         sc.benchmark_live = benchmark_live;
+        sc.grammar_file = grammar_file;
+        sc.grammar_root = grammar_root;
         #ifdef PICOLM_SERVER
         return server_main(&sc);
 #else
