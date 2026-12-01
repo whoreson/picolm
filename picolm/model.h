@@ -188,6 +188,8 @@ typedef struct {
      * everywhere except the first n_dense_lead layers. Layer kind is derived
      * from the head_count_kv array: 0 = KDA, 1 = MLA. */
     int glm5_hc;                /* hyper-connection stream count (4) */
+    int glm5_hc_start;          /* hyper_connection.start (first mHC layer) */
+    int glm5_hc_end;            /* hyper_connection.end (first post-mHC layer) */
     int glm5_sinkhorn_iters;    /* Sinkhorn iterations (20) */
     float glm5_hc_eps;          /* Sinkhorn epsilon (1e-6) */
     int glm5_q_lora;            /* q_lora_rank (1536) */
@@ -347,6 +349,13 @@ typedef struct {
     const void *ssm_a;          /* SSM: [dt_rank] F32 */
     const void *ssm_alpha;      /* SSM: [n_embd, dt_rank] F32/Q8_0 */
     const void *ssm_beta;       /* SSM: [n_embd, dt_rank] F32/Q8_0 */
+    /* SenseNova-Loop v2 fused tensors (split at load time).
+     * attn_qkv_gate: [n_embd, conv_dim + value_dim] -> attn_qkv + attn_gate_ssm
+     * ssm_beta_alpha: [n_embd, 2*dt_rank] -> ssm_beta + ssm_alpha */
+    const void *attn_qkv_gate;  /* fused QKV+gate (new GGUF) */
+    const void *ssm_beta_alpha; /* fused beta+alpha (new GGUF) */
+    gguf_type_t type_attn_qkv_gate;
+    gguf_type_t type_ssm_beta_alpha;
     gguf_type_t type_ssm_alpha;
     gguf_type_t type_ssm_beta;
     const void *ssm_conv1d;     /* SSM: [d_conv, conv_dim] F32 */

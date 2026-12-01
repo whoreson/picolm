@@ -345,7 +345,8 @@ float *model_forward_sensenova(model_t *m, int token, int pos) {
 
     /* 2. Layer loop (stream state carried across layers) */
     int streams_active = 0;
-    for (int il = 0; il < c->n_layers; il++) {
+    int n_trunk = c->n_layers - c->n_mtp_layers;
+    for (int il = 0; il < n_trunk; il++) {
 #ifdef PICOLM_VIZ
         int l = viz_layer_permute(il);
 #else

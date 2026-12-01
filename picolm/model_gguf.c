@@ -1750,6 +1750,28 @@ int parse_gguf(model_t *m, int max_seq_len) {
             int dummy; cfg->full_attention_interval = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "qwen35.mhc.streams")) {
             int dummy; cfg->n_mhc_streams = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (str_eq(key, "qwen35.hyper_connection.count")) {
+            /* New GGUF name for mhc.streams (SenseNova-Loop v2) */
+            int dummy; cfg->n_mhc_streams = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (str_eq(key, "qwen35.hyper_connection.start")) {
+            int dummy; cfg->glm5_hc_start = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (str_eq(key, "qwen35.hyper_connection.end")) {
+            int dummy; cfg->glm5_hc_end = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (str_eq(key, "qwen35.hyper_connection.sinkhorn_iterations")) {
+            int dummy; cfg->glm5_sinkhorn_iters = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (str_eq(key, "qwen35.hyper_connection.fixed_identity")) {
+            int dummy; (void)skip_meta_value(&r, vtype, &dummy);
+        } else if (str_eq(key, "qwen35.hyper_connection.pre_scale")) {
+            float v = read_f32(&r); (void)v;
+        } else if (str_eq(key, "qwen35.loop.start")) {
+            int dummy; (void)skip_meta_value(&r, vtype, &dummy);
+        } else if (str_eq(key, "qwen35.loop.end")) {
+            int dummy; (void)skip_meta_value(&r, vtype, &dummy);
+        } else if (str_eq(key, "qwen35.loop.count")) {
+            int dummy; (void)skip_meta_value(&r, vtype, &dummy);
+        } else if (str_eq(key, "qwen35.nextn_predict_layers")) {
+            /* MTP head count (Qwen3.5+, SenseNova-Loop v2) */
+            int dummy; cfg->n_mtp_layers = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "qwen35.mhc.layer_kinds")) {
             /* i32[n_layers]: 0=plain block, 1=mHC enter (seed both streams
              * from the residual), 4=mHC interior (carry streams),
@@ -2562,6 +2584,10 @@ int parse_gguf(model_t *m, int max_seq_len) {
                      * layers here -- the separate attn_k/attn_v loaders set it for
                      * mixed-arch layers that have those tensors. */
                     if (m->config.is_gpt2 || m->config.is_gptneox || m->config.is_spark25) lw->is_attn_layer = 1;
+                } else if (strcmp(suffix, "attn_qkv_gate.weight") == 0) {
+                    /* SenseNova-Loop v2: fused attn_qkv + attn_gate_ssm.
+                     * Stored as [n_embd, conv_dim + value_dim], split at load. */
+                    lw->attn_qkv_gate = ptr; lw->type_attn_qkv_gate = qtype;
                 } else if (strcmp(suffix, "attn_gate.weight") == 0) {
                     if (cfg->is_spark25) {
                         /* Spark-X2.5: [n_embd, n_head] head-wise gate */
@@ -2574,6 +2600,11 @@ int parse_gguf(model_t *m, int max_seq_len) {
                     lw->ssm_a = ptr; lw->type_ssm_a = qtype;
                 } else if (strcmp(suffix, "ssm_alpha.weight") == 0) {
                     lw->ssm_alpha = ptr; lw->type_ssm_alpha = qtype;
+                } else if (!cfg->is_glm5 && strcmp(suffix, "ssm_beta_alpha.weight") == 0) {
+                    /* SenseNova-Loop v2: fused ssm_beta + ssm_alpha.
+                     * Stored as [n_embd, 2*dt_rank], split at load.
+                     * Name order "beta_alpha" means beta is first half. */
+                    lw->ssm_beta_alpha = ptr; lw->type_ssm_beta_alpha = qtype;
                 } else if (!cfg->is_glm5 && strcmp(suffix, "ssm_beta.weight") == 0) {
                     lw->ssm_beta = ptr; lw->type_ssm_beta = qtype;
                 } else if (!cfg->is_glm5 && strcmp(suffix, "ssm_conv1d.weight") == 0) {
@@ -2596,6 +2627,14 @@ int parse_gguf(model_t *m, int max_seq_len) {
                 } else if (cfg->is_sensenova_loop && strcmp(suffix, "mhc_ffn.weight") == 0) {
                     lw->mhc_ffn_w = ptr;
                 } else if (cfg->is_sensenova_loop && strcmp(suffix, "mhc_ffn.bias") == 0) {
+                    lw->mhc_ffn_b = ptr;
+                } else if (cfg->is_sensenova_loop && strcmp(suffix, "hc_attn_fn.weight") == 0) {
+                    lw->mhc_attn_w = ptr;
+                } else if (cfg->is_sensenova_loop && strcmp(suffix, "hc_attn_fn.bias") == 0) {
+                    lw->mhc_attn_b = ptr;
+                } else if (cfg->is_sensenova_loop && strcmp(suffix, "hc_ffn_fn.weight") == 0) {
+                    lw->mhc_ffn_w = ptr;
+                } else if (cfg->is_sensenova_loop && strcmp(suffix, "hc_ffn_fn.bias") == 0) {
                     lw->mhc_ffn_b = ptr;
                 }
                 /* ---- GLM-5.3-Flash (glm5next) per-layer tensors ----
@@ -3013,6 +3052,35 @@ int parse_gguf(model_t *m, int max_seq_len) {
                     cfg->glm5_idx_nh, cfg->glm5_idx_topk, cfg->glm5_idx_kpool,
                     cfg->glm5_use_dsa,
                     cfg->n_expert, cfg->n_expert_used, cfg->glm5_moe_scale);
+        }
+    }
+
+    /* ---- Derive mhc_layer_kinds from hyper_connection.start/end ----
+     * When the GGUF lacks the mhc.layer_kinds array (v2 format), synthesize
+     * it from hyper_connection.start/end and the loop count. */
+    if (cfg->is_sensenova_loop && cfg->glm5_hc_start > 0 && cfg->glm5_hc_end > cfg->glm5_hc_start) {
+        int has_any_kind = 0;
+        for (int i = 0; i < cfg->n_layers && i < MAX_LAYERS; i++) {
+            if (cfg->mhc_layer_kinds[i] != 0) { has_any_kind = 1; break; }
+        }
+        if (!has_any_kind) {
+            int hc_start = cfg->glm5_hc_start;
+            int hc_end = cfg->glm5_hc_end;
+            int loop_len = hc_end - hc_start;
+            int avail = cfg->n_layers - hc_start;
+            int loop_count = avail / loop_len;
+            if (loop_count < 1) loop_count = 1;
+            for (int rep = 0; rep < loop_count; rep++) {
+                int base = hc_start + rep * loop_len;
+                int enter = base;
+                int exit_l = base + loop_len - 1;
+                if (enter < cfg->n_layers && enter < MAX_LAYERS)
+                    cfg->mhc_layer_kinds[enter] = 1;
+                for (int i = enter + 1; i < exit_l && i < cfg->n_layers && i < MAX_LAYERS; i++)
+                    cfg->mhc_layer_kinds[i] = 4;
+                if (exit_l < cfg->n_layers && exit_l < MAX_LAYERS)
+                    cfg->mhc_layer_kinds[exit_l] = 2;
+            }
         }
     }
 
@@ -3462,6 +3530,45 @@ int parse_gguf(model_t *m, int max_seq_len) {
         fprintf(stderr, "Big-endian: pre-processed (.ffug), skipping swap\n");
     }
 #endif
+
+    /* ---- Split SenseNova-Loop v2 fused tensors ----
+     * The fused tensors stack their components along the GGUF row axis (ne1).
+     * Each row is independently quantized, so the split is a simple pointer
+     * offset into the mmap'd data -- no dequant/requant round-trip needed.
+     *
+     * attn_qkv_gate: ne0=n_embd, ne1=conv_dim+value_dim (8192+4096=12288)
+     *   rows [0, conv_dim)       -> attn_qkv
+     *   rows [conv_dim, ne1)     -> attn_gate_ssm
+     *
+     * ssm_beta_alpha: ne0=n_embd, ne1=2*dt_rank (64)
+     *   rows [0, dt_rank)        -> ssm_beta
+     *   rows [dt_rank, 2*dt_rank) -> ssm_alpha */
+    if (cfg->is_sensenova_loop) {
+        for (int l = 0; l < cfg->n_layers && l < MAX_LAYERS; l++) {
+            layer_weights_t *lw = &w->layers[l];
+
+            /* Split attn_qkv_gate -> attn_qkv + attn_gate_ssm (row split) */
+            if (lw->attn_qkv_gate && !lw->attn_qkv) {
+                int conv_dim = 2 * cfg->ssm_d_state * cfg->ssm_n_group + cfg->ssm_d_inner;
+                gguf_type_t qt = lw->type_attn_qkv_gate;
+                size_t row_bytes = gguf_type_row_size(qt, cfg->n_embd);
+                lw->attn_qkv = lw->attn_qkv_gate;
+                lw->type_attn_qkv = qt;
+                lw->attn_gate_ssm = (const uint8_t *)lw->attn_qkv_gate + (size_t)conv_dim * row_bytes;
+                lw->type_attn_gate_ssm = qt;
+            }
+
+            /* Split ssm_beta_alpha -> ssm_beta + ssm_alpha (row split) */
+            if (lw->ssm_beta_alpha && !lw->ssm_alpha) {
+                gguf_type_t qt = lw->type_ssm_beta_alpha;
+                size_t row_bytes = gguf_type_row_size(qt, cfg->n_embd);
+                lw->ssm_beta = lw->ssm_beta_alpha;
+                lw->type_ssm_beta = qt;
+                lw->ssm_alpha = (const uint8_t *)lw->ssm_beta_alpha + (size_t)cfg->ssm_dt_rank * row_bytes;
+                lw->type_ssm_alpha = qt;
+            }
+        }
+    }
 
     free(tinfos);
     return 0;
