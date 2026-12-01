@@ -49,7 +49,7 @@
 enum { GEMMF_Q5_K = 5, GEMMF_IQ6_K = 7, GEMMF_Q6_K = 6, GEMMF_Q8_0 = 8,
        GEMMF_IQ4_K = 9, GEMMF_IQ3_XXS = 10, GEMMF_IQ4_XS = 11, GEMMF_IQ3_K = 12,
        GEMMF_IQ2_K = 13, GEMMF_IQ3_S = 14, GEMMF_IQ2_XS = 15, GEMMF_IQ2_S = 16,
-    GEMMF_IQ2_XXS = 17, GEMMF_IQ1_S = 18 };
+    GEMMF_IQ2_XXS = 17, GEMMF_IQ1_S = 18, GEMMF_IQ4_NL = 19 };
 
 /* smem bytes per row per raw stage (includes Q6_K's alignment window; IQ6_K
  * blocks are 212 bytes too, but 4-byte aligned so no window is needed.
@@ -61,7 +61,8 @@ static inline FA3_HD int gemmf_stage_bytes(int fmt) {
          : fmt == GEMMF_IQ4_XS ? 136 : fmt == GEMMF_IQ3_K ? 112
          : fmt == GEMMF_IQ2_K ? 76 : fmt == GEMMF_IQ3_S ? 112
          : fmt == GEMMF_IQ2_XS ? 76 : fmt == GEMMF_IQ2_S ? 84
-         : fmt == GEMMF_IQ2_XXS ? 68 : fmt == GEMMF_IQ1_S ? 52 : 68;
+         : fmt == GEMMF_IQ2_XXS ? 68 : fmt == GEMMF_IQ1_S ? 52
+         : fmt == GEMMF_IQ4_NL ? 144 : 68;
 }
 /* 64-wide K slabs per raw stage */
 static inline FA3_HD int gemmf_slabs_per_stage(int fmt) { return fmt == GEMMF_Q8_0 ? 1 : 4; }
@@ -2161,7 +2162,8 @@ picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
                  : FMT == GEMMF_IQ4_XS ? 136 : FMT == GEMMF_IQ3_K ? 112
                  : FMT == GEMMF_IQ2_K ? 76 : FMT == GEMMF_IQ3_S ? 112
                  : FMT == GEMMF_IQ2_XS ? 76 : FMT == GEMMF_IQ2_S ? 84
-                 : FMT == GEMMF_IQ2_XXS ? 68 : FMT == GEMMF_IQ1_S ? 52 : 68;
+                 : FMT == GEMMF_IQ2_XXS ? 68 : FMT == GEMMF_IQ1_S ? 52
+                 : FMT == GEMMF_IQ4_NL ? 144 : 68;
     constexpr int SPS = FMT == GEMMF_Q8_0 ? 1 : 4;    /* slabs per raw stage */
 
     FA3_DYN_SMEM_PTR(sm);
@@ -2211,6 +2213,16 @@ picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
             /* IQ4_K block = 144 bytes = 36 four-byte chunks, every chunk
              * 4-byte aligned (144 = 16*9, so row_bytes is 16-aligned when the
              * base pointer is). */
+            for (int u = tid; u < BM * 36; u += GEMMF_THREADS) {
+                const int r = u / 36, k = u - r * 36, o = tile_o0 + r;
+                if (o < O) fa3_cp4(dst0 + r * CB + k * 4, w + (size_t)o * row_bytes + (size_t)c * 144 + k * 4);
+            }
+        } else if (FMT == GEMMF_IQ4_NL) {
+            /* IQ4_NL: 8 blocks of 18 bytes per 256-value stage = 144 bytes,
+             * exactly the IQ4_K chunk geometry (36 four-byte chunks, row_bytes
+             * 16-aligned when the base pointer is since 144 = 16*9). The
+             * difference from IQ4_K is decode-side only: 32-value blocks with
+             * one fp16 scale and LUT nibbles, no extra/scales bytes. */
             for (int u = tid; u < BM * 36; u += GEMMF_THREADS) {
                 const int r = u / 36, k = u - r * 36, o = tile_o0 + r;
                 if (o < O) fa3_cp4(dst0 + r * CB + k * 4, w + (size_t)o * row_bytes + (size_t)c * 144 + k * 4);
@@ -2574,6 +2586,40 @@ picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
                 float v[8];
                 for (int t = 0; t < 8; t++)
                     v[t] = dl * ((float)(int)(int8_t)(uint8_t)(g >> (8 * t)) + delta);
+                for (int e = 0; e < 4; e++) o4[e] = fa3_pack2(v[2 * e], v[2 * e + 1]);
+            } else if (FMT == GEMMF_IQ4_NL) {
+                /* IQ4_NL (GGUF 20): 18-byte blocks of 32 values, 8 blocks per
+                 * 256-value stage = 144 bytes, 4-aligned (no window; the
+                 * staged window holds exactly the stage's 144 bytes).
+                 * block_iq4_nl layout: d fp16 @0, qs[16] @2
+                 * (same geometry as Q4_0, LUT dequant instead of signed
+                 * nibbles): values 0..15 = LOW nibbles of qs[0..15], values
+                 * 16..31 = HIGH nibbles of the SAME bytes, scaled by the
+                 * single fp16 d. dequantize_row_iq4_nl():
+                 *   dp[j]    = d * kvalues_iq4nl[qs[j] & 0xF]
+                 *   dp[j+16] = d * kvalues_iq4nl[qs[j] >> 4]
+                 * Thread mapping: the stage's 8 blocks split as
+                 *   b32 = c8>>2 (which 32-value block of the slab pair),
+                 *   t   = c8&3  (which group of 8 values within the block).
+                 * Group t covers block values 8t..8t+7: t<2 -> LOW nibbles of
+                 * bytes 8t..8t+7, t>=2 -> HIGH nibbles of bytes 8(t-2)..8(t-2)+7.
+                 * Both cases read the same 8 bytes at qs + 8*(t&1): two uint32
+                 * loads (qa, qb), byte v from qa (v<4) or qb (v>=4), nibble
+                 * select by (t >= 2). Verified bit-exact vs
+                 * dequantize_row_iq4_nl over all 256 stage positions. */
+                const int b32 = c8 >> 2, t = c8 & 3;
+                const uint8_t *rk = rr + 18 * (2 * sub + b32);
+                const float d = fa3_f16_to_f32(gemmf_ld16(rk));
+                /* qs starts at block offset 2, and 18*b % 4 alternates 0/2,
+                 * so qs + 8*(t&1) is only 2-aligned -- byte loads, no uint32
+                 * (ASAN/UBSAN would flag a misaligned uint32 load on the
+                 * emulator, and CUDA requires native alignment for it too). */
+                const uint8_t *qp = rk + 2 + 8 * (t & 1);
+                float v[8];
+                for (int vj = 0; vj < 8; vj++) {
+                    const uint32_t byte = (uint32_t)qp[vj];
+                    v[vj] = d * (float)(int)gemmf_iq4nl_lut[(byte >> (4 * (t >= 2))) & 0xFu];
+                }
                 for (int e = 0; e < 4; e++) o4[e] = fa3_pack2(v[2 * e], v[2 * e + 1]);
             } else if (FMT == GEMMF_IQ3_XXS) {
                 /* IQ3_XXS (GGUF 18): 98-byte block per 256 values = 4 slabs of

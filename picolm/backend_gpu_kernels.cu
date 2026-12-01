@@ -7828,7 +7828,7 @@ int picolm_gpu_gemm_f16_launch(gpuStream_t stream, int fmt, float *y, const floa
     if (fmt == GEMMF_Q5_K || fmt == GEMMF_Q6_K || fmt == GEMMF_IQ6_K || fmt == GEMMF_IQ4_K ||
         fmt == GEMMF_IQ3_XXS || fmt == GEMMF_IQ4_XS || fmt == GEMMF_IQ3_K || fmt == GEMMF_IQ2_K ||
         fmt == GEMMF_IQ3_S || fmt == GEMMF_IQ2_XS || fmt == GEMMF_IQ2_S ||
-        fmt == GEMMF_IQ2_XXS || fmt == GEMMF_IQ1_S) { if (I % 256) return 0; }
+        fmt == GEMMF_IQ2_XXS || fmt == GEMMF_IQ1_S || fmt == GEMMF_IQ4_NL) { if (I % 256) return 0; }
     else if (fmt == GEMMF_Q8_0) { if (I % 64) return 0; }
     else return 0;
     const int xs = x_stride > 0 ? x_stride : I, ys = y_stride > 0 ? y_stride : O;
@@ -7876,6 +7876,7 @@ int picolm_gpu_gemm_f16_launch(gpuStream_t stream, int fmt, float *y, const floa
     if (fmt == GEMMF_IQ2_S) return gemmf_launch_fmt<GEMMF_IQ2_S>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     if (fmt == GEMMF_IQ2_XXS) return gemmf_launch_fmt<GEMMF_IQ2_XXS>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     if (fmt == GEMMF_IQ1_S) return gemmf_launch_fmt<GEMMF_IQ1_S>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
+    if (fmt == GEMMF_IQ4_NL) return gemmf_launch_fmt<GEMMF_IQ4_NL>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     if (fmt == GEMMF_IQ3_XXS) return gemmf_launch_fmt<GEMMF_IQ3_XXS>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     return gemmf_launch_fmt<GEMMF_Q8_0>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
 #endif

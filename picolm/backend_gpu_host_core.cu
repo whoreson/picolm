@@ -715,7 +715,7 @@ int picolm_gpu_tensor_upload(void **tensor,
     /* Native K-quant upload path. All K-quant types (Q2_K through Q6_K)
      * use native IMMA fast path when eligible. Fall back to scalar
      * dequant when IMMA cannot fire (small S/O, non-256-aligned I). */
-    if ((qtype == 10 || qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 141 || qtype == 139 || qtype == 18 || qtype == 23 || qtype == 138 || qtype == 137 || qtype == 21 || qtype == 17) && (I % 256) == 0 && O >= 8) {
+    if ((qtype == 10 || qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 141 || qtype == 139 || qtype == 18 || qtype == 23 || qtype == 138 || qtype == 137 || qtype == 21 || qtype == 17 || qtype == 16 || qtype == 19 || qtype == 22 || qtype == 20) && (I % 256) == 0 && O >= 8) {
         size_t blk_size = (qtype == 141) ? GPU_BLOCK_IQ6_K_SIZE :
                           (qtype == 139) ? 144 :
                           (qtype == 18) ? 98 :
@@ -727,6 +727,7 @@ int picolm_gpu_tensor_upload(void **tensor,
                           (qtype == 22) ? 82 :
                           (qtype == 16) ? 66 :
                           (qtype == 19) ? 50 :
+                          (qtype == 20) ? 144 :  /* IQ4_NL: 8 blocks x 18 bytes per 256 */
                           (qtype == 14) ? GPU_BLOCK_Q6_K_SIZE :
                           (qtype == 13) ? GPU_BLOCK_Q5_K_SIZE :
                           (qtype == 12) ? GPU_BLOCK_Q4_K_SIZE :
@@ -762,6 +763,7 @@ int picolm_gpu_tensor_upload(void **tensor,
                                     (qtype == 22) ? "IQ2_S" :
                                     (qtype == 16) ? "IQ2_XXS" :
                                     (qtype == 19) ? "IQ1_S" :
+                                    (qtype == 20) ? "IQ4_NL" :
                                     (qtype == 141) ? "IQ6_K" : "Q6_K";
                 /* Check if IMMA is available on this GPU */
                 const char *path = "GPU dequant + IMMA";
@@ -854,12 +856,15 @@ int picolm_gpu_tensor_upload(void **tensor,
         return 1;
     }
 
-    /* IQ4_NL (type 20): convert to Q8_0 at upload time.
-     * On GPUs without IMMA/MFMA (e.g. MI50), the scalar picolm_quant_matmul
-     * dequant path with LUT is extremely slow. Converting to Q8_0 on CPU at
-     * upload time lets us use the much faster Q8_0 scalar int8 MAC path.
-     * On GPUs with IMMA (NVIDIA), a native IQ4_NL IMMA kernel would be better,
-     * but Q8_0 fallback is still fast enough. */
+    /* IQ4_NL (type 20) fallback: convert to Q8_0 at upload time. Reached
+     * only when the native branch above declined the tensor (I%256 != 0
+     * or O < 8) -- shape-eligible type 20 uploads native bytes since the
+     * fp16 tensor-core GEMM (GEMMF_IQ4_NL) handles it directly, and the
+     * +89% VRAM overhead of the Q8_0 repack (34 vs 18 bytes per 32 values)
+     * can OOM large models that fit natively. On GPUs without IMMA/MFMA
+     * (e.g. MI50) the scalar picolm_quant_matmul dequant path with LUT is
+     * extremely slow; the Q8_0 repack keeps those usable (faster scalar
+     * int8 MAC path), which is why this branch is still here at all. */
     if (qtype == 20) {
         float *f32_buf = (float *)calloc(I * O, sizeof(float));
         if (!f32_buf) { gpuFree(t->weights); free(t); return 0; }
@@ -1753,8 +1758,10 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
     int I = t->I, O = t->O;
     int ys = y_stride > 0 ? y_stride : O;
 
-    /* fp16 tensor-core GEMM with in-smem dequant (Q5_K / Q6_K / IQ6_K / IQ4_K / Q8_0)
-     * for prefill batches. No Q8_0 activation quantisation and no per-sub-block
+    /* fp16 tensor-core GEMM with in-smem dequant (Q5_K / Q6_K / IQ6_K / IQ4_K /
+     * IQ4_XS / IQ3_XXS / IQ3_K / IQ2_K / IQ3_S / IQ2_XS / IQ2_S / IQ2_XXS /
+     * IQ1_S / IQ4_NL / Q8_0) for prefill batches. No Q8_0 activation
+     * quantisation and no per-sub-block
      * epilogue; see backend_gpu_gemm_f16.cuh. Opt in with PICOLM_F16_GEMM=1 until it
      * has been validated on the target GPU (tests/test_gemm_f16_gpu), then invert
      * this check.
@@ -1785,7 +1792,8 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
                           : t->qtype == GGUF_TYPE_IQ2_XS ? 15
                           : t->qtype == GGUF_TYPE_IQ2_S ? 16
                           : t->qtype == GGUF_TYPE_IQ2_XXS ? 17
-                          : t->qtype == GGUF_TYPE_IQ1_S ? 18 : 0;
+                          : t->qtype == GGUF_TYPE_IQ1_S ? 18
+                          : t->qtype == GGUF_TYPE_IQ4_NL ? 19 : 0;
             if (fmt && picolm_gpu_gemm_f16_launch(ctx->stream, fmt, y_dev, x_dev, t->weights,
                                                   S, I, O, (size_t)t->row_bytes, x_stride, y_stride)) {
                 gpu_dispatch_print("matmul_f16_gemm_dev");
