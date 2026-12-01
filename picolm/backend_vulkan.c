@@ -347,6 +347,20 @@ static int _g_dispatch_cnt = 0, _g_barrier_cnt = 0;
 // PICOLM_DISPATCH: print first 100 dispatches, then every 100th
 static int _g_dispatch_logged = 0;
 
+/* GPU dispatch print: like CUDA/HIP gpu_dispatch_print, prints kernel name
+ * on first use. Used for compute-heavy kernels only (matmul, attention, vecdot). */
+static void gpu_dispatch_print(const char *name) {
+    static char seen[64][64] = {0};
+    static int filled = 0, full = 0;
+    if (full) return;
+    for (int i = 0; i < filled; i++) {
+        if (strcmp(seen[i], name) == 0) return;
+    }
+    snprintf(seen[filled], 64, "%s", name);
+    fprintf(stderr, "[VK] kernel: %s\n", name);
+    if (++filled == 64) full = 1;
+}
+
 static VkResult vk_fence_wait(VkDevice dev, VkFence f) {
     if (g_vk_spin_us < 0) {
         const char *e = getenv("PICOLM_VK_SPIN_US");
@@ -1860,6 +1874,7 @@ int picolm_gpu_matmul(picolm_gpu_tensor_t *t, float *y, const float *x,
     // Always re-record command buffer: host-visible scratch buffer contents change
     // every call, and some drivers (RADV on older AMD) don't properly see updated
     // HOST_COHERENT memory on command buffer replay without explicit barriers.
+    gpu_dispatch_print("matmul_scalar_host");
     {
         VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         VKCHECK(vkResetCommandBuffer(G.cmd, 0), "resetCmd");
@@ -2811,8 +2826,7 @@ int picolm_gpu_matmul_dev(picolm_gpu_tensor_t *t, float *y_dev, const float *x_d
     // Q8_0 fast path (quantize + q8q8) requires push descriptors.
     // Falls back to scalar matmul on platforms without push descriptors.
     if (t->qtype == GGUF_TYPE_Q8_0 && G.shader_quantize && G.shader_q8q8 && G.push_desc_supported) {
-        if (NULL && _g_dispatch_logged++ < 100 + 100)
-            fprintf(stderr, "DISPATCH matmul_dev: Q8_0 I=%d O=%d S=%d\n",t->I,t->O,S);
+        gpu_dispatch_print("matmul_q8_dev");
         if (_quantize_dev(x_dev, t->I, S, x_stride)) {
             VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                 .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
@@ -2834,8 +2848,7 @@ int picolm_gpu_matmul_dev(picolm_gpu_tensor_t *t, float *y_dev, const float *x_d
                                    0, sizeof(pc), pc); \
                 vkCmdDispatch(G.cmd_dev, (uint32_t)((t->O + 63) / 64), (uint32_t)S, 1); \
                 _g_dispatch_cnt++; ok = 1; \
-                if (NULL && _g_dispatch_logged++ < 100 + 100) \
-                    fprintf(stderr, "DISPATCH matmul_dev: dedicated " #name " I=%d O=%d S=%d\n", t->I, t->O, S); \
+                gpu_dispatch_print("matmul_" #name "_dev"); \
             }
         TRY_DED_SHADER(GGUF_TYPE_Q2_K, q2k);
         TRY_DED_SHADER(GGUF_TYPE_IQ4_NL, iq4nl);
@@ -2843,8 +2856,7 @@ int picolm_gpu_matmul_dev(picolm_gpu_tensor_t *t, float *y_dev, const float *x_d
         TRY_DED_SHADER(GGUF_TYPE_Q6_K, q6k);
         TRY_DED_SHADER(GGUF_TYPE_Q4_K, q4k);
         if (!ok) {
-            if (NULL && _g_dispatch_logged++ < 100 + 100)
-                fprintf(stderr, "DISPATCH matmul_dev: fallback scalar I=%d O=%d S=%d qtype=%d\n",t->I,t->O,S,t->qtype);
+            gpu_dispatch_print("matmul_scalar_dev");
             VkDescriptorBufferInfo bi[3] = {xbi, {t->wbuf,0,VK_WHOLE_SIZE}, ybi};
             VK_BATCH_BIND(G.pipe);
             push_desc(G.cmd_dev, 3, bi);
@@ -2906,9 +2918,7 @@ int picolm_gpu_matmul_dev_qkv(picolm_gpu_tensor_t *tq, picolm_gpu_tensor_t *tk,
         vkCmdDispatch(G.cmd_dev, (total + 63u) / 64u, 1, 1);
         _g_dispatch_cnt++;
 
-        if (NULL)
-            fprintf(stderr, "DISPATCH qkv_dev: TRUED FUSED QKV I=%d S=%d Oq=%d Ok=%d Ov=%d\n",
-                    tq->I, S, tq->O, tk->O, tv->O);
+        gpu_dispatch_print("matmul_qkv_fused_dev");
         return 1;
     }
 
@@ -2965,8 +2975,7 @@ int picolm_gpu_matmul_dev_qkv(picolm_gpu_tensor_t *tq, picolm_gpu_tensor_t *tk,
           vkCmdDispatch(G.cmd_dev, (total + 255u) / 256u, 1, 1);
           _g_dispatch_cnt++; }
 
-        if (NULL)
-            fprintf(stderr, "DISPATCH qkv_dev: FUSED QUANT I=%d S=%d\n", tq->I, S);
+        gpu_dispatch_print("matmul_qkv_quant_dev");
         return 1;
     }
 
@@ -3009,9 +3018,7 @@ int picolm_gpu_matmul_dev_gu(picolm_gpu_tensor_t *tg, picolm_gpu_tensor_t *tu,
         vkCmdDispatch(G.cmd_dev, (total + 63u) / 64u, 1, 1);
         _g_dispatch_cnt++;
 
-        if (NULL)
-            fprintf(stderr, "DISPATCH gu_dev: TRUED FUSED GU I=%d S=%d Og=%d Ou=%d\n",
-                    tg->I, S, tg->O, tu->O);
+        gpu_dispatch_print("matmul_gu_fused_dev");
         return 1;
     }
 
@@ -3051,8 +3058,7 @@ int picolm_gpu_matmul_dev_gu(picolm_gpu_tensor_t *tg, picolm_gpu_tensor_t *tu,
           vkCmdDispatch(G.cmd_dev, (total + 255u) / 256u, 1, 1);
           _g_dispatch_cnt++; }
 
-        if (NULL)
-            fprintf(stderr, "DISPATCH gu_dev: FUSED QUANT I=%d S=%d\n", tg->I, S);
+        gpu_dispatch_print("matmul_gu_quant_dev");
         return 1;
     }
 
@@ -3965,10 +3971,7 @@ int picolm_gpu_attention_decode_dev(float *xb_out_dev, const float *q_dev,
     uint32_t nwg = (nh + 255) / 256;
     vkCmdDispatch(G.cmd_dev, nwg, 1, 1);
     _g_dispatch_cnt++;
-    if (NULL) {
-        fprintf(stderr, "DISPATCH attn_decode_dev: lo=%d pos=%d nh=%d nkh=%d hd=%d msl=%d\n",
-                lo, pos, nh, nkh, hd, msl);
-    }
+    gpu_dispatch_print("attn_decode_dev");
     VK_BATCH_DISPATCH_POST();
     return 1;
 }
@@ -4027,8 +4030,7 @@ int picolm_gpu_attention_prefill_dev(float *xb_out_dev, const float *q_dev,
         PC_AttnF16 pc = {lo, sp, nt, nh, nkh, hd, msl, 1.0f / sqrtf(hd), n_swa};
         vkCmdPushConstants(G.cmd_dev, G.plyt_unified, VK_SHADER_STAGE_COMPUTE_BIT,
                            0, sizeof(pc), &pc);
-        vkCmdDispatch(G.cmd_dev, (uint32_t)((total + 63) / 64), 1, 1);
-        _g_dispatch_cnt++;
+        gpu_dispatch_print("attn_prefill_f16_dev");
         VK_BATCH_DISPATCH_POST();
         return 1;
     }
@@ -4093,8 +4095,7 @@ int picolm_gpu_attention_prefill_dev(float *xb_out_dev, const float *q_dev,
     PC_Attn pc = {lo, sp, nt, nh, nkh, hd, 1.0f / sqrtf(hd), n_swa};
     vkCmdPushConstants(G.cmd_dev, G.plyt_unified, VK_SHADER_STAGE_COMPUTE_BIT,
                        0, sizeof(pc), &pc);
-    vkCmdDispatch(G.cmd_dev, (uint32_t)((total + 63) / 64), 1, 1);
-    _g_dispatch_cnt++;
+    gpu_dispatch_print("attn_prefill_scalar_dev");
     VK_BATCH_DISPATCH_POST();
     return 1;
 }
@@ -4157,8 +4158,7 @@ int picolm_gpu_attention_prefill_f32kv(float *xb_out_dev, const float *q_dev,
     PC_Attn pc = {0, sp, nt, nh, nkh, hd, 1.0f / sqrtf((float)hd), n_swa};
     vkCmdPushConstants(G.cmd_dev, G.plyt_unified, VK_SHADER_STAGE_COMPUTE_BIT,
                        0, sizeof(pc), &pc);
-    vkCmdDispatch(G.cmd_dev, (uint32_t)((total + 63) / 64), 1, 1);
-    _g_dispatch_cnt++;
+    gpu_dispatch_print("attn_prefill_f32kv_dev");
     VK_BATCH_DISPATCH_POST();
     return 1;
 }
