@@ -1962,6 +1962,138 @@ int kv_mirror_ensure(model_t *m) {
 
 /* ---- Public API ---- */
 
+#ifdef PICOLM_GPU
+/* Upload ONE layer's quantized matmul tensors into *gl via
+ * picolm_gpu_tensor_upload().
+ *
+ * Used twice: at load time for every resident layer (persistent VRAM), and --
+ * with a stream slot bound (picolm_gpu_stream_begin) -- per ubatch for layers
+ * that are not resident, where the same call yields non-owning slot views. One
+ * implementation means the per-type/per-architecture tensor selection can never
+ * diverge between the two. *attempted/*uploaded are accumulated. */
+static void gpu_upload_layer(model_t *m, int l, gpu_layer_weights_t *gl, int device,
+                             int *p_attempted, int *p_uploaded) {
+    model_config_t *c = &m->config;
+    layer_weights_t *lw = &m->weights.layers[l];
+    int q_dim = c->n_heads * c->head_dim;
+    int kv_dim = c->n_kv_heads * c->head_dim;
+    int attempted = 0, uploaded = 0;
+
+#define GPU_UPLOAD(name, I, O, type) do { attempted++; \
+    if (picolm_gpu_tensor_upload(&gl->name, lw->name, lw->type ## _ ## name, (I), (O), device)) uploaded++; \
+} while(0)
+
+    /* Attention Q/K/V: only exist for attention layers, and only
+     * when the model keeps them SEPARATE. SSM layers and GPT-2 /
+     * Spark-X2.5 use a fused attn_qkv instead, so attempting q/k/v
+     * there just adds guaranteed-failed uploads which inflate
+     * `attempted` and make the completeness check fire on tensors
+     * the model never had.
+     *
+     * attn_output is NOT part of that group: every attention model
+     * has it, including the fused-QKV ones. It must stay outside
+     * this guard -- tying it to lw->attn_q (which GPT-2 does not
+     * have) left gl->attn_output NULL, so picolm_gpu_matmul_dev()
+     * returned 0 at its `!t` check, the caller ignored the failure,
+     * and the layer silently reused the previous buffer contents.
+     * That is the GPT-2-on-CUDA garbage-output bug. */
+    if (lw->attn_q && (lw->is_attn_layer || !c->has_ssm)) {
+        /* Attention Q: [q_dim, n_embd] for dense, [q_full_dim, n_embd] for SSM attn */
+        attempted++;
+        { int qo = (c->has_ssm && lw->is_attn_layer) ? q_dim * 2 : q_dim;
+          if (picolm_gpu_tensor_upload(&gl->attn_q,
+                  lw->attn_q, lw->type_attn_q, c->n_embd, qo, device)) uploaded++; }
+        /* Attention K: [kv_dim, n_embd] */
+        attempted++;
+        if (picolm_gpu_tensor_upload(&gl->attn_k,
+                lw->attn_k, lw->type_attn_k, c->n_embd, kv_dim, device)) uploaded++;
+        /* Attention V: [kv_dim, n_embd] */
+        attempted++;
+        if (picolm_gpu_tensor_upload(&gl->attn_v,
+                lw->attn_v, lw->type_attn_v, c->n_embd, kv_dim, device)) uploaded++;
+    }
+    /* Attention O: [n_embd, q_dim] -- present on every attention
+     * model, fused-QKV or not. */
+    if (lw->attn_output && (lw->is_attn_layer || !c->has_ssm)) {
+        attempted++;
+        if (picolm_gpu_tensor_upload(&gl->attn_output,
+                lw->attn_output, lw->type_attn_output, q_dim, c->n_embd, device)) uploaded++;
+    }
+    /* Fused QKV: GPT-2/GPTNeoX ([3*dim, dim]) and Spark-X2.5
+     * ([qkv_out, dim], qkv_out = q_dim + 2*kv_dim, which is 6144 for
+     * the 4B and not 3*dim, so it cannot use the GPT-2 shape).
+     * Spark was previously excluded from this branch entirely and
+     * has no attn_q/attn_k/attn_v either, so NONE of its attention
+     * projections were uploaded -- the GPU decode then multiplied by
+     * NULL weights. */
+    if ((c->is_gpt2 || c->is_gptneox) && lw->attn_qkv) {
+        attempted++;
+        if (picolm_gpu_tensor_upload(&gl->attn_qkv,
+                lw->attn_qkv, lw->type_attn_qkv, c->n_embd, 3*c->n_embd, device)) uploaded++;
+    } else if (c->is_spark25 && lw->attn_qkv) {
+        int qkv_out = c->n_heads * c->head_dim + 2 * c->n_kv_heads * c->head_dim;
+        attempted++;
+        if (picolm_gpu_tensor_upload(&gl->attn_qkv,
+                lw->attn_qkv, lw->type_attn_qkv, c->n_embd, qkv_out, device)) uploaded++;
+        /* Spark's head-wise attention gate [dim, n_heads]. The CPU
+         * path treats it as required (model_core.c rejects the model
+         * without it), so a GPU run that ignores it is running a
+         * different network. */
+        if (lw->attn_gate) {
+            attempted++;
+            if (picolm_gpu_tensor_upload(&gl->attn_gate,
+                    lw->attn_gate, lw->type_attn_gate, c->n_embd, c->n_heads, device)) uploaded++;
+        }
+    }
+    /* FFN gate/up/down: only upload if weight pointer exists.
+     * SSM layers may or may not have FFN. */
+    if (lw->ffn_gate) {
+        attempted++;
+        if (picolm_gpu_tensor_upload(&gl->ffn_gate,
+                lw->ffn_gate, lw->type_ffn_gate, c->n_embd, c->n_ffn, device)) uploaded++; }
+    if (lw->ffn_up) {
+        attempted++;
+        if (picolm_gpu_tensor_upload(&gl->ffn_up,
+                lw->ffn_up, lw->type_ffn_up, c->n_embd, c->n_ffn, device)) uploaded++; }
+    if (lw->ffn_down) {
+        attempted++;
+        if (picolm_gpu_tensor_upload(&gl->ffn_down,
+                lw->ffn_down, lw->type_ffn_down, c->n_ffn, c->n_embd, device)) uploaded++; }
+    /* SSM layer tensors (Qwen3.5) */
+    if (!lw->is_attn_layer && c->has_ssm) {
+        int conv_dim = 2 * c->ssm_d_state * c->ssm_n_group + c->ssm_d_inner;
+        attempted++;
+        if (picolm_gpu_tensor_upload(&gl->attn_qkv,
+                lw->attn_qkv, lw->type_attn_qkv, c->n_embd, conv_dim, device)) uploaded++;
+        attempted++;
+        if (picolm_gpu_tensor_upload(&gl->attn_gate_ssm,
+                lw->attn_gate_ssm, lw->type_attn_gate_ssm, c->n_embd, c->ssm_d_inner, device)) uploaded++;
+        /* SSM F32 weights: conv1d [d_conv x conv_dim], ssm_a [dt_rank], ssm_dt [dt_rank],
+         * ssm_norm [head_v_dim], ssm_alpha [dim x dt_rank], ssm_beta [dim x dt_rank] */
+        {
+            attempted++;
+            if (picolm_gpu_tensor_upload(&gl->ssm_conv1d,
+                    lw->ssm_conv1d, lw->type_ssm_conv1d, c->ssm_d_conv, conv_dim, device)) uploaded++;
+            attempted++;
+            if (picolm_gpu_tensor_upload(&gl->ssm_alpha,
+                    lw->ssm_alpha, lw->type_ssm_alpha, c->n_embd, c->ssm_dt_rank, device)) uploaded++;
+            attempted++;
+            if (picolm_gpu_tensor_upload(&gl->ssm_beta,
+                    lw->ssm_beta, lw->type_ssm_beta, c->n_embd, c->ssm_dt_rank, device)) uploaded++;
+            /* ssm_out: [value_dim, n_embd] projects FROM ssm_d_inner (value_dim)
+             * TO dim (n_embd), matching matmul()'s (I, O) convention.
+             * Without this upload gl->ssm_out stays NULL and
+             * tensor_set_gpu_tensor(gl->ssm_out, ...) is a silent no-op. */
+            attempted++;
+            if (picolm_gpu_tensor_upload(&gl->ssm_out,
+                    lw->ssm_out, lw->type_ssm_out, c->ssm_d_inner, c->n_embd, device)) uploaded++;
+        }
+    }
+    if (p_attempted) *p_attempted += attempted;
+    if (p_uploaded) *p_uploaded += uploaded;
+}
+#endif /* PICOLM_GPU */
+
 int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv_type_k, kv_cache_type_t kv_type_v,
                int k_cache_hadamard, int v_cache_hadamard, int n_threads) {
     memset(m, 0, sizeof(*m));
@@ -2128,8 +2260,6 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                 fprintf(stderr, "WARN: Falling back to CPU inference\n");
                 goto gpu_skip;
             }
-            int q_dim = c->n_heads * c->head_dim;
-            int kv_dim = c->n_kv_heads * c->head_dim;
             int uploaded = 0, attempted = 0;
             /* NGL: number of GPU layers. Precedence: -ngl CLI > PICOLM_NGL env > default (all).
              * Semantics: 0 = no GPU layers (weights on CPU, GPU available for dispatch),
@@ -2171,119 +2301,7 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                     c->n_embd, c->vocab_size, device)) uploaded++;
 
             for (int l = 0; l < ngl; l++) {
-                layer_weights_t *lw = &m->weights.layers[l];
-                gpu_layer_weights_t *gl = &m->gpu.layers[l];
-
-#define GPU_UPLOAD(name, I, O, type) do { attempted++; \
-    if (picolm_gpu_tensor_upload(&gl->name, lw->name, lw->type ## _ ## name, (I), (O), device)) uploaded++; \
-} while(0)
-
-                /* Attention Q/K/V: only exist for attention layers, and only
-                 * when the model keeps them SEPARATE. SSM layers and GPT-2 /
-                 * Spark-X2.5 use a fused attn_qkv instead, so attempting q/k/v
-                 * there just adds guaranteed-failed uploads which inflate
-                 * `attempted` and make the completeness check fire on tensors
-                 * the model never had.
-                 *
-                 * attn_output is NOT part of that group: every attention model
-                 * has it, including the fused-QKV ones. It must stay outside
-                 * this guard -- tying it to lw->attn_q (which GPT-2 does not
-                 * have) left gl->attn_output NULL, so picolm_gpu_matmul_dev()
-                 * returned 0 at its `!t` check, the caller ignored the failure,
-                 * and the layer silently reused the previous buffer contents.
-                 * That is the GPT-2-on-CUDA garbage-output bug. */
-                if (lw->attn_q && (lw->is_attn_layer || !c->has_ssm)) {
-                    /* Attention Q: [q_dim, n_embd] for dense, [q_full_dim, n_embd] for SSM attn */
-                    attempted++;
-                    { int qo = (c->has_ssm && lw->is_attn_layer) ? q_dim * 2 : q_dim;
-                      if (picolm_gpu_tensor_upload(&gl->attn_q,
-                              lw->attn_q, lw->type_attn_q, c->n_embd, qo, device)) uploaded++; }
-                    /* Attention K: [kv_dim, n_embd] */
-                    attempted++;
-                    if (picolm_gpu_tensor_upload(&gl->attn_k,
-                            lw->attn_k, lw->type_attn_k, c->n_embd, kv_dim, device)) uploaded++;
-                    /* Attention V: [kv_dim, n_embd] */
-                    attempted++;
-                    if (picolm_gpu_tensor_upload(&gl->attn_v,
-                            lw->attn_v, lw->type_attn_v, c->n_embd, kv_dim, device)) uploaded++;
-                }
-                /* Attention O: [n_embd, q_dim] -- present on every attention
-                 * model, fused-QKV or not. */
-                if (lw->attn_output && (lw->is_attn_layer || !c->has_ssm)) {
-                    attempted++;
-                    if (picolm_gpu_tensor_upload(&gl->attn_output,
-                            lw->attn_output, lw->type_attn_output, q_dim, c->n_embd, device)) uploaded++;
-                }
-                /* Fused QKV: GPT-2/GPTNeoX ([3*dim, dim]) and Spark-X2.5
-                 * ([qkv_out, dim], qkv_out = q_dim + 2*kv_dim, which is 6144 for
-                 * the 4B and not 3*dim, so it cannot use the GPT-2 shape).
-                 * Spark was previously excluded from this branch entirely and
-                 * has no attn_q/attn_k/attn_v either, so NONE of its attention
-                 * projections were uploaded -- the GPU decode then multiplied by
-                 * NULL weights. */
-                if ((c->is_gpt2 || c->is_gptneox) && lw->attn_qkv) {
-                    attempted++;
-                    if (picolm_gpu_tensor_upload(&gl->attn_qkv,
-                            lw->attn_qkv, lw->type_attn_qkv, c->n_embd, 3*c->n_embd, device)) uploaded++;
-                } else if (c->is_spark25 && lw->attn_qkv) {
-                    int qkv_out = c->n_heads * c->head_dim + 2 * c->n_kv_heads * c->head_dim;
-                    attempted++;
-                    if (picolm_gpu_tensor_upload(&gl->attn_qkv,
-                            lw->attn_qkv, lw->type_attn_qkv, c->n_embd, qkv_out, device)) uploaded++;
-                    /* Spark's head-wise attention gate [dim, n_heads]. The CPU
-                     * path treats it as required (model_core.c rejects the model
-                     * without it), so a GPU run that ignores it is running a
-                     * different network. */
-                    if (lw->attn_gate) {
-                        attempted++;
-                        if (picolm_gpu_tensor_upload(&gl->attn_gate,
-                                lw->attn_gate, lw->type_attn_gate, c->n_embd, c->n_heads, device)) uploaded++;
-                    }
-                }
-                /* FFN gate/up/down: only upload if weight pointer exists.
-                 * SSM layers may or may not have FFN. */
-                if (lw->ffn_gate) {
-                    attempted++;
-                    if (picolm_gpu_tensor_upload(&gl->ffn_gate,
-                            lw->ffn_gate, lw->type_ffn_gate, c->n_embd, c->n_ffn, device)) uploaded++; }
-                if (lw->ffn_up) {
-                    attempted++;
-                    if (picolm_gpu_tensor_upload(&gl->ffn_up,
-                            lw->ffn_up, lw->type_ffn_up, c->n_embd, c->n_ffn, device)) uploaded++; }
-                if (lw->ffn_down) {
-                    attempted++;
-                    if (picolm_gpu_tensor_upload(&gl->ffn_down,
-                            lw->ffn_down, lw->type_ffn_down, c->n_ffn, c->n_embd, device)) uploaded++; }
-                /* SSM layer tensors (Qwen3.5) */
-                if (!lw->is_attn_layer && c->has_ssm) {
-                    int conv_dim = 2 * c->ssm_d_state * c->ssm_n_group + c->ssm_d_inner;
-                    attempted++;
-                    if (picolm_gpu_tensor_upload(&gl->attn_qkv,
-                            lw->attn_qkv, lw->type_attn_qkv, c->n_embd, conv_dim, device)) uploaded++;
-                    attempted++;
-                    if (picolm_gpu_tensor_upload(&gl->attn_gate_ssm,
-                            lw->attn_gate_ssm, lw->type_attn_gate_ssm, c->n_embd, c->ssm_d_inner, device)) uploaded++;
-                    /* SSM F32 weights: conv1d [d_conv x conv_dim], ssm_a [dt_rank], ssm_dt [dt_rank],
-                     * ssm_norm [head_v_dim], ssm_alpha [dim x dt_rank], ssm_beta [dim x dt_rank] */
-                    {
-                        attempted++;
-                        if (picolm_gpu_tensor_upload(&gl->ssm_conv1d,
-                                lw->ssm_conv1d, lw->type_ssm_conv1d, c->ssm_d_conv, conv_dim, device)) uploaded++;
-                        attempted++;
-                        if (picolm_gpu_tensor_upload(&gl->ssm_alpha,
-                                lw->ssm_alpha, lw->type_ssm_alpha, c->n_embd, c->ssm_dt_rank, device)) uploaded++;
-                        attempted++;
-                        if (picolm_gpu_tensor_upload(&gl->ssm_beta,
-                                lw->ssm_beta, lw->type_ssm_beta, c->n_embd, c->ssm_dt_rank, device)) uploaded++;
-                        /* ssm_out: [value_dim, n_embd] projects FROM ssm_d_inner (value_dim)
-                         * TO dim (n_embd), matching matmul()'s (I, O) convention.
-                         * Without this upload gl->ssm_out stays NULL and
-                         * tensor_set_gpu_tensor(gl->ssm_out, ...) is a silent no-op. */
-                        attempted++;
-                        if (picolm_gpu_tensor_upload(&gl->ssm_out,
-                                lw->ssm_out, lw->type_ssm_out, c->ssm_d_inner, c->n_embd, device)) uploaded++;
-                    }
-                }
+                gpu_upload_layer(m, l, &m->gpu.layers[l], device, &attempted, &uploaded);
             }
 
             /* Bridge per-layer GPU tensor pointers to the global SSM arrays.

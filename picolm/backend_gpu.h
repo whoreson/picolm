@@ -721,6 +721,49 @@ void picolm_gpu_tensor_free(picolm_gpu_tensor_t *tensor);
 /* Get tensor size in bytes (device memory). */
 size_t picolm_gpu_tensor_bytes(const picolm_gpu_tensor_t *tensor);
 
+/* ---------------------------------------------------------------------------
+ * Weight STREAMING (non-resident layers during prefill)
+ *
+ * With -ngl N < n_layers the weights of layers [N, n_layers) are not in VRAM.
+ * To still run their prefill on the GPU, a layer's tensors are copied into a
+ * small pool of "slots" just before the layer executes, the layer runs
+ * against non-owning views of those slots, and the slot is then recycled.
+ *
+ * The type-specific logic (repacking, padding, layout) is NOT duplicated:
+ * while a slot is bound, picolm_gpu_tensor_upload() -- the very call used at
+ * load time -- places the tensor in the slot and returns a view. The caller
+ * simply re-runs its normal per-layer upload code into a scratch
+ * gpu_layer_weights_t.
+ *
+ *   picolm_gpu_stream_begin(slot)   bind slot; retire its previous views.
+ *                                   May block until the GPU is done with the
+ *                                   slot's previous contents.
+ *   picolm_gpu_tensor_upload(...)*  now yields views into the slot.
+ *   picolm_gpu_stream_end(slot)     unbind; returns 1 iff every upload fit.
+ *   picolm_gpu_stream_wait(slot)    order compute after the slot's copies.
+ *   <layer compute using the views>
+ *   picolm_gpu_stream_release(slot) compute using the slot has been issued;
+ *                                   the slot may be refilled once it retires.
+ *
+ * Views are INVALID after the next stream_begin() of the same slot and must
+ * never be passed to picolm_gpu_tensor_free(). Single inference thread only.
+ * Backends without streaming return 0 from stream_init(); callers must then
+ * keep the non-streamed (CPU tail) behaviour.
+ * ------------------------------------------------------------------------- */
+
+/* Bytes the device needs for one tensor of this type/shape INCLUDING any
+ * backend repacking and placement alignment padding; 0 if unsupported. Used
+ * to size slots: slot_bytes >= max over layers of sum(per-tensor bytes). */
+size_t picolm_gpu_tensor_device_bytes(gguf_type_t qtype, int I, int O);
+
+/* Create n_slots slots of slot_bytes each. 1 = ok, 0 = unsupported/failed. */
+int  picolm_gpu_stream_init(int n_slots, size_t slot_bytes, int device);
+void picolm_gpu_stream_shutdown(int device);
+int  picolm_gpu_stream_begin(int slot, int device);
+int  picolm_gpu_stream_end(int slot, int device);
+int  picolm_gpu_stream_wait(int slot, int device);
+void picolm_gpu_stream_release(int slot, int device);
+
 /* Get device ordinal for a tensor. */
 int picolm_gpu_tensor_device(const picolm_gpu_tensor_t *tensor);
 const void *picolm_gpu_tensor_weights(const picolm_gpu_tensor_t *tensor); /* device weights ptr */

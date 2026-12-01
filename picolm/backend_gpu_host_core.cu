@@ -3074,4 +3074,40 @@ int picolm_gpu_w4a16_matmul(picolm_gpu_tensor_t *t, float *y, const float *x, in
 #endif
 }
 
+/* ---- Weight streaming API (stub) ----
+ *
+ * TODO(STREAMING): Implement picolm_gpu_stream_* for CUDA/HIP.
+ * The Vulkan backend already has a working implementation.
+ * See backend_gpu.h for the API contract and backend_vulkan.c
+ * for the reference implementation.
+ *
+ * For now all functions return 0/NOOP so the caller falls back
+ * to the non-streamed (CPU tail) path. */
+extern "C" size_t picolm_gpu_tensor_device_bytes(gguf_type_t qtype, int I, int O) {
+    (void)qtype; (void)I; (void)O;
+    return 0; /* unsupported */
+}
+extern "C" int picolm_gpu_stream_init(int n_slots, size_t slot_bytes, int device) {
+    (void)n_slots; (void)slot_bytes; (void)device;
+    return 0; /* unsupported */
+}
+extern "C" void picolm_gpu_stream_shutdown(int device) {
+    (void)device;
+}
+extern "C" int picolm_gpu_stream_begin(int slot, int device) {
+    (void)slot; (void)device;
+    return 0;
+}
+extern "C" int picolm_gpu_stream_end(int slot, int device) {
+    (void)slot; (void)device;
+    return 0;
+}
+extern "C" int picolm_gpu_stream_wait(int slot, int device) {
+    (void)slot; (void)device;
+    return 0;
+}
+extern "C" void picolm_gpu_stream_release(int slot, int device) {
+    (void)slot; (void)device;
+}
+
 /* ---- SSM recurrence API ---- */

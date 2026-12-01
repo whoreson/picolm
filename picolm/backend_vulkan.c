@@ -70,6 +70,7 @@ struct picolm_gpu_tensor {
     size_t row_bytes;   // bytes per weight row on CPU side
     size_t row_words;   // uint32 words per weight row on GPU side (padded)
     size_t wbytes;      // total GPU weight buffer size
+    int stream_view;    // 1 = non-owning view into a stream slot (see picolm_gpu_stream_*)
 };
 
 typedef struct VkWArena {
@@ -1550,47 +1551,34 @@ int picolm_gpu_mem_info(int device, size_t *free_bytes, size_t *total_bytes) {
 // TENSOR UPLOAD
 // ---------------------------------------------------------------------------
 
-int picolm_gpu_tensor_upload(void **tensor, const void *weights,
-                              gguf_type_t qtype, int I, int O, int device) {
-    if (!G.ready || !weights || !tensor || device != 0) return 0;
-
-    picolm_gpu_tensor_t **slot = (picolm_gpu_tensor_t **)tensor;
-    if (*slot) {
-        picolm_gpu_tensor_t *t = *slot;
-        return (t->qtype == qtype && t->I == I && t->O == O);
-    }
-
+// ---- device layout of one weight tensor (shared by resident + streamed uploads)
+//
+// Q8_0: repack 34 bytes/block -> 36 bytes/block for word alignment. The WDDM
+// driver (Vulkan 1.2) has a shader compiler bug that fails on the non-uniform
+// byte-straddling pattern of 34-byte blocks; 36 bytes per block ensures each
+// block starts at a 4-byte boundary.
+// Returns 0 for unsupported quantization types.
+static int vk_tensor_layout(gguf_type_t qtype, int I, int O, size_t *rb_out,
+                            size_t *padded_rb_out, size_t *rw_out,
+                            size_t *stride_out, size_t *total_out) {
     size_t rb = gguf_row_bytes(qtype, I);
-    if (rb == 0) {
-        static int warned = 0;
-        if (!warned++) {
-            fprintf(stderr, "WARN: [VK] unsupported quantization type %d -- "
-                    "skipping tensor upload (GPU backend limitation)\n", qtype);
-        }
-        return 0;
-    }
-
-    // Q8_0: repack 34 bytes/block -> 36 bytes/block for word alignment.
-    // The WDDM driver (Vulkan 1.2) has a shader compiler bug that fails
-    // on the non-uniform byte-straddling pattern of 34-byte blocks.
-    // 36 bytes per block ensures each block starts at a 4-byte boundary.
+    if (rb == 0) return 0;
     size_t padded_rb = rb;
     if (qtype == GGUF_TYPE_Q8_0) {
         int nblocks = (I + 31) / 32;
         padded_rb = (size_t)nblocks * 36;
     }
-    int rw = (padded_rb + 3) / 4;
-    size_t gpu_stride = (size_t)rw * 4;
-    size_t total = gpu_stride * (size_t)O;
+    size_t rw = (padded_rb + 3) / 4;
+    size_t stride = rw * 4;
+    *rb_out = rb; *padded_rb_out = padded_rb; *rw_out = rw;
+    *stride_out = stride; *total_out = stride * (size_t)O;
+    return 1;
+}
 
-    void *wptr;
-    VkBuffer wbuf;
-    if (!arena_suballoc(total, &wbuf, &wptr)) {
-                return 0;
-    }
-
+static void vk_pack_rows(uint8_t *wptr, const void *weights, gguf_type_t qtype,
+                         int I, int O, size_t rb, size_t gpu_stride) {
     for (int o = 0; o < O; o++) {
-        uint8_t *dst = (uint8_t *)wptr + (size_t)o * gpu_stride;
+        uint8_t *dst = wptr + (size_t)o * gpu_stride;
         const uint8_t *src = (const uint8_t *)weights + (size_t)o * rb;
         if (qtype == GGUF_TYPE_Q8_0) {
             // Repack: 34 -> 36 bytes per block (2 padding bytes)
@@ -1604,13 +1592,204 @@ int picolm_gpu_tensor_upload(void **tensor, const void *weights,
             memcpy(dst, src, rb);
         }
     }
+}
 
+// ---- weight streaming slots (see backend_gpu.h) -----------------------------
+//
+// One host-visible VkDeviceMemory per slot. Every streamed tensor gets its own
+// VkBuffer bound at an aligned offset inside it, so the shaders/dispatch code
+// (which always bind {wbuf, 0, VK_WHOLE_SIZE}) are untouched.
+//
+// ORDERING (v1): weights are written with a host memcpy at *record* time while
+// the dispatches that read them execute at batch_end(). A slot therefore must
+// not be refilled until the batch that used it has been submitted and retired.
+// stream_begin() enforces that by flushing the open batch (submit + fence wait)
+// whenever the slot has been released since it was last filled. There is no
+// copy/compute overlap on this backend yet; for host-visible memory on an
+// integrated GPU there is nothing to overlap anyway.
+#define VK_STREAM_MAX_SLOTS   4
+#define VK_STREAM_MAX_VIEWS   48
+#define VK_STREAM_ALIGN       256
+
+typedef struct {
+    VkBuffer base; VkDeviceMemory mem; uint8_t *ptr;
+    size_t cap, off, align;
+    int in_flight;                       // released and not yet retired by a flush
+    int overflow;                        // an upload did not fit during this fill
+    int n_views;
+    picolm_gpu_tensor_t *views[VK_STREAM_MAX_VIEWS];
+} VkStreamSlot;
+
+static struct { int n; int cur; size_t cap; VkStreamSlot s[VK_STREAM_MAX_SLOTS]; } SS = { .cur = -1 };
+
+static size_t vk_align_up(size_t v, size_t a) { return (v + a - 1) / a * a; }
+
+size_t picolm_gpu_tensor_device_bytes(gguf_type_t qtype, int I, int O) {
+    size_t rb, prb, rw, stride, total;
+    if (!vk_tensor_layout(qtype, I, O, &rb, &prb, &rw, &stride, &total)) return 0;
+    return vk_align_up(total, VK_STREAM_ALIGN) + VK_STREAM_ALIGN;
+}
+
+static void vk_stream_retire_views(VkStreamSlot *sl) {
+    for (int i = 0; i < sl->n_views; i++) {
+        picolm_gpu_tensor_t *t = sl->views[i];
+        if (!t) continue;
+        if (G.bound_tensor == t) G.bound_tensor = NULL;   // pointer-keyed descriptor cache
+        if (t->wbuf) vkDestroyBuffer(G.dev, t->wbuf, NULL);
+        free(t);
+        sl->views[i] = NULL;
+    }
+    sl->n_views = 0;
+    G.bound_tensor = NULL;   // a recycled malloc address must never hit the cache
+}
+
+int picolm_gpu_stream_init(int n_slots, size_t slot_bytes, int device) {
+    if (!G.ready || device != 0 || n_slots < 1 || slot_bytes == 0) return 0;
+    if (n_slots > VK_STREAM_MAX_SLOTS) n_slots = VK_STREAM_MAX_SLOTS;
+    if (SS.n) return 1;
+    slot_bytes = vk_align_up(slot_bytes, 4096);
+    for (int i = 0; i < n_slots; i++) {
+        VkStreamSlot *sl = &SS.s[i];
+        void *ptr = NULL;
+        if (!alloc_hostvis(slot_bytes, &sl->base, &sl->mem, &ptr)) {
+            fprintf(stderr, "WARN: [VK] stream slot %d allocation failed (%zu MB)\n",
+                    i, slot_bytes >> 20);
+            for (int j = 0; j < i; j++) {
+                vkDestroyBuffer(G.dev, SS.s[j].base, NULL);
+                vkFreeMemory(G.dev, SS.s[j].mem, NULL);
+                memset(&SS.s[j], 0, sizeof(SS.s[j]));
+            }
+            return 0;
+        }
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(G.dev, sl->base, &req);
+        sl->ptr = (uint8_t *)ptr; sl->cap = slot_bytes;
+        sl->align = req.alignment > VK_STREAM_ALIGN ? req.alignment : VK_STREAM_ALIGN;
+    }
+    SS.n = n_slots; SS.cap = slot_bytes; SS.cur = -1;
+    return 1;
+}
+
+void picolm_gpu_stream_shutdown(int device) {
+    if (!G.ready || device != 0 || !SS.n) return;
+    picolm_gpu_batch_end(0);
+    picolm_gpu_sync(0);
+    for (int i = 0; i < SS.n; i++) {
+        vk_stream_retire_views(&SS.s[i]);
+        vkDestroyBuffer(G.dev, SS.s[i].base, NULL);
+        vkFreeMemory(G.dev, SS.s[i].mem, NULL);
+    }
+    memset(&SS, 0, sizeof(SS)); SS.cur = -1;
+}
+
+int picolm_gpu_stream_begin(int slot, int device) {
+    if (!G.ready || device != 0 || slot < 0 || slot >= SS.n || SS.cur >= 0) return 0;
+    VkStreamSlot *sl = &SS.s[slot];
+    if (sl->in_flight) {
+        // The recorded batch still reads this slot: submit + retire it first,
+        // then reopen so the caller's batch bracket stays balanced.
+        if (G.in_batch) { picolm_gpu_batch_end(0); picolm_gpu_batch_begin(0); }
+        else picolm_gpu_sync(0);
+        for (int i = 0; i < SS.n; i++) SS.s[i].in_flight = 0;   // flush retired everything
+    }
+    vk_stream_retire_views(sl);
+    sl->off = 0; sl->overflow = 0;
+    SS.cur = slot;
+    return 1;
+}
+
+int picolm_gpu_stream_end(int slot, int device) {
+    (void)device;
+    if (slot < 0 || slot >= SS.n || SS.cur != slot) return 0;
+    SS.cur = -1;
+    return !SS.s[slot].overflow;
+}
+
+int picolm_gpu_stream_wait(int slot, int device) {
+    // Host-visible memory + in-order queue: copies are the host memcpy done in
+    // upload(), already visible to the later submission. Nothing to order.
+    (void)slot; (void)device;
+    return 1;
+}
+
+void picolm_gpu_stream_release(int slot, int device) {
+    (void)device;
+    if (slot >= 0 && slot < SS.n) SS.s[slot].in_flight = 1;
+}
+
+static int vk_stream_upload(picolm_gpu_tensor_t **out, const void *weights,
+                            gguf_type_t qtype, int I, int O, int device,
+                            size_t rb, size_t padded_rb, size_t rw,
+                            size_t stride, size_t total) {
+    VkStreamSlot *sl = &SS.s[SS.cur];
+    size_t off = vk_align_up(sl->off, sl->align);
+    if (off + total > sl->cap || sl->n_views >= VK_STREAM_MAX_VIEWS) {
+        sl->overflow = 1;
+        static int warned = 0;
+        if (!warned++)
+            fprintf(stderr, "WARN: [VK] stream slot too small (need %zu MB more than %zu MB)\n",
+                    (off + total - sl->cap) >> 20, sl->cap >> 20);
+        return 0;
+    }
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = total, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VkBuffer vb = VK_NULL_HANDLE;
+    if (vkCreateBuffer(G.dev, &bi, NULL, &vb) != VK_SUCCESS) { sl->overflow = 1; return 0; }
+    if (vkBindBufferMemory(G.dev, vb, sl->mem, off) != VK_SUCCESS) {
+        vkDestroyBuffer(G.dev, vb, NULL); sl->overflow = 1; return 0;
+    }
+    picolm_gpu_tensor_t *t = calloc(1, sizeof(*t));
+    if (!t) { vkDestroyBuffer(G.dev, vb, NULL); sl->overflow = 1; return 0; }
+    vk_pack_rows(sl->ptr + off, weights, qtype, I, O, rb, stride);
+    t->wbuf = vb; t->wmem = VK_NULL_HANDLE;
+    t->qtype = qtype; t->I = I; t->O = O; t->device = device;
+    t->row_bytes = padded_rb; t->row_words = rw; t->wbytes = total;
+    t->stream_view = 1;
+    sl->off = off + total;
+    sl->views[sl->n_views++] = t;
+    *out = t;
+    return 1;
+}
+
+int picolm_gpu_tensor_upload(void **tensor, const void *weights,
+                              gguf_type_t qtype, int I, int O, int device) {
+    if (!G.ready || !weights || !tensor || device != 0) return 0;
+
+    picolm_gpu_tensor_t **slot = (picolm_gpu_tensor_t **)tensor;
+    if (*slot) {
+        picolm_gpu_tensor_t *t = *slot;
+        return (t->qtype == qtype && t->I == I && t->O == O);
+    }
+
+    size_t rb, padded_rb, rw, gpu_stride, total;
+    if (!vk_tensor_layout(qtype, I, O, &rb, &padded_rb, &rw, &gpu_stride, &total)) {
+        static int warned = 0;
+        if (!warned++) {
+            fprintf(stderr, "WARN: [VK] unsupported quantization type %d -- "
+                    "skipping tensor upload (GPU backend limitation)\n", qtype);
+        }
+        return 0;
+    }
+
+    // A stream slot is bound: place the tensor there as a non-owning view.
+    if (SS.cur >= 0)
+        return vk_stream_upload(slot, weights, qtype, I, O, device,
+                                rb, padded_rb, rw, gpu_stride, total);
+
+    void *wptr;
+    VkBuffer wbuf;
+    if (!arena_suballoc(total, &wbuf, &wptr)) {
+                return 0;
+    }
+
+    vk_pack_rows((uint8_t *)wptr, weights, qtype, I, O, rb, gpu_stride);
 
     picolm_gpu_tensor_t *t = calloc(1, sizeof(*t));
     if (!t) { vkDestroyBuffer(G.dev, wbuf, NULL); return 0; }
     t->wbuf = wbuf; t->wmem = VK_NULL_HANDLE;
     t->qtype = qtype; t->I = I; t->O = O; t->device = device;
-    t->row_bytes = padded_rb; t->row_words = (size_t)rw; t->wbytes = total;
+    t->row_bytes = padded_rb; t->row_words = rw; t->wbytes = total;
 
     G.used_bytes += total;
     *slot = t;
@@ -1620,6 +1799,7 @@ int picolm_gpu_tensor_upload(void **tensor, const void *weights,
 
 void picolm_gpu_tensor_free(picolm_gpu_tensor_t *tensor) {
     if (!tensor) return;
+    if (tensor->stream_view) return;   // owned by its stream slot
     if (tensor->wbuf) vkDestroyBuffer(G.dev, tensor->wbuf, NULL);
     if (tensor->wmem) vkFreeMemory(G.dev, tensor->wmem, NULL);
     G.used_bytes -= tensor->wbytes;
