@@ -40,6 +40,7 @@ picolm_quant_matmul(float *y, const float *x, const void *weights,
         case 16:             bytes_per_block = 66; break;    /* IQ2_XXS: 66 bytes per 256 */
         case 19:             bytes_per_block = 50; break;    /* IQ1_S: 50 bytes per 256 */
         case 137:            bytes_per_block = 76; break;    /* IQ2_K: 76 bytes per 256 */
+        case 23:             bytes_per_block = 136; break;   /* IQ4_XS: 136 bytes per 256 */
         case 41:             bytes_per_block = 18; break;      /* Q1_0 */
         case 42:             bytes_per_block = 34; break;      /* Q2_0 */
         case GGUF_TYPE_IQ4_NL: bytes_per_block = GPU_BLOCK_Q4_0_SIZE; break;  /* IQ4_NL: 18 */

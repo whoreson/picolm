@@ -645,6 +645,11 @@ test-gemm-f16-emu: tests/gemm_emu.cpp tests/emu_prims.h backend_gpu_gemm_f16.cuh
 	$(CXX) -std=c++11 -O2 -pthread -DPICOLM_FA3_EMU -Wno-unknown-pragmas -I. -Itests -o gemm_emu tests/gemm_emu.cpp quant_ref_test.o -lm
 
 # GPU check: fp16 GEMM vs the CPU oracle (quant.c) and vs the old int8 kernels, with timing.
+# GPU check: the per-element picolm_quant_matmul fallback against quant.c, every IQ format.
+test-quant-matmul-gpu: tests/test_quant_matmul_gpu.cu backend_gpu_kernels-cuda.o quant.c quant.h
+	$(CC) -O2 -std=c11 -D_GNU_SOURCE -I. -c quant.c -o quant_ref_test.o
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_quant_matmul_gpu tests/test_quant_matmul_gpu.cu backend_gpu_kernels-cuda.o quant_ref_test.o -I.
+
 test-gemm-f16-gpu: tests/test_gemm_f16_gpu.cu backend_gpu_kernels-cuda.o quant.c quant.h
 	$(CC) -O2 -std=c11 -D_GNU_SOURCE -I. -c quant.c -o quant_ref_test.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_gemm_f16_gpu tests/test_gemm_f16_gpu.cu backend_gpu_kernels-cuda.o quant_ref_test.o -I. $(CUDA_CUBLAS_LIBS)

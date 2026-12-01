@@ -2607,7 +2607,8 @@ __device__ static inline float dequant_iq3_xxs(const void *blk, int i) {
                          | ((uint32_t)qs[67 + 4 * ib32] << 24);
     const float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
     const uint8_t signs = picolm_ksigns_iq2xs_dev[(aux32 >> (7 * l)) & 127];
-    const uint32_t g = picolm_iq3xxs_grid_dev[qs[8 * ib32 + (j >> 2)]];
+    /* two grid bytes per 8-value group l: qs[8*ib32 + 2l] (values 0..3) and +1 (4..7) */
+    const uint32_t g = picolm_iq3xxs_grid_dev[qs[8 * ib32 + 2 * l + (j >> 2)]];
     const float val = (float)(int)(uint8_t)(g >> (8 * (j & 3)));
     return db * val * (((signs >> j) & 1) ? -1.0f : 1.0f);
 }
@@ -2812,7 +2813,9 @@ __device__ static inline float dequant_iq3_s(const void *blk, int i) {
     const uint32_t g2i = (uint32_t)b[qbase + 1] | ((uint32_t)(qhb << (7 - 2 * l)) & 256u);
     const uint8_t sg = b[so];
     const int t = j & 3;
-    const uint32_t g = (j < 4) ? g1i : g2i;
+    /* g1i/g2i are 9-bit indices into the 512-entry grid; the values are the
+     * grid entry's bytes, not the index's. */
+    const uint32_t g = picolm_iq3s_grid_dev[(j < 4) ? g1i : g2i];
     const int sbit = (j < 4) ? t : t + 4;
     const float val = (float)(int)(uint8_t)(g >> (8 * t));
     return db * val * (((sg >> sbit) & 1) ? -1.0f : 1.0f);

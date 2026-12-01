@@ -72,3 +72,4 @@ picolm/test_attn_hmma_gpu
 picolm/test_attn_decode_gpu
 picolm/test_iq6k_gemm_gpu
 picolm.vulkan
+picolm/test_quant_matmul_gpu
