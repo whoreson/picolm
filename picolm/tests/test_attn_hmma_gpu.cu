@@ -76,13 +76,20 @@ int main(void) {
     cudaGetDeviceProperties(&prop, 0);
     if (!(prop.major == 7 && prop.minor == 0)) { printf("not a Volta GPU: skipped\n"); return 0; }
     int f = 0;
-    for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 64, 4, 2, 0, kvt);
+for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 64, 4, 2, 0, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 100, 4, 1, 0, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(37, 200, 8, 2, 0, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 300, 4, 4, 64, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(500, 129, 8, 8, 100, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 1900, 32, 8, 0, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 5500, 32, 8, 0, kvt);
+    /* short chunks: a chat turn on a long cached history, and a short prompt */
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(2048, 5, 32, 8, 0, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(2048, 27, 32, 8, 0, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(6000, 33, 32, 8, 0, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 5, 32, 8, 0, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 27, 32, 8, 0, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(100, 2, 32, 8, 0, kvt);
     printf(f ? "FAILED\n" : "all ok\n");
     return f;
 }
