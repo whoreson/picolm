@@ -325,6 +325,9 @@ static char *apply_chat_template(const char *model_path, const model_t *model, c
     } else if (strstr(lower, "smollm") && strstr(lower, "instruct")) {
         prefix = tmpl_chatml_prefix;
         suffix = tmpl_chatml_suffix_nothink;
+    } else if (model && model->config.is_sensenova_loop) {
+        prefix = tmpl_chatml_prefix;
+        suffix = tmpl_chatml_suffix_nothink;
     } else {
         prefix = tmpl_alpaca_prefix;
         suffix = tmpl_alpaca_suffix;
