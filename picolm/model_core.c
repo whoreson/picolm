@@ -1963,6 +1963,33 @@ int kv_mirror_ensure(model_t *m) {
 /* ---- Public API ---- */
 
 #ifdef PICOLM_GPU
+/* Measuring mode for model_gpu_upload_layer(): instead of uploading, sum the
+ * device bytes each tensor WOULD need. This is how stream slots are sized from
+ * the very same tensor selection the real upload uses -- no second list of
+ * "which tensors does a layer have" to keep in sync. */
+static int    g_upload_measure = 0;
+static size_t g_measure_bytes  = 0;
+static int gpu_up_or_measure(void **t, const void *w, gguf_type_t qt, int I, int O, int dev) {
+    if (g_upload_measure) {
+        if (!w) return 0;
+        size_t b = picolm_gpu_tensor_device_bytes(qt, I, O);
+        if (!b) return 0;
+        g_measure_bytes += b;
+        return 1;
+    }
+    return picolm_gpu_tensor_upload(t, w, qt, I, O, dev);
+}
+static size_t gpu_layer_stream_bytes(model_t *m, int l, int device) {
+    gpu_layer_weights_t scratch;
+    memset(&scratch, 0, sizeof(scratch));
+    g_upload_measure = 1; g_measure_bytes = 0;
+    model_gpu_upload_layer(m, l, &scratch, device, NULL, NULL);
+    g_upload_measure = 0;
+    return g_measure_bytes;
+}
+#endif /* PICOLM_GPU */
+
+#ifdef PICOLM_GPU
 /* Upload ONE layer's quantized matmul tensors into *gl via
  * picolm_gpu_tensor_upload().
  *
@@ -1971,8 +1998,8 @@ int kv_mirror_ensure(model_t *m) {
  * that are not resident, where the same call yields non-owning slot views. One
  * implementation means the per-type/per-architecture tensor selection can never
  * diverge between the two. *attempted/*uploaded are accumulated. */
-static void gpu_upload_layer(model_t *m, int l, gpu_layer_weights_t *gl, int device,
-                             int *p_attempted, int *p_uploaded) {
+void model_gpu_upload_layer(model_t *m, int l, gpu_layer_weights_t *gl, int device,
+                            int *p_attempted, int *p_uploaded) {
     model_config_t *c = &m->config;
     layer_weights_t *lw = &m->weights.layers[l];
     int q_dim = c->n_heads * c->head_dim;
@@ -1980,7 +2007,7 @@ static void gpu_upload_layer(model_t *m, int l, gpu_layer_weights_t *gl, int dev
     int attempted = 0, uploaded = 0;
 
 #define GPU_UPLOAD(name, I, O, type) do { attempted++; \
-    if (picolm_gpu_tensor_upload(&gl->name, lw->name, lw->type ## _ ## name, (I), (O), device)) uploaded++; \
+    if (gpu_up_or_measure(&gl->name, lw->name, lw->type ## _ ## name, (I), (O), device)) uploaded++; \
 } while(0)
 
     /* Attention Q/K/V: only exist for attention layers, and only
@@ -2001,22 +2028,22 @@ static void gpu_upload_layer(model_t *m, int l, gpu_layer_weights_t *gl, int dev
         /* Attention Q: [q_dim, n_embd] for dense, [q_full_dim, n_embd] for SSM attn */
         attempted++;
         { int qo = (c->has_ssm && lw->is_attn_layer) ? q_dim * 2 : q_dim;
-          if (picolm_gpu_tensor_upload(&gl->attn_q,
+          if (gpu_up_or_measure(&gl->attn_q,
                   lw->attn_q, lw->type_attn_q, c->n_embd, qo, device)) uploaded++; }
         /* Attention K: [kv_dim, n_embd] */
         attempted++;
-        if (picolm_gpu_tensor_upload(&gl->attn_k,
+        if (gpu_up_or_measure(&gl->attn_k,
                 lw->attn_k, lw->type_attn_k, c->n_embd, kv_dim, device)) uploaded++;
         /* Attention V: [kv_dim, n_embd] */
         attempted++;
-        if (picolm_gpu_tensor_upload(&gl->attn_v,
+        if (gpu_up_or_measure(&gl->attn_v,
                 lw->attn_v, lw->type_attn_v, c->n_embd, kv_dim, device)) uploaded++;
     }
     /* Attention O: [n_embd, q_dim] -- present on every attention
      * model, fused-QKV or not. */
     if (lw->attn_output && (lw->is_attn_layer || !c->has_ssm)) {
         attempted++;
-        if (picolm_gpu_tensor_upload(&gl->attn_output,
+        if (gpu_up_or_measure(&gl->attn_output,
                 lw->attn_output, lw->type_attn_output, q_dim, c->n_embd, device)) uploaded++;
     }
     /* Fused QKV: GPT-2/GPTNeoX ([3*dim, dim]) and Spark-X2.5
@@ -2028,12 +2055,12 @@ static void gpu_upload_layer(model_t *m, int l, gpu_layer_weights_t *gl, int dev
      * NULL weights. */
     if ((c->is_gpt2 || c->is_gptneox) && lw->attn_qkv) {
         attempted++;
-        if (picolm_gpu_tensor_upload(&gl->attn_qkv,
+        if (gpu_up_or_measure(&gl->attn_qkv,
                 lw->attn_qkv, lw->type_attn_qkv, c->n_embd, 3*c->n_embd, device)) uploaded++;
     } else if (c->is_spark25 && lw->attn_qkv) {
         int qkv_out = c->n_heads * c->head_dim + 2 * c->n_kv_heads * c->head_dim;
         attempted++;
-        if (picolm_gpu_tensor_upload(&gl->attn_qkv,
+        if (gpu_up_or_measure(&gl->attn_qkv,
                 lw->attn_qkv, lw->type_attn_qkv, c->n_embd, qkv_out, device)) uploaded++;
         /* Spark's head-wise attention gate [dim, n_heads]. The CPU
          * path treats it as required (model_core.c rejects the model
@@ -2041,7 +2068,7 @@ static void gpu_upload_layer(model_t *m, int l, gpu_layer_weights_t *gl, int dev
          * different network. */
         if (lw->attn_gate) {
             attempted++;
-            if (picolm_gpu_tensor_upload(&gl->attn_gate,
+            if (gpu_up_or_measure(&gl->attn_gate,
                     lw->attn_gate, lw->type_attn_gate, c->n_embd, c->n_heads, device)) uploaded++;
         }
     }
@@ -2049,43 +2076,43 @@ static void gpu_upload_layer(model_t *m, int l, gpu_layer_weights_t *gl, int dev
      * SSM layers may or may not have FFN. */
     if (lw->ffn_gate) {
         attempted++;
-        if (picolm_gpu_tensor_upload(&gl->ffn_gate,
+        if (gpu_up_or_measure(&gl->ffn_gate,
                 lw->ffn_gate, lw->type_ffn_gate, c->n_embd, c->n_ffn, device)) uploaded++; }
     if (lw->ffn_up) {
         attempted++;
-        if (picolm_gpu_tensor_upload(&gl->ffn_up,
+        if (gpu_up_or_measure(&gl->ffn_up,
                 lw->ffn_up, lw->type_ffn_up, c->n_embd, c->n_ffn, device)) uploaded++; }
     if (lw->ffn_down) {
         attempted++;
-        if (picolm_gpu_tensor_upload(&gl->ffn_down,
+        if (gpu_up_or_measure(&gl->ffn_down,
                 lw->ffn_down, lw->type_ffn_down, c->n_ffn, c->n_embd, device)) uploaded++; }
     /* SSM layer tensors (Qwen3.5) */
     if (!lw->is_attn_layer && c->has_ssm) {
         int conv_dim = 2 * c->ssm_d_state * c->ssm_n_group + c->ssm_d_inner;
         attempted++;
-        if (picolm_gpu_tensor_upload(&gl->attn_qkv,
+        if (gpu_up_or_measure(&gl->attn_qkv,
                 lw->attn_qkv, lw->type_attn_qkv, c->n_embd, conv_dim, device)) uploaded++;
         attempted++;
-        if (picolm_gpu_tensor_upload(&gl->attn_gate_ssm,
+        if (gpu_up_or_measure(&gl->attn_gate_ssm,
                 lw->attn_gate_ssm, lw->type_attn_gate_ssm, c->n_embd, c->ssm_d_inner, device)) uploaded++;
         /* SSM F32 weights: conv1d [d_conv x conv_dim], ssm_a [dt_rank], ssm_dt [dt_rank],
          * ssm_norm [head_v_dim], ssm_alpha [dim x dt_rank], ssm_beta [dim x dt_rank] */
         {
             attempted++;
-            if (picolm_gpu_tensor_upload(&gl->ssm_conv1d,
+            if (gpu_up_or_measure(&gl->ssm_conv1d,
                     lw->ssm_conv1d, lw->type_ssm_conv1d, c->ssm_d_conv, conv_dim, device)) uploaded++;
             attempted++;
-            if (picolm_gpu_tensor_upload(&gl->ssm_alpha,
+            if (gpu_up_or_measure(&gl->ssm_alpha,
                     lw->ssm_alpha, lw->type_ssm_alpha, c->n_embd, c->ssm_dt_rank, device)) uploaded++;
             attempted++;
-            if (picolm_gpu_tensor_upload(&gl->ssm_beta,
+            if (gpu_up_or_measure(&gl->ssm_beta,
                     lw->ssm_beta, lw->type_ssm_beta, c->n_embd, c->ssm_dt_rank, device)) uploaded++;
             /* ssm_out: [value_dim, n_embd] projects FROM ssm_d_inner (value_dim)
              * TO dim (n_embd), matching matmul()'s (I, O) convention.
              * Without this upload gl->ssm_out stays NULL and
              * tensor_set_gpu_tensor(gl->ssm_out, ...) is a silent no-op. */
             attempted++;
-            if (picolm_gpu_tensor_upload(&gl->ssm_out,
+            if (gpu_up_or_measure(&gl->ssm_out,
                     lw->ssm_out, lw->type_ssm_out, c->ssm_d_inner, c->n_embd, device)) uploaded++;
         }
     }
@@ -2301,7 +2328,7 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                     c->n_embd, c->vocab_size, device)) uploaded++;
 
             for (int l = 0; l < ngl; l++) {
-                gpu_upload_layer(m, l, &m->gpu.layers[l], device, &attempted, &uploaded);
+                model_gpu_upload_layer(m, l, &m->gpu.layers[l], device, &attempted, &uploaded);
             }
 
             /* Bridge per-layer GPU tensor pointers to the global SSM arrays.
@@ -2313,7 +2340,9 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                 int conv_dim = 2 * c->ssm_d_state * c->ssm_n_group + c->ssm_d_inner;
                 for (int l = 0; l < c->n_layers; l++) {
                     gpu_layer_weights_t *gl = &m->gpu.layers[l];
-                    if (gl->ssm_conv1d) {
+                    if (gl->ssm_conv1d || (m->gpu.stream_active && c->has_ssm &&
+                                           !m->weights.layers[l].is_attn_layer &&
+                                           m->state.ssm_conv1d_w[l])) {
                         /* Upload dequantized F32 conv1d weight for GPU.
                          * The raw tensor is Q8_0, but the conv1d kernel
                          * expects F32 weights (like the CPU path). */
@@ -2376,39 +2405,13 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                      * skip all the special machinery and emit fluent-looking garbage.
                      * Veto; weights stay uploaded for future kernel work. */
                     if (c->is_glm5) { eligible = 0; el_reason = 13; }
-                    /* PICOLM_NGL with a partial layer count is NOT supported by
-                     * the GPU pipeline. n_gpu_layers only limits how many layers
-                     * get uploaded; model_forward_gpu()/_prefill_gpu_ubatch()
-                     * still walk all of c->n_layers and dispatch GPU kernels for
-                     * layers whose gpu_layer_weights_t handles are NULL. On
-                     * Qwen3.6-27B with PICOLM_NGL=1 that produced
-                     *   ERROR: GPU attn_output projection declined at layer 3
-                     * followed by cudaErrorIllegalAddress (700) and a cascade of
-                     * bogus "OOM: gpu_free=0.0 MB" lines.
-                     * There is no hybrid CPU/GPU layer split in the tree (grep
-                     * n_gpu_layers: set in model_core.c, read nowhere), so a
-                     * partial NGL cannot be honoured -- decline the whole GPU
-                     * pipeline and run on the CPU, which is correct and slow
-                     * rather than fast and wrong. A real split is post-rc3 work:
-                     * it needs the forward loop to route layers >= n_gpu_layers
-                     * through the CPU forward and to sync the residual stream
-                     * across the boundary each token. */
-                    /* PICOLM_NGL hybrid split: the DECODE side is implemented
-                     * (GPU runs [0, n_gpu_layers), then model_forward_range()
-                     * takes the tail with the residual handed over by one D2H),
-                     * but the PREFILL side is not: model_forward_prefill() has
-                     * no layer-range entry point, so with ngl < n_layers the
-                     * CPU tail's KV never gets written during prefill and decode
-                     * then reads rows that were never filled. Observed as wrong
-                     * output at PICOLM_NGL=12 on SmolLM2 (garbage, no crash).
-                     *
-                     * Refuse the split until prefill can be ranged too, rather
-                     * than run half a pipeline. The groundwork (device KV sized
-                     * to the GPU range, n_gpu_layers honoured by the upload and
-                     * by both forward loops) stays in place and is exercised by
-                     * the full-offload path. */
-                    if (m->gpu.n_gpu_layers > 0 && m->gpu.n_gpu_layers < c->n_layers) {
-                        fprintf(stderr, "INFO: PICOLM_NGL split: layers 0-%d GPU, %d-%d CPU\n",
+                    /* -ngl N < n_layers: GPU runs layers [0, N) resident for both prefill
+                     * and decode; layers [N, n_layers) run on the CPU for decode. Their
+                     * PREFILL is either streamed through the GPU (stream_active, decided
+                     * just below) or, if the backend/model cannot stream, run on the CPU
+                     * tail one ubatch at a time (model_forward_prefill_range). */
+                    if (m->gpu.n_gpu_layers < c->n_layers) {
+                        fprintf(stderr, "INFO: -ngl split: layers 0-%d GPU, %d-%d CPU\n",
                                 m->gpu.n_gpu_layers - 1, m->gpu.n_gpu_layers, c->n_layers - 1);
                     }
                     /* KV cache types the device attention kernels can read.
@@ -2439,6 +2442,38 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                         if (eligible && c->ssm_d_inner % c->ssm_dt_rank != 0) { eligible = 0; el_reason = 8; }
                     }
 
+                    /* ---- weight streaming decision ----
+                     * PICOLM_STREAM: unset = auto, 0 = off, 1 = force (also SSM models). */
+                    m->gpu.stream_active = 0; m->gpu.stream_slots = 0;
+                    if (eligible && ngl < c->n_layers) {
+                        const char *se = getenv("PICOLM_STREAM");
+                        int smode = se ? atoi(se) : -1;
+                        int n_trunk = c->n_layers - c->n_mtp_layers;
+                        const char *why = NULL;
+                        if (smode == 0) why = "PICOLM_STREAM=0";
+                        else if (c->n_mtp_layers > 0) why = "MTP layers present";
+                        else if (c->has_ssm && smode != 1) why = "SSM models are opt-in (PICOLM_STREAM=1) until validated";
+                        if (!why) {
+                            size_t need = 0;
+                            for (int l = ngl; l < n_trunk; l++) {
+                                size_t b = gpu_layer_stream_bytes(m, l, device);
+                                if (b > need) need = b;
+                            }
+                            if (need == 0) why = "no streamable tensors";
+                            else if (!picolm_gpu_stream_init(2, need, device))
+                                why = "backend has no weight streaming, or slot allocation failed";
+                            else {
+                                m->gpu.stream_active = 1; m->gpu.stream_slots = 2;
+                                fprintf(stderr, "INFO: weight streaming: layers %d-%d prefill on GPU via 2 x %.1f MB slots\n",
+                                        ngl, n_trunk - 1, need / 1048576.0);
+                            }
+                        }
+                        if (why) fprintf(stderr, "INFO: weight streaming off (%s): layers %d-%d prefill on CPU\n",
+                                         why, ngl, c->n_layers - 1);
+                    }
+                    /* -ngl 0 with nothing to stream leaves the GPU with no layers to run. */
+                    if (eligible && ngl == 0 && !m->gpu.stream_active) { eligible = 0; el_reason = 11; }
+
                     if (eligible) {
                         /* Compute KV cache sizes matching CPU allocation */
                         int kv_layers = 0;
@@ -2449,7 +2484,7 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                         int gpu_kv_layers = 0;
                         for (int l = 0; l < c->n_layers; l++) {
                             if (!m->weights.layers[l].is_attn_layer) continue;
-                            if (l < m->gpu.n_gpu_layers) gpu_kv_layers++;
+                            if (l < m->gpu.n_gpu_layers || m->gpu.stream_active) gpu_kv_layers++;
                             kv_layers++;
                         }
                         if (kv_layers == 0) { kv_layers = c->n_layers; gpu_kv_layers = c->n_layers; }
@@ -2558,8 +2593,11 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                             int max_q8_dim = q_pipeline_dim;
                             if (ssm_conv_dim > max_q8_dim) max_q8_dim = ssm_conv_dim;
                             if (c->n_ffn > max_q8_dim) max_q8_dim = c->n_ffn;
-                            size_t max_xq = (size_t)gpu_max_ubatch * max_q8_dim;
-                            size_t max_xd = (size_t)gpu_max_ubatch * (max_q8_dim + 31) / 32 * sizeof(float);
+                            /* The batched Q8 kernels work in 16-row tiles, so a chunk of nt
+                             * rows touches ceil16(nt) rows: pad the panel the same way. */
+                            size_t q8_rows = ((size_t)gpu_max_ubatch + 15) & ~(size_t)15;
+                            size_t max_xq = q8_rows * max_q8_dim;
+                            size_t max_xd = q8_rows * (max_q8_dim + 31) / 32 * sizeof(float);
                             picolm_gpu_prealloc_q8(max_xq, max_xd, device);
 
                             /* Upload norm weights and RoPE tables to device.
@@ -2614,8 +2652,8 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                              * (granite.attention.scale = 1/128 etc.).
                              * 0 = default 1/sqrt(head_dim). */
                             picolm_gpu_set_attn_scale(c->attn_score_scale);
-                            /* Per-layer norm weights (only for GPU layers) */
-                            for (int l = 0; l < ngl; l++) {
+                            /* Per-layer norm weights (resident layers, plus every streamed layer: they are tiny) */
+                            for (int l = 0; l < (m->gpu.stream_active ? c->n_layers - c->n_mtp_layers : ngl); l++) {
                                 m->gpu.attn_norm_dev[l] =
                                     picolm_gpu_upload_f32(s->attn_norm_w[l], c->n_embd, device);
                                 /* GPT-2 LayerNorm bias */
@@ -2737,9 +2775,8 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                                            "(no MLA attention / MoE FFN kernels)";
                         else if (el_reason == 13) reason = "GLM-5 not implemented by the GPU decode pipeline "
                                                            "(no MLA/KDA/DSA/hyper-connection/nextn kernels)";
-                        else if (el_reason == 11) reason = "PICOLM_NGL is a partial layer count and the GPU "
-                                                         "pipeline has no hybrid CPU/GPU layer split "
-                                                         "(unset PICOLM_NGL to use the GPU)";
+                        else if (el_reason == 11) reason = "-ngl 0 needs weight streaming, which this backend/model does not provide "
+                                                         "(use -ngl N>0, or leave -ngl unset)";
                         else if (el_reason >= 3) reason = "SSM config incompatible with GPU pipeline";
                         else if (!c->has_ssm) reason = "non-SSM model ineligible";
                         fprintf(stderr, "INFO: GPU KV cache disabled (%s; SSM=%d rope=%d kv_k=%d kv_v=%d)\n",
@@ -3840,7 +3877,8 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
      * token, garbage from the second one on. The batched
      * model_forward_prefill_range() already clears the flag for the same
      * reason; the single-token path must too. */
-    if (l_lo > 0 || l_hi < m->config.n_layers - m->config.n_mtp_layers)
+    if (l_lo > 0 || l_hi < m->config.n_layers - m->config.n_mtp_layers ||
+        m->gpu.stream_active)
         gpu_ok = 0;
 #endif
     int q_full_dim = c->has_ssm ? (n_heads * head_dim * 2) : q_dim;

@@ -298,6 +298,15 @@ typedef struct {
      * address the same row. Equals the model-wide attention count when
      * n_gpu_layers covers everything. */
     int gpu_kv_layers;
+    /* Weight streaming (-ngl < n_layers): layers [n_gpu_layers, n_layers) are not
+     * resident; during GPU prefill their tensors are copied into stream_slots
+     * rotating slots just before each layer runs (see backend_gpu.h). Decode
+     * still runs those layers on the CPU. When set, the device KV cache covers
+     * EVERY attention layer (gpu_kv_layers == model-wide attention count) so
+     * streamed layers have a device cache to attend over; the host cache stays
+     * the decode-time truth for them. */
+    int stream_active;
+    int stream_slots;
 } gpu_weights_t;
 #endif /* PICOLM_GPU */
 
@@ -1024,6 +1033,14 @@ float *model_forward(model_t *m, int token, int pos);
  * rows a full run would. model_forward() is the full-model wrapper. */
 float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
                            int do_embed, int do_output);
+
+#ifdef PICOLM_GPU
+/* Upload one layer's quantized matmul tensors into *gl (model_core.c). With a
+ * stream slot bound (picolm_gpu_stream_begin) this yields non-owning slot views
+ * instead of resident copies. *attempted/*uploaded are accumulated (may be NULL). */
+void model_gpu_upload_layer(model_t *m, int l, gpu_layer_weights_t *gl, int device,
+                            int *attempted, int *uploaded);
+#endif
 
 /* Batched-prefill equivalent of model_forward_range. Runs layers [l_lo, l_hi)
  * for n_tokens; do_embed==0 takes the residual from x_in ([n_tokens][stride])

@@ -544,7 +544,8 @@ int picolm_gpu_attention_prefill_f32kv(float *xb_out_dev, const float *q_dev,
                                         int n_heads, int n_kv_heads, int head_dim,
                                         int device, int n_swa);
 
-/* Free GPU KV cache allocations. */
+/* Zero the GPU KV cache contents. The buffers stay allocated (CUDA/HIP and Vulkan
+ * agree on this); picolm_gpu_kv_free() releases them. */
 void picolm_gpu_kv_cache_clear(int device);
 void picolm_gpu_kv_free(void);
 

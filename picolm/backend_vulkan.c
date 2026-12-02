@@ -3793,8 +3793,8 @@ int picolm_gpu_kv_debug_dump(int is_k, int lo, int pos,
     return 1;
 }
 
-void picolm_gpu_kv_cache_clear(int device) {
-    (void)device;
+/* Release the device KV cache (buffers + memory). Counterpart of picolm_gpu_kv_alloc(). */
+static void vk_kv_destroy(void) {
     if (G.ready) {
         if (G.kv_k_mapped) { vkUnmapMemory(G.dev, G.kv_k_mem); G.kv_k_mapped = NULL; }
         if (G.kv_v_mapped) { vkUnmapMemory(G.dev, G.kv_v_mem); G.kv_v_mapped = NULL; }
@@ -3810,7 +3810,30 @@ void picolm_gpu_kv_cache_clear(int device) {
     }
 }
 
-void picolm_gpu_kv_free(void) { picolm_gpu_kv_cache_clear(0); }
+void picolm_gpu_kv_free(void) { vk_kv_destroy(); }
+
+/* Zero the device KV cache but KEEP the buffers allocated -- the CUDA/HIP
+ * semantics. The server calls this at the start of every request that has no
+ * prefix hit. It used to destroy the buffers (and nothing ever re-created them),
+ * so from the second request on every decode-attention dispatch found a NULL KV
+ * buffer, declined, and the server silently dropped to CPU decode. */
+void picolm_gpu_kv_cache_clear(int device) {
+    if (!G.ready || device != 0) return;
+    picolm_gpu_batch_end(0);   /* no-op unless a batch is open */
+    picolm_gpu_sync(0);        /* nothing in flight may still be writing the cache */
+    if (G.kv_k_mapped && G.kv_k_bytes) {
+        memset(G.kv_k_mapped, 0, G.kv_k_bytes);
+        VkMappedMemoryRange r = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                                  .memory = G.kv_k_mem, .offset = 0, .size = VK_WHOLE_SIZE };
+        vkFlushMappedMemoryRanges(G.dev, 1, &r);
+    }
+    if (G.kv_v_mapped && G.kv_v_bytes) {
+        memset(G.kv_v_mapped, 0, G.kv_v_bytes);
+        VkMappedMemoryRange r = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                                  .memory = G.kv_v_mem, .offset = 0, .size = VK_WHOLE_SIZE };
+        vkFlushMappedMemoryRanges(G.dev, 1, &r);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // KV CACHE FLUSH (GPU -> CPU)
@@ -4031,6 +4054,8 @@ int picolm_gpu_attention_prefill_dev(float *xb_out_dev, const float *q_dev,
         vkCmdPushConstants(G.cmd_dev, G.plyt_unified, VK_SHADER_STAGE_COMPUTE_BIT,
                            0, sizeof(pc), &pc);
         gpu_dispatch_print("attn_prefill_f16_dev");
+        vkCmdDispatch(G.cmd_dev, (uint32_t)((total + 63) / 64), 1, 1);
+        _g_dispatch_cnt++;
         VK_BATCH_DISPATCH_POST();
         return 1;
     }
@@ -4038,6 +4063,16 @@ int picolm_gpu_attention_prefill_dev(float *xb_out_dev, const float *q_dev,
     // Fallback: F32 pipeline buffer path (KAVERI workaround)
     if (!G.shader_attn_prefill) { fprintf(stderr, "FATAL: [VK] attn_prefill dispatch with no shader\n"); abort(); }
 
+    /* This variant (and attention_prefill_f32kv) attends over the CURRENT chunk's
+     * F32 pipe buffers only; earlier chunks exist solely in the F16 KV cache. With
+     * sp > 0 it would silently drop all earlier context, so say so loudly instead. */
+    if (sp > 0) {
+        static int warned = 0;
+        if (!warned++)
+            fprintf(stderr, "WARN: [VK] scalar prefill attention cannot attend over earlier "
+                            "chunks (start_pos=%d); output will be wrong -- the F16 KV-cache "
+                            "attention path is required for chunked prefill\n", sp);
+    }
     const float *bk_dev = (float*)G.pipe_k_b_d;
     const float *bv_dev = (float*)G.pipe_v_b_d;
 
@@ -4096,6 +4131,8 @@ int picolm_gpu_attention_prefill_dev(float *xb_out_dev, const float *q_dev,
     vkCmdPushConstants(G.cmd_dev, G.plyt_unified, VK_SHADER_STAGE_COMPUTE_BIT,
                        0, sizeof(pc), &pc);
     gpu_dispatch_print("attn_prefill_scalar_dev");
+    vkCmdDispatch(G.cmd_dev, (uint32_t)((total + 63) / 64), 1, 1);
+    _g_dispatch_cnt++;
     VK_BATCH_DISPATCH_POST();
     return 1;
 }
@@ -4159,6 +4196,8 @@ int picolm_gpu_attention_prefill_f32kv(float *xb_out_dev, const float *q_dev,
     vkCmdPushConstants(G.cmd_dev, G.plyt_unified, VK_SHADER_STAGE_COMPUTE_BIT,
                        0, sizeof(pc), &pc);
     gpu_dispatch_print("attn_prefill_f32kv_dev");
+    vkCmdDispatch(G.cmd_dev, (uint32_t)((total + 63) / 64), 1, 1);
+    _g_dispatch_cnt++;
     VK_BATCH_DISPATCH_POST();
     return 1;
 }

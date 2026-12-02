@@ -495,6 +495,22 @@ static void dump_top_logits(const char *label, const float *logits, int vocab_si
     fflush(stderr);
 }
 
+/* Debug: PICOLM_SERVER_DUMP_LOGITS=/path appends every forward's logits, in the
+ * "pos=N vocab=V / idx value" format tools/ngl_check.py reads. This is how
+ * cross-request cache coherence (prefix reuse over decode-written rows) is
+ * checked numerically instead of by comparing sampled tokens. */
+static float *server_dump_logits(model_t *model, float *logits, int pos) {
+    static FILE *fp = NULL; static int tried = 0;
+    if (!logits) return logits;
+    if (!tried) { tried = 1; const char *p = getenv("PICOLM_SERVER_DUMP_LOGITS"); if (p) fp = fopen(p, "a"); }
+    if (!fp) return logits;
+    int v = model->config.vocab_size;
+    fprintf(fp, "pos=%d vocab=%d\n", pos, v);
+    for (int i = 0; i < v; i++) fprintf(fp, "%d %.6f\n", i, logits[i]);
+    fflush(fp);
+    return logits;
+}
+
 static float *server_model_forward(model_t *model, int token, int pos) {
     static int gpu_path = -1;
     if (gpu_path < 0) {
@@ -509,10 +525,10 @@ static float *server_model_forward(model_t *model, int token, int pos) {
 #ifdef PICOLM_GPU
     if (gpu_path == 1 && model->gpu.kv_active) {
         float *logits = model_forward_gpu(model, token, pos);
-        if (logits) return logits;
+        if (logits) return server_dump_logits(model, logits, pos);
     }
 #endif
-    return model_forward(model, token, pos);
+    return server_dump_logits(model, model_forward(model, token, pos), pos);
 }
 
 /* Send data with HTTP chunked transfer encoding framing.
@@ -1359,11 +1375,12 @@ static float *server_model_prefill(model_t *model, const int *tokens,
 #ifdef PICOLM_GPU
     if (model->gpu.kv_active) {
         float *r = model_forward_prefill_gpu(model, tokens, n_tokens, start_pos, interrupt);
-        if (r) return r;
+        if (r) return server_dump_logits(model, r, start_pos + n_tokens - 1);
         /* GPU failed, fall through to CPU */
     }
 #endif
-    return model_forward_prefill(model, tokens, n_tokens, start_pos, interrupt);
+    return server_dump_logits(model, model_forward_prefill(model, tokens, n_tokens, start_pos, interrupt),
+                              start_pos + n_tokens - 1);
 }
 
 /* Send a prefill progress SSE chunk (llama.cpp format).

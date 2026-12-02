@@ -60,40 +60,44 @@ void main() {
     int kv_base = p.lo * msl * kv_stride;  // F16 element offset
     int kv_row = kv_stride;  // F16 elements per row
 
-    float scores[256]; int valid = 0;
-    float max_sc = -1e20f;
-    // Sliding window: see attn_prefill_vk.comp for the identical rationale
-    // (win_start == 0, i.e. this is a no-op, whenever n_swa == 0).
-    int win_start = (p.n_swa > 0) ? max(0, qi - p.n_swa + 1) : 0;
-    for (int ti = win_start; ti < nt; ti++) {
-        if (ti > qi) break;
+    // Absolute position of this query token. KEYS are every cached row in
+    // [window_start, qpos]: this ubatch's own rows (stored just before this
+    // dispatch) AND all rows written by earlier ubatches / earlier requests
+    // (sp > 0). The loop used to cover only this ubatch's rows, so every ubatch
+    // after the first attended to nothing before its own first token.
+    int qpos = p.sp + qi;
+    // Sliding window (n_swa == 0 -> full causal attention, window_start == 0).
+    int window_start = (p.n_swa > 0) ? max(0, qpos - p.n_swa + 1) : 0;
+
+    // Streaming ("online") softmax: one pass, no per-key score array, so the
+    // context length is no longer capped by a fixed-size local array.
+    float m = -1e20f;
+    float l = 0.0f;
+    float acc[128];
+    for (int d = 0; d < hd; d++) acc[d] = 0.0f;
+    for (int j = window_start; j <= qpos; j++) {
         float s = 0.0f;
         for (int d = 0; d < hd; d++) {
-            int f16_idx = kv_base + (p.sp + ti) * kv_row + kvh * hd + d;
+            int f16_idx = kv_base + j * kv_row + kvh * hd + d;
             uint packed = kv_k_data[f16_idx >> 1];  // uint32 slot (2 F16 packed)
-            uint f16val = ( (f16_idx & 1) != 0) ? (packed >> 16) : (packed & 0xFFFFu);
+            uint f16val = ((f16_idx & 1) != 0) ? (packed >> 16) : (packed & 0xFFFFu);
             s += q_data[q_off + d] * u16tof32(f16val);
         }
         s *= p.inv_sqrt_hd;
-        scores[ti] = s;
-        if (s > max_sc) max_sc = s;
-        valid = ti + 1;
-    }
-    float acc[64];
-    for (int d = 0; d < hd; d++) acc[d] = 0.0f;
-    float sum_exp = 0.0f;
-    for (int ti = win_start; ti < valid; ti++) {
-        float e = exp(scores[ti] - max_sc);
-        sum_exp += e;
+        float m_new = max(m, s);
+        float corr = exp(m - m_new);   // rescale what has been accumulated so far
+        float e = exp(s - m_new);
+        l = l * corr + e;
         for (int d = 0; d < hd; d++) {
-            int f16_idx = kv_base + (p.sp + ti) * kv_row + kvh * hd + d;
+            int f16_idx = kv_base + j * kv_row + kvh * hd + d;
             uint packed = kv_v_data[f16_idx >> 1];
-            uint f16val = ( (f16_idx & 1) != 0) ? (packed >> 16) : (packed & 0xFFFFu);
-            acc[d] += e * u16tof32(f16val);
+            uint f16val = ((f16_idx & 1) != 0) ? (packed >> 16) : (packed & 0xFFFFu);
+            acc[d] = acc[d] * corr + e * u16tof32(f16val);
         }
+        m = m_new;
     }
-    if (sum_exp > 0.0f) {
-        float inv = 1.0f / sum_exp;
+    if (l > 0.0f) {
+        float inv = 1.0f / l;
         int o_off = qi * q_stride + h * hd;
         for (int d = 0; d < hd; d++) xb_out[o_off + d] = acc[d] * inv;
     }
