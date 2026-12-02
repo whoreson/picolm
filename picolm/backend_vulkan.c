@@ -595,6 +595,20 @@ static size_t gguf_row_bytes(gguf_type_t q, int I) {
         case GGUF_TYPE_BF16:   return (size_t)I * 2;
         case GGUF_TYPE_Q4_0_4_4: return (size_t)((I + 31) / 32) * 18;
         case GGUF_TYPE_Q4_0_4_8: return (size_t)((I + 31) / 32) * 18;
+        /* IQ K-style (256-val blocks) */
+        case GGUF_TYPE_IQ2_K:  return (size_t)((I + 255) / 256) * 76;
+        case GGUF_TYPE_IQ3_K:  return (size_t)((I + 255) / 256) * 110;
+        case GGUF_TYPE_IQ4_K:  return (size_t)((I + 255) / 256) * 144;
+        case GGUF_TYPE_IQ6_K:  return (size_t)((I + 255) / 256) * 212;
+        /* IQ K-style XS/XXS/S (256-val blocks) */
+        case GGUF_TYPE_IQ4_XS:  return (size_t)((I + 255) / 256) * 136;
+        case GGUF_TYPE_IQ3_XXS: return (size_t)((I + 255) / 256) * 98;
+        case GGUF_TYPE_IQ2_XXS: return (size_t)((I + 255) / 256) * 66;
+        case GGUF_TYPE_IQ2_XS:  return (size_t)((I + 255) / 256) * 74;
+        case GGUF_TYPE_IQ1_S:   return (size_t)((I + 255) / 256) * 50;
+        case GGUF_TYPE_IQ3_S:   return (size_t)((I + 255) / 256) * 110;
+        case GGUF_TYPE_IQ2_S:   return (size_t)((I + 255) / 256) * 82;
+        case GGUF_TYPE_IQ1_M:   return (size_t)((I + 255) / 256) * 56;
         default: return 0;
     }
 }

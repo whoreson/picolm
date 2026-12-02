@@ -3,7 +3,8 @@
 // Grid: [ceil(O/32), S, 1], block: [32, 1, 1]
 // Supports: F32(0), F16(1), Q4_0(2), Q5_0(6), Q8_0(8),
 //           Q2_K(10), Q3_K(11), Q4_K(12), Q5_K(13), Q6_K(14),
-//           IQ4_NL(20), Q1_0(41), Q2_0(42), Q6_0(133)
+//           IQ4_NL(20), IQ4_K(139), IQ2_K(137), IQ3_K(138), IQ6_K(141),
+//           IQ4_XS(23), Q1_0(41), Q2_0(42), Q6_0(133)
 //
 // STRIDE SAFETY: x_stride/y_stride may differ from I/O (e.g. GPT-2 fused QKV
 // has xb_stride=4800 but dim=1600). If x_stride==0, defaults to I (contiguous).
@@ -71,6 +72,61 @@ int iq4_nl_lut(uint idx) {
         113
     );
 }
+
+// ---- IQ2_K LUT (8 entries, 2 tables of 4) ----
+int iq2k_lut(int idx) {
+    return int(
+        (idx == 0) ? -31 : (idx == 1) ? -13 : (idx == 2) ? 1 : (idx == 3) ? 17 :
+        (idx == 4) ? -26 : (idx == 5) ? -8 : (idx == 6) ? 6 : 22
+    );
+}
+
+// ---- IQ3_K LUT (16 entries, 2 tables of 8) ----
+int iq3k_lut(int idx) {
+    return int(
+        (idx == 0) ? -63 : (idx == 1) ? -40 : (idx == 2) ? -23 : (idx == 3) ? -10 :
+        (idx == 4) ? 1 : (idx == 5) ? 13 : (idx == 6) ? 28 : (idx == 7) ? 47 :
+        (idx == 8) ? -59 : (idx == 9) ? -36 : (idx == 10) ? -19 : (idx == 11) ? -6 :
+        (idx == 12) ? 5 : (idx == 13) ? 17 : (idx == 14) ? 32 : 51
+    );
+}
+
+// ---- IQ4_K LUT (32 entries, 2 tables of 16) ----
+int iq4k_lut(int idx) {
+    return int(
+        (idx == 0) ? -127 : (idx == 1) ? -104 : (idx == 2) ? -83 : (idx == 3) ? -65 :
+        (idx == 4) ? -49 : (idx == 5) ? -35 : (idx == 6) ? -22 : (idx == 7) ? -10 :
+        (idx == 8) ? 1 : (idx == 9) ? 13 : (idx == 10) ? 25 : (idx == 11) ? 38 :
+        (idx == 12) ? 53 : (idx == 13) ? 69 : (idx == 14) ? 89 : (idx == 15) ? 113 :
+        (idx == 16) ? -123 : (idx == 17) ? -100 : (idx == 18) ? -79 : (idx == 19) ? -61 :
+        (idx == 20) ? -45 : (idx == 21) ? -31 : (idx == 22) ? -18 : (idx == 23) ? -6 :
+        (idx == 24) ? 5 : (idx == 25) ? 17 : (idx == 26) ? 29 : (idx == 27) ? 42 :
+        (idx == 28) ? 57 : (idx == 29) ? 73 : (idx == 30) ? 93 : 117
+    );
+}
+
+// ---- IQ6_K LUT (64 entries, uint8 offset by +128) ----
+int iq6k_lut(int idx) {
+    return int(
+        (idx == 0) ? 1 : (idx == 1) ? 7 : (idx == 2) ? 13 : (idx == 3) ? 19 :
+        (idx == 4) ? 24 : (idx == 5) ? 30 : (idx == 6) ? 35 : (idx == 7) ? 40 :
+        (idx == 8) ? 44 : (idx == 9) ? 49 : (idx == 10) ? 54 : (idx == 11) ? 58 :
+        (idx == 12) ? 62 : (idx == 13) ? 66 : (idx == 14) ? 70 : (idx == 15) ? 74 :
+        (idx == 16) ? 77 : (idx == 17) ? 81 : (idx == 18) ? 84 : (idx == 19) ? 88 :
+        (idx == 20) ? 91 : (idx == 21) ? 94 : (idx == 22) ? 97 : (idx == 23) ? 100 :
+        (idx == 24) ? 103 : (idx == 25) ? 106 : (idx == 26) ? 109 : (idx == 27) ? 112 :
+        (idx == 28) ? 115 : (idx == 29) ? 117 : (idx == 30) ? 120 : (idx == 31) ? 123 :
+        (idx == 32) ? 126 : (idx == 33) ? 128 : (idx == 34) ? 131 : (idx == 35) ? 134 :
+        (idx == 36) ? 137 : (idx == 37) ? 140 : (idx == 38) ? 142 : (idx == 39) ? 145 :
+        (idx == 40) ? 148 : (idx == 41) ? 151 : (idx == 42) ? 155 : (idx == 43) ? 158 :
+        (idx == 44) ? 161 : (idx == 45) ? 164 : (idx == 46) ? 168 : (idx == 47) ? 172 :
+        (idx == 48) ? 175 : (idx == 49) ? 179 : (idx == 50) ? 183 : (idx == 51) ? 187 :
+        (idx == 52) ? 191 : (idx == 53) ? 196 : (idx == 54) ? 200 : (idx == 55) ? 205 :
+        (idx == 56) ? 210 : (idx == 57) ? 215 : (idx == 58) ? 220 : (idx == 59) ? 226 :
+        (idx == 60) ? 231 : (idx == 61) ? 237 : (idx == 62) ? 243 : 249
+    );
+}
+
 
 // get_scale_min_k4: extract 6-bit scale and min from packed scales
 // scales_base: rowBase uint offset, scales_bo: byte offset within row to scales array
@@ -489,6 +545,200 @@ void main() {
                     float s4 = float(read_byte(rowBase, scbase + uint(is_l)));
                     if (s4 >= 128.0) s4 -= 256.0;
                     if (vi4 < p.I) sum += x[xoff + vi4] * d * s4 * float(q4);
+                }
+            }
+        }
+    }
+    // ---- IQ4_K (fmt==139): 256 weights, 144 bytes ----
+    // [d:F16][extra:U16][scales_h:4xU8][scales_l:8xU8][qs:128xU8]
+    else if (p.fmt == 139) {
+        int nblocks = (p.I + 255) / 256;
+        for (int bi = 0; bi < nblocks; bi++) {
+            uint bo = uint(bi) * 144u;
+            float d = f16tof32(read_byte(rowBase, bo) | (read_byte(rowBase, bo+1u) << 8u));
+            int extra = int(read_byte(rowBase, bo+2u)) | (int(read_byte(rowBase, bo+3u)) << 8);
+            uint sl_bo = bo + 8u;
+            uint qs_bo = bo + 16u;
+            for (int g = 0; g < 8; g++) {
+                uint sh = read_byte(rowBase, bo + 4u + uint(g / 2));
+                uint sl = read_byte(rowBase, sl_bo + uint(g));
+                int hb = 4 * (g % 2);
+                int sc1 = int((sl & 0x0fu) | (((sh >> hb) & 3u) << 4u));
+                int sc2 = int(((sl >> 4u) & 0x0fu) | (((sh >> (hb + 2u)) & 3u) << 4u));
+                float dl1 = d * float(sc1 - 32);
+                float dl2 = d * float(sc2 - 32);
+                int lut1 = (extra & 1) != 0 ? 16 : 0;
+                int lut2 = (extra & 2) != 0 ? 16 : 0;
+                extra >>= 2;
+                for (int l = 0; l < 16; l++) {
+                    int vi = bi * 256 + g * 32 + l;
+                    if (vi >= p.I) break;
+                    uint bv = read_byte(rowBase, qs_bo + uint(g * 16 + l));
+                    sum += x[xoff + vi] * dl1 * float(iq4k_lut(lut1 + int(bv & 0x0fu)));
+                    int vi2 = vi + 16;
+                    if (vi2 < p.I) sum += x[xoff + vi2] * dl2 * float(iq4k_lut(lut2 + int((bv >> 4u) & 0x0fu)));
+                }
+            }
+        }
+    }
+    // ---- IQ2_K (fmt==137): 256 weights, 76 bytes ----
+    // [d:F16][extra:U16][scales:8xU8][qs:64xU8]
+    else if (p.fmt == 137) {
+        int nblocks = (p.I + 255) / 256;
+        for (int bi = 0; bi < nblocks; bi++) {
+            uint bo = uint(bi) * 76u;
+            float d = f16tof32(read_byte(rowBase, bo) | (read_byte(rowBase, bo+1u) << 8u));
+            int extra = int(read_byte(rowBase, bo+2u)) | (int(read_byte(rowBase, bo+3u)) << 8);
+            uint sc_bo = bo + 4u;
+            uint qs_bo = bo + 12u;
+            for (int g = 0; g < 8; g++) {
+                uint sc = read_byte(rowBase, sc_bo + uint(g));
+                float dl1 = d * float(int(sc & 0x0fu) - 8);
+                float dl2 = d * float(int((sc >> 4u) & 0x0fu) - 8);
+                int lut1 = (extra & 1) != 0 ? 4 : 0;
+                int lut2 = (extra & 2) != 0 ? 4 : 0;
+                extra >>= 2;
+                int sl = 2 * (g % 4);
+                uint gqs_base = qs_bo + uint((g / 4) * 32u);
+                for (int l = 0; l < 16; l++) {
+                    int vi = bi * 256 + g * 32 + l;
+                    if (vi >= p.I) break;
+                    uint bv = read_byte(rowBase, gqs_base + uint(l));
+                    int idx1 = int((bv >> uint(sl)) & 3u);
+                    sum += x[xoff + vi] * dl1 * float(iq2k_lut(lut1 + idx1));
+                    int vi2 = vi + 16;
+                    if (vi2 < p.I) {
+                        uint bv2 = read_byte(rowBase, gqs_base + uint(l + 16));
+                        int idx2 = int((bv2 >> uint(sl)) & 3u);
+                        sum += x[xoff + vi2] * dl2 * float(iq2k_lut(lut2 + idx2));
+                    }
+                }
+            }
+        }
+    }
+    // ---- IQ3_K (fmt==138): 256 weights, 110 bytes ----
+    // [d:F16][extra:U16][scales_h:U16][scales_l:8xU8][qs:64xU8][qh:32xU8]
+    else if (p.fmt == 138) {
+        int nblocks = (p.I + 255) / 256;
+        for (int bi = 0; bi < nblocks; bi++) {
+            uint bo = uint(bi) * 110u;
+            float d = f16tof32(read_byte(rowBase, bo) | (read_byte(rowBase, bo+1u) << 8u));
+            int extra = int(read_byte(rowBase, bo+2u)) | (int(read_byte(rowBase, bo+3u)) << 8);
+            uint sh_raw = uint(read_byte(rowBase, bo+4u)) | (uint(read_byte(rowBase, bo+5u)) << 8u);
+            uint sl_bo = bo + 6u;
+            uint qs_bo = bo + 14u;
+            uint qh_bo = bo + 78u;
+            for (int g = 0; g < 8; g++) {
+                uint sl = read_byte(rowBase, sl_bo + uint(g));
+                int sign1 = int((sh_raw >> uint(g)) & 1u);
+                int sign2 = int((sh_raw >> uint(g + 8)) & 1u);
+                float dl1 = d * float(2 * int(sl & 0x0fu) + 1);
+                float dl2 = d * float(2 * int((sl >> 4u) & 0x0fu) + 1);
+                if (sign1 != 0) dl1 = -dl1;
+                if (sign2 != 0) dl2 = -dl2;
+                int lut1 = (extra & 1) != 0 ? 8 : 0;
+                int lut2 = (extra & 2) != 0 ? 8 : 0;
+                extra >>= 2;
+                int shift_l = 2 * (g % 4);
+                int shift_h = g % 8;
+                uint gqs = qs_bo + uint((g / 4) * 32u);
+                uint gqh = qh_bo + uint((g / 8) * 32u);
+                for (int l = 0; l < 16; l++) {
+                    int vi = bi * 256 + g * 32 + l;
+                    if (vi >= p.I) break;
+                    uint bv = read_byte(rowBase, gqs + uint(l));
+                    uint qh = read_byte(rowBase, gqh + uint(l));
+                    int idx1 = int(((bv >> uint(shift_l)) & 3u) | (((qh >> uint(shift_h)) & 1u) << 2u));
+                    sum += x[xoff + vi] * dl1 * float(iq3k_lut(lut1 + idx1));
+                    int vi2 = vi + 16;
+                    if (vi2 < p.I) {
+                        uint bv2 = read_byte(rowBase, gqs + uint(l + 16));
+                        uint qh2 = read_byte(rowBase, gqh + uint(l + 16));
+                        int idx2 = int(((bv2 >> uint(shift_l)) & 3u) | (((qh2 >> uint(shift_h)) & 1u) << 2u));
+                        sum += x[xoff + vi2] * dl2 * float(iq3k_lut(lut2 + idx2));
+                    }
+                }
+            }
+        }
+    }
+    // ---- IQ6_K (fmt==141): 256 weights, 212 bytes ----
+    // [d:F16][extra:U16][scales:16xI8][qs:128xU8][qh:64xU8]
+    else if (p.fmt == 141) {
+        int nblocks = (p.I + 255) / 256;
+        for (int bi = 0; bi < nblocks; bi++) {
+            uint bo = uint(bi) * 212u;
+            float d = f16tof32(read_byte(rowBase, bo) | (read_byte(rowBase, bo+1u) << 8u));
+            int extra = int(read_byte(rowBase, bo+2u)) | (int(read_byte(rowBase, bo+3u)) << 8);
+            uint sc_bo = bo + 4u;
+            uint qs_bo = bo + 20u;
+            uint qh_bo = bo + 148u;
+            for (int g = 0; g < 4; g++) {
+                int s0 = int(read_byte(rowBase, sc_bo + uint(g * 4)));
+                if (s0 > 127) s0 -= 256;
+                int s1 = int(read_byte(rowBase, sc_bo + uint(g * 4 + 1)));
+                if (s1 > 127) s1 -= 256;
+                int s2 = int(read_byte(rowBase, sc_bo + uint(g * 4 + 2)));
+                if (s2 > 127) s2 -= 256;
+                int s3 = int(read_byte(rowBase, sc_bo + uint(g * 4 + 3)));
+                if (s3 > 127) s3 -= 256;
+                float dl0 = d * float(s0);
+                float dl1 = d * float(s1);
+                float dl2 = d * float(s2);
+                float dl3 = d * float(s3);
+                int m0 = extra & 1; extra >>= 1;
+                int m1 = extra & 1; extra >>= 1;
+                int m2 = extra & 1; extra >>= 1;
+                int m3 = extra & 1; extra >>= 1;
+                uint gqs = qs_bo + uint(g * 32u);
+                uint gqh = qh_bo + uint(g * 16u);
+                for (int l = 0; l < 16; l++) {
+                    int vi = bi * 256 + g * 64 + l;
+                    if (vi >= p.I) break;
+                    uint bv0 = read_byte(rowBase, gqs + uint(l));
+                    uint bv1 = read_byte(rowBase, gqs + uint(l + 16u));
+                    uint qh = read_byte(rowBase, gqh + uint(l));
+                    int q1 = int((bv0 & 0x0fu) | (((qh >> 0u) & 3u) << 4u));
+                    int q2 = int((bv1 & 0x0fu) | (((qh >> 2u) & 3u) << 4u));
+                    int q3 = int((bv0 >> 4u) | (((qh >> 4u) & 3u) << 4u));
+                    int q4 = int((bv1 >> 4u) | (((qh >> 6u) & 3u) << 4u));
+                    sum += x[xoff + vi] * dl0 * float(iq6k_lut(q1) - 128 + m0);
+                    int vi2 = vi + 16;
+                    if (vi2 < p.I) sum += x[xoff + vi2] * dl1 * float(iq6k_lut(q2) - 128 + m1);
+                    int vi3 = vi + 32;
+                    if (vi3 < p.I) sum += x[xoff + vi3] * dl2 * float(iq6k_lut(q3) - 128 + m2);
+                    int vi4 = vi + 48;
+                    if (vi4 < p.I) sum += x[xoff + vi4] * dl3 * float(iq6k_lut(q4) - 128 + m3);
+                }
+            }
+        }
+    }
+    // ---- IQ4_XS (fmt==23): 256 weights, 136 bytes ----
+    // [d:F16][scales_h:U16][scales_l:8xU8][qs:128xU8]
+    else if (p.fmt == 23) {
+        int nblocks = (p.I + 255) / 256;
+        for (int bi = 0; bi < nblocks; bi++) {
+            uint bo = uint(bi) * 136u;
+            float d = f16tof32(read_byte(rowBase, bo) | (read_byte(rowBase, bo+1u) << 8u));
+            uint sh_raw = uint(read_byte(rowBase, bo+2u)) | (uint(read_byte(rowBase, bo+3u)) << 8u);
+            uint sl_bo = bo + 4u;
+            uint qs_bo = bo + 12u;
+            for (int g = 0; g < 8; g++) {
+                uint sl = read_byte(rowBase, sl_bo + uint(g));
+                int hb = 4 * (g % 2);
+                uint sh = (sh_raw >> hb) & 3u;
+                int sc1 = int((sl & 0x0fu) | (sh << 4u));
+                sh = (sh_raw >> (hb + 2u)) & 3u;
+                int sc2 = int(((sl >> 4u) & 0x0fu) | (sh << 4u));
+                float dl1 = d * float(sc1 - 32);
+                float dl2 = d * float(sc2 - 32);
+                uint gqs = qs_bo + uint(g * 16u);
+                for (int l = 0; l < 16; l++) {
+                    int vi = bi * 256 + g * 32 + l;
+                    if (vi >= p.I) break;
+                    uint bv = read_byte(rowBase, gqs + uint(l));
+                    sum += x[xoff + vi] * dl1 * float(iq4_nl_lut(int(bv & 0x0fu)));
+                    int vi2 = vi + 16;
+                    if (vi2 < p.I) sum += x[xoff + vi2] * dl2 * float(iq4_nl_lut(int((bv >> 4u) & 0x0fu)));
                 }
             }
         }
