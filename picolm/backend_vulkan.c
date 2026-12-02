@@ -348,8 +348,10 @@ static int _g_dispatch_cnt = 0, _g_barrier_cnt = 0;
 static int _g_dispatch_logged = 0;
 
 /* GPU dispatch print: like CUDA/HIP gpu_dispatch_print, prints kernel name
- * on first use. Used for compute-heavy kernels only (matmul, attention, vecdot). */
+ * on first use. Only when PICOLM_DISPATCH is set; otherwise silent. */
 static void gpu_dispatch_print(const char *name) {
+    const char *d = getenv("PICOLM_DISPATCH");
+    if (!d || d[0] == '0') return;
     static char seen[64][64] = {0};
     static int filled = 0, full = 0;
     if (full) return;

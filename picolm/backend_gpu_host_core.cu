@@ -33,11 +33,13 @@ int picolm_gpu_dbg_layer = -1;
 extern "C" void picolm_gpu_set_dbg_layer(int l) { picolm_gpu_dbg_layer = l; }
 
 static void gpu_dispatch_print(const char *name) {
-    /* Called on EVERY kernel launch (~350 per decode token). Once all 64 slots
-     * are used there is provably nothing left to print, so bail immediately
-     * instead of running 64 strcmp()s per launch. This is not a micro
-     * optimisation: at 350 launches/token the scan alone was measurable next
-     * to the launch cost. */
+    /* Called on EVERY kernel launch (~350 per decode token). Only print when
+     * PICOLM_DISPATCH is set to a non-zero value. Once all 64 slots are used
+     * there is provably nothing left to print, so bail immediately instead of
+     * running 64 strcmp()s per launch. This is not a micro optimisation: at
+     * 350 launches/token the scan alone was measurable next to the launch cost. */
+    const char *d = getenv("PICOLM_DISPATCH");
+    if (!d || d[0] == '0') return;
     static char seen[64][64] = {0};
     static int  filled = 0;
     static int  full = 0;
