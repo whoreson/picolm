@@ -786,7 +786,7 @@ int qwen_tokenize_should_use(const model_t *m) {
      * Safetensors Qwen models also use this tokenizer (from_safetensors path). */
     return m->config.is_qwen || m->config.is_gpt2 || m->config.is_tekken ||
            m->config.is_gptneox || m->config.is_glm4_tok || m->config.is_spark25 ||
-           m->config.is_granite || m->config.is_deepseek2 ||
+           m->config.is_granite || m->config.is_deepseek2 || m->config.is_ergo ||
            m->from_safetensors;
 }
 
@@ -799,6 +799,7 @@ int qwen_tokenize_init(qwen_enc_t *enc, const model_t *m) {
                      : m->config.is_spark25 ? QWEN_PRETOK_SPARK25
                      : m->config.is_granite ? QWEN_PRETOK_GPT2
                      : m->config.is_deepseek2 ? QWEN_PRETOK_DEEPSEEK3
+                     : m->config.is_ergo ? QWEN_PRETOK_ERGO
                      : QWEN_PRETOK_DEFAULT;
     /* granite-docling (and all families): type-3+4 tokens are whole tokens
      * in EVERY mode -- verified against llama.cpp b12300, whose /tokenize
@@ -982,6 +983,8 @@ int qwen_tokenize_encode(qwen_enc_t *enc, const char *text, int *out, int cap) {
                       ? pretok_next_deepseek3(text + q, end - q)
                       : (enc->pretok_type == QWEN_PRETOK_GPT2)
                       ? pretok_next_gpt2(text + q, end - q)
+                      : (enc->pretok_type == QWEN_PRETOK_ERGO)
+                      ? pretok_next(text + q, end - q)
                       : pretok_next(text + q, end - q);
             if (pl <= 0) pl = 1;
             m2 += bpe_piece(enc, text + q, pl, out + m2, cap - m2);

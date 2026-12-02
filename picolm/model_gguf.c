@@ -1428,6 +1428,11 @@ int parse_gguf(model_t *m, int max_seq_len) {
                 if (arch.len == 8 && memcmp(arch.str, "mistral3", 8) == 0) {
                     cfg->is_mistral3 = 1;
                 }
+                /* Check for Amazon Ergo: "ergo" */
+                if (arch.len == 4 && memcmp(arch.str, "ergo", 4) == 0) {
+                    cfg->is_ergo = 1;
+                    cfg->has_moe = 1;
+                }
             } else {
                 skip_meta_value(&r, vtype, &dummy);
             }
@@ -1437,7 +1442,7 @@ int parse_gguf(model_t *m, int max_seq_len) {
         if (str_eq(key, "glm5next.embedding_length") || str_eq(key, "deepseek2.embedding_length") || str_eq(key, "llama.embedding_length") || str_eq(key, "general.embedding_length")
             || str_eq(key, "qwen2.embedding_length") || str_eq(key, "qwen3.embedding_length") || str_eq(key, "qwen35.embedding_length") || str_eq(key, "qwen35moe.embedding_length")
             || str_eq(key, "gemma3n.embedding_length") || str_eq(key, "gpt2.embedding_length") || str_eq(key, "stablelm.embedding_length")
-            || str_eq(key, "gptneox.embedding_length") || str_eq(key, "spark2_5.embedding_length") || str_eq(key, "mistral3.embedding_length") || str_eq(key, "granite.embedding_length")) {
+            || str_eq(key, "gptneox.embedding_length") || str_eq(key, "spark2_5.embedding_length") || str_eq(key, "mistral3.embedding_length") || str_eq(key, "granite.embedding_length") || str_eq(key, "ergo.embedding_length")) {
             int dummy; cfg->n_embd = (int)skip_meta_value(&r, vtype, &dummy);
             /* RoPE convention per family.
              *
@@ -1503,18 +1508,18 @@ int parse_gguf(model_t *m, int max_seq_len) {
         } else if (str_eq(key, "glm5next.feed_forward_length") || str_eq(key, "deepseek2.feed_forward_length") || str_eq(key, "llama.feed_forward_length") || str_eq(key, "general.feed_forward_length")
             || str_eq(key, "qwen2.feed_forward_length") || str_eq(key, "qwen3.feed_forward_length") || str_eq(key, "qwen35.feed_forward_length")
             || str_eq(key, "gemma3n.feed_forward_length") || str_eq(key, "gpt2.feed_forward_length") || str_eq(key, "stablelm.feed_forward_length")
-            || str_eq(key, "gptneox.feed_forward_length") || str_eq(key, "spark2_5.feed_forward_length") || str_eq(key, "mistral3.feed_forward_length") || str_eq(key, "granite.feed_forward_length")) {
+            || str_eq(key, "gptneox.feed_forward_length") || str_eq(key, "spark2_5.feed_forward_length") || str_eq(key, "mistral3.feed_forward_length") || str_eq(key, "granite.feed_forward_length") || str_eq(key, "ergo.feed_forward_length")) {
             cfg->n_ffn = (int)read_ffn_length(&r, vtype);
         } else if (str_eq(key, "glm5next.attention.head_count") || str_eq(key, "deepseek2.attention.head_count") || str_eq(key, "llama.attention.head_count")
             || str_eq(key, "qwen2.attention.head_count") || str_eq(key, "qwen3.attention.head_count") || str_eq(key, "qwen35.attention.head_count") || str_eq(key, "qwen35moe.attention.head_count")
             || str_eq(key, "gemma3n.attention.head_count") || str_eq(key, "gpt2.attention.head_count") || str_eq(key, "stablelm.attention.head_count")
-            || str_eq(key, "gptneox.attention.head_count") || str_eq(key, "spark2_5.attention.head_count") || str_eq(key, "mistral3.attention.head_count") || str_eq(key, "granite.attention.head_count")) {
+            || str_eq(key, "gptneox.attention.head_count") || str_eq(key, "spark2_5.attention.head_count") || str_eq(key, "mistral3.attention.head_count") || str_eq(key, "granite.attention.head_count") || str_eq(key, "ergo.attention.head_count")) {
             int dummy; cfg->n_heads = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "llama.attention.head_count_kv")
             || str_eq(key, "deepseek2.attention.head_count_kv")
             || str_eq(key, "qwen2.attention.head_count_kv") || str_eq(key, "qwen3.attention.head_count_kv") || str_eq(key, "qwen35.attention.head_count_kv") || str_eq(key, "qwen35moe.attention.head_count_kv")
             || str_eq(key, "gemma3n.attention.head_count_kv") || str_eq(key, "gpt2.attention.head_count_kv") || str_eq(key, "stablelm.attention.head_count_kv")
-            || str_eq(key, "gptneox.attention.head_count_kv") || str_eq(key, "spark2_5.attention.head_count_kv") || str_eq(key, "mistral3.attention.head_count_kv") || str_eq(key, "granite.attention.head_count_kv")) {
+            || str_eq(key, "gptneox.attention.head_count_kv") || str_eq(key, "spark2_5.attention.head_count_kv") || str_eq(key, "mistral3.attention.head_count_kv") || str_eq(key, "granite.attention.head_count_kv") || str_eq(key, "ergo.attention.head_count_kv")) {
             int dummy; cfg->n_kv_heads = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "attention.key_length")
             || str_eq(key, "llama.attention.key_length")
@@ -1523,7 +1528,7 @@ int parse_gguf(model_t *m, int max_seq_len) {
             || str_eq(key, "qwen3.attention.key_length") || str_eq(key, "qwen35.attention.key_length")
             || str_eq(key, "qwen35moe.attention.key_length")
             || str_eq(key, "gemma3n.attention.key_length")
-            || str_eq(key, "spark2_5.attention.key_length") || str_eq(key, "mistral3.attention.key_length") || str_eq(key, "granite.attention.key_length")) {
+            || str_eq(key, "spark2_5.attention.key_length") || str_eq(key, "mistral3.attention.key_length") || str_eq(key, "granite.attention.key_length") || str_eq(key, "ergo.attention.key_length")) {
             /* Explicit head_dim (Qwen3/3.5/Gemma-3n/Mistral-Nemo may differ from n_embd/n_heads).
              * GLM-5: attention.key_length is the KDA qkv output dim (d_inner), NOT
              * head_dim. head_dim for MLA comes from attention.key_length_mla. We
@@ -1537,18 +1542,18 @@ int parse_gguf(model_t *m, int max_seq_len) {
         } else if (str_eq(key, "glm5next.block_count") || str_eq(key, "deepseek2.block_count") || str_eq(key, "llama.block_count")
             || str_eq(key, "qwen2.block_count") || str_eq(key, "qwen3.block_count") || str_eq(key, "qwen35.block_count") || str_eq(key, "qwen35moe.block_count")
             || str_eq(key, "gemma3n.block_count") || str_eq(key, "gpt2.block_count") || str_eq(key, "stablelm.block_count")
-            || str_eq(key, "gptneox.block_count") || str_eq(key, "spark2_5.block_count") || str_eq(key, "mistral3.block_count") || str_eq(key, "granite.block_count")) {
+            || str_eq(key, "gptneox.block_count") || str_eq(key, "spark2_5.block_count") || str_eq(key, "mistral3.block_count") || str_eq(key, "granite.block_count") || str_eq(key, "ergo.block_count")) {
             int dummy; cfg->n_layers = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "glm5next.context_length") || str_eq(key, "deepseek2.context_length") || str_eq(key, "llama.context_length")
             || str_eq(key, "qwen2.context_length") || str_eq(key, "qwen3.context_length") || str_eq(key, "qwen35.context_length") || str_eq(key, "qwen35moe.context_length")
             || str_eq(key, "gemma3n.context_length") || str_eq(key, "gpt2.context_length") || str_eq(key, "stablelm.context_length")
-            || str_eq(key, "gptneox.context_length") || str_eq(key, "spark2_5.context_length") || str_eq(key, "mistral3.context_length") || str_eq(key, "granite.context_length")) {
+            || str_eq(key, "gptneox.context_length") || str_eq(key, "spark2_5.context_length") || str_eq(key, "mistral3.context_length") || str_eq(key, "granite.context_length") || str_eq(key, "ergo.context_length")) {
             int dummy; cfg->max_seq_len = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "llama.rope.freq_base")
             || str_eq(key, "deepseek2.rope.freq_base")
             || str_eq(key, "qwen2.rope.freq_base") || str_eq(key, "qwen3.rope.freq_base") || str_eq(key, "qwen35.rope.freq_base") || str_eq(key, "qwen35moe.rope.freq_base")
             || str_eq(key, "gemma3n.rope.freq_base") || str_eq(key, "gptneox.rope.freq_base")
-            || str_eq(key, "spark2_5.rope.freq_base") || str_eq(key, "mistral3.rope.freq_base") || str_eq(key, "granite.rope.freq_base")) {
+            || str_eq(key, "spark2_5.rope.freq_base") || str_eq(key, "mistral3.rope.freq_base") || str_eq(key, "granite.rope.freq_base") || str_eq(key, "ergo.rope.freq_base")) {
             if (vtype == GGUF_META_FLOAT32) {
                 cfg->rope_freq_base = read_f32(&r);
             } else {
@@ -1559,7 +1564,7 @@ int parse_gguf(model_t *m, int max_seq_len) {
             || str_eq(key, "deepseek2.rope.dimension_count")
             || str_eq(key, "llama.rope.dimension_count") || str_eq(key, "stablelm.rope.dimension_count")
             || str_eq(key, "gptneox.rope.dimension_count")
-            || str_eq(key, "spark2_5.rope.dimension_count") || str_eq(key, "mistral3.rope.dimension_count") || str_eq(key, "granite.rope.dimension_count")) {
+            || str_eq(key, "spark2_5.rope.dimension_count") || str_eq(key, "mistral3.rope.dimension_count") || str_eq(key, "granite.rope.dimension_count") || str_eq(key, "ergo.rope.dimension_count")) {
             int dummy; cfg->rope_dim = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "spark2_5.rope.dimension_count_swa")) {
             int dummy; cfg->rope_dim_swa = (int)skip_meta_value(&r, vtype, &dummy);
@@ -2029,6 +2034,23 @@ int parse_gguf(model_t *m, int max_seq_len) {
                     }
                 } else { skip_meta_value(&r, vtype, NULL); }
             } else { skip_meta_value(&r, vtype, NULL); }
+        /* ---- Amazon Ergo specific KV handlers ---- */
+        } else if (cfg->is_ergo && str_eq(key, "ergo.leading_dense_block_count")) {
+            int dummy; cfg->n_layer_dense_lead = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_ergo && str_eq(key, "ergo.expert_count")) {
+            int dummy; cfg->n_expert = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_ergo && str_eq(key, "ergo.expert_used_count")) {
+            int dummy; cfg->n_expert_used = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_ergo && str_eq(key, "ergo.expert_feed_forward_length")) {
+            int dummy; cfg->n_ff_exp = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_ergo && str_eq(key, "ergo.expert_shared_feed_forward_length")) {
+            int dummy; cfg->n_ff_shexp = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_ergo && str_eq(key, "ergo.attention.global_period")) {
+            int dummy; cfg->ergo_global_period = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_ergo && str_eq(key, "ergo.expert_weights_scale")) {
+            if (vtype == GGUF_META_FLOAT32) {
+                cfg->ergo_expert_scale = read_f32(&r);
+            } else { skip_meta_value(&r, vtype, NULL); }
         } else if (str_eq(key, "tokenizer.ggml.pre")) {
             /* Detect space marker type for tokenization.
              * GPT-2 BPE tokenizers use literal spaces, not U+2581. */
@@ -2080,6 +2102,10 @@ int parse_gguf(model_t *m, int max_seq_len) {
                 } else if (pre.len == 8 && strncmp(pre.str, "spark2_5", 8) == 0) {
                     /* Spark-X2.5: GPT-2 BPE with Spark pretokenizer.
                      * Handled by qwen_tokenize.c (QWEN_PRETOK_SPARK25). */
+                    m->tok_unknown_model = 0;
+                } else if (pre.len == 4 && strncmp(pre.str, "ergo", 4) == 0) {
+                    /* Amazon Ergo: GPT-2 BPE with special <ctrl0>..<ctrl100> tokens.
+                     * Uses literal spaces, handled by qwen_tokenize.c BPE path. */
                     m->tok_unknown_model = 0;
                 } else {
                     m->tok_space_marker = 0; /* U+2581 (default, SPM models) */
@@ -2308,6 +2334,20 @@ int parse_gguf(model_t *m, int max_seq_len) {
         cfg->rope_freq_base_swa = 10000.0f;
     }
 
+    /* Amazon Ergo defaults */
+    if (cfg->is_ergo) {
+        if (cfg->n_kv_heads <= 0) cfg->n_kv_heads = cfg->n_heads;
+        if (cfg->rope_dim <= 0) cfg->rope_dim = cfg->head_dim;
+        /* Ergo uses pairwise (Llama-style) RoPE: consecutive pairs (2i,2i+1) */
+        cfg->rope_type = 0;
+        /* Default expert scale if not set */
+        if (cfg->ergo_expert_scale <= 0.0f) cfg->ergo_expert_scale = 2.82843f;
+        /* Default global_period if not explicitly set */
+        if (cfg->ergo_global_period <= 0) cfg->ergo_global_period = 4;
+        /* Default leading dense blocks */
+        if (cfg->n_layer_dense_lead <= 0) cfg->n_layer_dense_lead = 1;
+    }
+
     /* ---- Resolve per-layer SWA window sizes (n_swa_layer[]) ----
      * This is the single step that turns whatever the GGUF file (or the
      * family defaults just above) provided into the per-layer array every
@@ -2330,7 +2370,14 @@ int parse_gguf(model_t *m, int max_seq_len) {
      * whichever of the above its GGUF export already matches -- no
      * attention-kernel changes, on any backend, ever again. */
     memset(cfg->n_swa_layer, 0, sizeof(cfg->n_swa_layer));
-    if (cfg->n_swa > 0) {
+    /* Ergo: explicit global_period-based SWA pattern takes priority.
+     * Layers where (l+1) % global_period == 0 use global attention,
+     * all others use sliding window. */
+    if (cfg->is_ergo && cfg->ergo_global_period > 0 && cfg->n_swa > 0) {
+        for (int l = 0; l < cfg->n_layers && l < MAX_LAYERS; l++) {
+            cfg->n_swa_layer[l] = ((l + 1) % cfg->ergo_global_period == 0) ? 0 : cfg->n_swa;
+        }
+    } else if (cfg->n_swa > 0) {
         if (cfg->has_swa_pattern) {
             for (int l = 0; l < cfg->n_layers && l < MAX_LAYERS; l++) {
                 int is_swa = (l < cfg->n_swa_pattern_len) ? cfg->swa_layer_bool[l] : 0;
@@ -2533,6 +2580,18 @@ int parse_gguf(model_t *m, int max_seq_len) {
                 } else if (strcmp(suffix, "attn_k_norm.weight") == 0) {
                     lw->attn_k_norm = ptr; lw->type_attn_k_norm = qtype;
                 } else if (strcmp(suffix, "ffn_norm.weight") == 0) {
+                    /* Ergo: ffn_norm is the FFN-input RMSNorm (E_FN), separate from
+                     * post_attn_norm which is the attention ERGO_MIX norm weight (E_AP).
+                     * For other models, ffn_norm is the same as post_attn_norm. */
+                    if (cfg->is_ergo) {
+                        lw->ffn_input_norm = ptr; lw->type_ffn_input_norm = qtype;
+                    } else {
+                        lw->post_attn_norm = ptr; lw->type_post_attn_norm = qtype;
+                    }
+                } else if (strcmp(suffix, "post_attn_norm.weight") == 0) {
+                    /* Ergo: this is E_AP (attention ERGO_MIX norm weight).
+                     * For other models this shouldn't appear (they use ffn_norm or
+                     * post_attention_norm instead). Bind to post_attn_norm for reuse. */
                     lw->post_attn_norm = ptr; lw->type_post_attn_norm = qtype;
                 } else if (strcmp(suffix, "post_attention_norm.weight") == 0) {
                     /* Standard models (Llama, Qwen2/3/3.5/3.6): this is the
@@ -2575,6 +2634,20 @@ int parse_gguf(model_t *m, int max_seq_len) {
                     lw->ffn_up_shexp = ptr; lw->type_ffn_up_shexp = qtype;
                 } else if (strcmp(suffix, "ffn_down_shexp.weight") == 0) {
                     lw->ffn_down_shexp = ptr; lw->type_ffn_down_shexp = qtype;
+                }
+                /* Amazon Ergo specific tensors */
+                else if (strcmp(suffix, "attn_residual.weight") == 0) {
+                    lw->attn_residual = ptr; lw->type_attn_residual = qtype;
+                } else if (strcmp(suffix, "post_ffn_norm.weight") == 0) {
+                    lw->post_ffn_norm = ptr; lw->type_post_ffn_norm = qtype;
+                } else if (strcmp(suffix, "ffn_residual.weight") == 0) {
+                    lw->ffn_residual = ptr; lw->type_ffn_residual = qtype;
+                } else if (strcmp(suffix, "ffn_exp_norm.weight") == 0) {
+                    lw->ffn_exp_norm = ptr; /* F32 */
+                } else if (strcmp(suffix, "ffn_shexp_norm.weight") == 0) {
+                    lw->ffn_shexp_norm = ptr; /* F32 */
+                } else if (strcmp(suffix, "exp_probs_b.weight") == 0) {
+                    lw->exp_probs_b = ptr; /* F32 */
                 }
                 /* SSM tensors (Qwen3.5) / GPT-2 fused QKV */
                 else if (strcmp(suffix, "attn_qkv.weight") == 0) {

@@ -284,6 +284,16 @@ static const char *tmpl_spark_suffix =
     "<|end of sentence|>\n"
     "<|start of sentence|><|Bot|></think>";
 
+/* Ergo chat template (from Jinja, no system instruction):
+ *
+ *     User<ctrl0><PROMPT><ctrl100>
+ *     Assistant<ctrl0><ctrl1><ctrl2>
+ *
+ * The <ctrlN> tokens are special tokens in the Ergo vocab.
+ */
+static const char *tmpl_ergo_prefix = "User<ctrl0>";
+static const char *tmpl_ergo_suffix = "<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>";
+
 /* Apply model-appropriate chat template to a prompt string.
  * Returns a newly malloc'd string on success, NULL on failure. */
 static char *apply_chat_template(const char *model_path, const model_t *model, const char *raw_prompt) {
@@ -304,7 +314,10 @@ static char *apply_chat_template(const char *model_path, const model_t *model, c
     }
     lower[blen] = '\0';
 
-    if (model && model->config.is_glm5) {
+    if (model && model->config.is_ergo) {
+        prefix = tmpl_ergo_prefix;
+        suffix = tmpl_ergo_suffix;
+    } else if (model && model->config.is_glm5) {
         prefix = tmpl_glm_prefix;
         suffix = tmpl_glm_suffix;
     } else if (model && model->config.is_deepseek2) {
@@ -2592,7 +2605,8 @@ int main(int argc, char **argv) {
         /* Granite: don't add BOS either (llama.cpp b12300 raw path emits
            the text as-is; no add_bos_token key in the GGUF) */
         if (model.tok_add_bos && tokenizer.bos_id != 11 && !model.config.is_gpt2
-            && !model.config.is_granite && !model.config.is_deepseek2) {
+            && !model.config.is_granite && !model.config.is_deepseek2
+            && !model.config.is_ergo) {
             n_prompt = qwen_tokenize_encode(&qwen_enc, prompt, prompt_tokens + 1, max_prompt_tokens - 1);
             prompt_tokens[0] = (int)tokenizer.bos_id;
             n_prompt++;

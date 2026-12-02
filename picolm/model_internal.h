@@ -296,4 +296,7 @@ void mhc_merge_rows(float *a_out, float *b_out,
 void sensenova_layer(model_t *m, run_state_t *s, int l, int pos, int *streams_active);
 float *model_forward_sensenova(model_t *m, int token, int pos);
 
+/* --- Amazon Ergo --- */
+float *model_forward_ergo(model_t *m, int token, int pos);
+
 #endif /* MODEL_INTERNAL_H */

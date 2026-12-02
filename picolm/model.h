@@ -73,6 +73,7 @@ typedef struct {
     int is_spark25;     /* 1 if model architecture is spark2_5 */
     int is_granite;     /* 1 if model architecture is granite (IBM Granite 4.x) */
     int is_mistral3;    /* 1 if model architecture is mistral3 (Mistral/Ministral 3) */
+    int is_ergo;        /* 1 if model architecture is ergo (Amazon Ergo) */
     /* Model-specified scaling factors (Granite 4.x stores these explicitly).
      * 0.0 / 1.0f = default (no scaling). Applied in model_forward_range(). */
     float attn_score_scale; /* attention-logit scale; 0 = 1/sqrt(head_dim) */
@@ -229,6 +230,11 @@ typedef struct {
     int mhc_loop_shift;         /* start2 - first (24); layers [start2, start2+shift) alias [first, start2) */
     int mhc_recurrent_len;      /* entries parsed from attention.recurrent_layers */
     int full_attention_interval; /* fallback GDN/attention period (4) */
+    /* ---- Amazon Ergo ----
+     * 64-layer MoE with fused QKV, Q/K RMSNorm, ReLU^2 activation,
+     * ERGO_MIX gated residuals, shared+routed experts. */
+    int ergo_global_period;     /* every Nth layer uses global attention (4) */
+    float ergo_expert_scale;    /* expert_weights_scale from GGUF (2.82843) */
 } model_config_t;
 
 /* ---- GPU-resident weight handles (compiled in only with PICOLM_GPU) ---- */
@@ -429,6 +435,18 @@ typedef struct {
     const void *mhc_attn_b;     /* blk.N.mhc_attn.bias   [8] F32 */
     const void *mhc_ffn_w;      /* blk.N.mhc_ffn.weight  [2*n_embd, 8] F32 */
     const void *mhc_ffn_b;      /* blk.N.mhc_ffn.bias    [8] F32 */
+    /* ---- Amazon Ergo ---- */
+    const void *attn_residual;      /* [n_embd] F32 - per-dim residual gate */
+    const void *ffn_input_norm;     /* [n_embd] F32 - Ergo: ffn_norm, otherwise alias of post_attn_norm */
+    const void *post_ffn_norm;      /* [n_embd] F32 */
+    const void *ffn_residual;       /* [n_embd] F32 */
+    const void *ffn_exp_norm;       /* [n_embd, n_expert] F32 */
+    const void *ffn_shexp_norm;     /* [n_embd] F32 */
+    const void *exp_probs_b;        /* [n_expert] F32 */
+    gguf_type_t type_attn_residual;
+    gguf_type_t type_ffn_input_norm;
+    gguf_type_t type_post_ffn_norm;
+    gguf_type_t type_ffn_residual;
 } layer_weights_t;
 
 /* ---- GLM-5.3-Flash (glm5next) per-layer weights ----

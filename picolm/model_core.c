@@ -673,11 +673,13 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
     int gpt2_qkv_dim = (c->is_gpt2 || c->is_gptneox) ? (3 * c->n_embd) : 0;
     /* Spark-X2.5: fused QKV needs q_dim + 2*kv_dim */
     int spark_qkv_dim = c->is_spark25 ? (c->n_heads * c->head_dim + 2 * c->n_kv_heads * c->head_dim) : 0;
+    int ergo_qkv_dim = c->is_ergo ? (c->n_heads * c->head_dim + 2 * c->n_kv_heads * c->head_dim) : 0;
     /* SSM conv_dim may be larger */
     int ssm_conv_dim = c->has_ssm ? (2 * c->ssm_d_state * c->ssm_n_group + c->ssm_d_inner) : 0;
     int max_proj_dim = q_full_dim;
     if (gpt2_qkv_dim > max_proj_dim) max_proj_dim = gpt2_qkv_dim;
     if (spark_qkv_dim > max_proj_dim) max_proj_dim = spark_qkv_dim;
+    if (ergo_qkv_dim > max_proj_dim) max_proj_dim = ergo_qkv_dim;
     if (ssm_conv_dim > max_proj_dim) max_proj_dim = ssm_conv_dim;
     int max_dim = (max_proj_dim > c->n_embd) ? max_proj_dim : c->n_embd;
 
@@ -2148,11 +2150,26 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
              * shared expert has no gate input tensor). */
         } else if (m->config.has_moe) {
             /* MoE model: check MoE tensors */
-            if (!lw->ffn_gate_exps || !lw->ffn_up_exps || !lw->ffn_down_exps ||
-                !lw->ffn_gate_inp || !lw->ffn_gate_inp_shexp ||
-                !lw->ffn_gate_shexp || !lw->ffn_up_shexp || !lw->ffn_down_shexp) {
-                fprintf(stderr, "ERROR: model is missing required MoE tensors\n");
-                return -1;
+            if (m->config.is_ergo) {
+                /* Ergo: layer 0 is dense (no MoE tensors), check layer 1.
+                 * No gate_exps, no gate_inp_shexp, no gate_shexp.
+                 * Uses ffn_gate_inp (router), ffn_up_exps, ffn_down_exps,
+                 * ffn_up_shexp, ffn_down_shexp, plus Ergo-specific tensors. */
+                layer_weights_t *lw1 = &m->weights.layers[1];
+                if (!lw1->ffn_gate_inp || !lw1->ffn_up_exps || !lw1->ffn_down_exps ||
+                    !lw1->ffn_up_shexp || !lw1->ffn_down_shexp ||
+                    !lw1->exp_probs_b || !lw1->ffn_exp_norm || !lw1->ffn_shexp_norm ||
+                    !lw1->attn_residual || !lw1->post_ffn_norm || !lw1->ffn_residual) {
+                    fprintf(stderr, "ERROR: Ergo model is missing required tensors\n");
+                    return -1;
+                }
+            } else {
+                if (!lw->ffn_gate_exps || !lw->ffn_up_exps || !lw->ffn_down_exps ||
+                    !lw->ffn_gate_inp || !lw->ffn_gate_inp_shexp ||
+                    !lw->ffn_gate_shexp || !lw->ffn_up_shexp || !lw->ffn_down_shexp) {
+                    fprintf(stderr, "ERROR: model is missing required MoE tensors\n");
+                    return -1;
+                }
             }
             /* MoE models also have SSM tensors (like qwen35) */
             if (m->config.has_ssm) {
@@ -3857,6 +3874,11 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
     /* SenseNova-Loop: mHC 2-stream routing + looped weight-reuse blocks */
     if (m->config.is_sensenova_loop) {
         return model_forward_sensenova(m, token, pos);
+    }
+    /* Amazon Ergo: 64-layer MoE, fused QKV, Q/K RMSNorm, ReLU^2, ERGO_MIX */
+    if (m->config.is_ergo) {
+        extern float *model_forward_ergo(model_t *, int, int);
+        return model_forward_ergo(m, token, pos);
     }
     /* Spark-X2.5: fused QKV, head-wise sigmoid gate, GeGLU FFN, SWA */
     if (m->config.is_spark25) {
@@ -6180,6 +6202,17 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
         float *ret = model_forward_prefill_deepseek2(m, tokens, n_tokens, start_pos, interrupt);
         g_is_prefill = 0;
         return ret;
+    }
+    /* Amazon Ergo: per-token prefill (MoE routing is per-token, complex arch).
+     * Batched prefill can be added later if needed. */
+    if (m->config.is_ergo) {
+        g_is_prefill = 1;
+        for (int i = 0; i < n_tokens; i++) {
+            if (interrupt && *interrupt) break;
+            (void)model_forward(m, tokens[i], start_pos + i);
+        }
+        g_is_prefill = 0;
+        return m->state.logits;
     }
     /* SenseNova-Loop: batched prefill lives in model_forward_prefill_range
      * (mHC route/merge batched; GDN cores per-token via mhc_sublayer_only).

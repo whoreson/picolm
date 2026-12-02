@@ -17,6 +17,7 @@ enum {
     QWEN_PRETOK_SPARK25 = 3, /* Spark-X2.5 pretokenizer */
     QWEN_PRETOK_GPT2    = 4, /* strict GPT-2 / granite-docling pretokenizer */
     QWEN_PRETOK_DEEPSEEK3 = 5, /* DeepSeek V3: Spark2.5 patterns minus contractions */
+    QWEN_PRETOK_ERGO    = 6, /* Amazon Ergo: GPT-2 BPE with ctrl tokens */
 };
 
 typedef struct {
