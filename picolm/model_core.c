@@ -2405,6 +2405,14 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                      * skip all the special machinery and emit fluent-looking garbage.
                      * Veto; weights stay uploaded for future kernel work. */
                     if (c->is_glm5) { eligible = 0; el_reason = 13; }
+                    /* SenseNova-Loop: mHC 2-stream routing with looped
+                     * weight-reuse blocks (sensenova_layer / mhc_route_finish).
+                     * No GPU kernels exist for the hyper-connection routing,
+                     * the looped residual, or the kind-dependent layer dispatch.
+                     * Running model_forward_gpu would compute a plain transformer
+                     * and emit garbage. Veto; weights stay uploaded for future
+                     * kernel work. */
+                    if (c->is_sensenova_loop) { eligible = 0; el_reason = 14; }
                     /* -ngl N < n_layers: GPU runs layers [0, N) resident for both prefill
                      * and decode; layers [N, n_layers) run on the CPU for decode. Their
                      * PREFILL is either streamed through the GPU (stream_active, decided
@@ -2775,6 +2783,8 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                                            "(no MLA attention / MoE FFN kernels)";
                         else if (el_reason == 13) reason = "GLM-5 not implemented by the GPU decode pipeline "
                                                            "(no MLA/KDA/DSA/hyper-connection/nextn kernels)";
+                        else if (el_reason == 14) reason = "SenseNova-Loop not implemented by the GPU decode pipeline "
+                                                           "(no mHC routing / looped weight-reuse / sensenova_layer kernels)";
                         else if (el_reason == 11) reason = "-ngl 0 needs weight streaming, which this backend/model does not provide "
                                                          "(use -ngl N>0, or leave -ngl unset)";
                         else if (el_reason >= 3) reason = "SSM config incompatible with GPU pipeline";
