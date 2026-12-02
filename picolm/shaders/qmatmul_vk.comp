@@ -560,11 +560,16 @@ void main() {
             uint sl_bo = bo + 8u;
             uint qs_bo = bo + 16u;
             for (int g = 0; g < 8; g++) {
-                uint sh = read_byte(rowBase, bo + 4u + uint(g / 2));
+                // Match CPU: sh = scales_h[g/2] >> (4*(g%2)), a 4-bit nibble
+                //   bits 2-3 = high bits of dl1 scale, bits 0-1 = high bits of dl2 scale
+                uint sh_byte = read_byte(rowBase, bo + 4u + uint(g / 2));
+                int hb_shift = 4 * int(g % 2);
+                uint sh = (sh_byte >> hb_shift) & 0xfu;
                 uint sl = read_byte(rowBase, sl_bo + uint(g));
-                int hb = 4 * (g % 2);
-                int sc1 = int((sl & 0x0fu) | (((sh >> hb) & 3u) << 4u));
-                int sc2 = int(((sl >> 4u) & 0x0fu) | (((sh >> (hb + 2u)) & 3u) << 4u));
+                // dl1 gets bits 0-1 of sh (low 2 bits) -> positions 4-5
+                // dl2 gets bits 2-3 of sh (high 2 bits) -> positions 4-5
+                int sc1 = int((sl & 0x0fu) | ((sh & 0x3u) << 4u));
+                int sc2 = int(((sl >> 4u) & 0x0fu) | ((sh & 0xcu) << 2u));
                 float dl1 = d * float(sc1 - 32);
                 float dl2 = d * float(sc2 - 32);
                 int lut1 = (extra & 1) != 0 ? 16 : 0;
@@ -630,8 +635,9 @@ void main() {
             uint qh_bo = bo + 78u;
             for (int g = 0; g < 8; g++) {
                 uint sl = read_byte(rowBase, sl_bo + uint(g));
-                int sign1 = int((sh_raw >> uint(g)) & 1u);
-                int sign2 = int((sh_raw >> uint(g + 8)) & 1u);
+                // Match CPU: sh >>= 2 each iter, dl1=bit0, dl2=bit1
+                int sign1 = int((sh_raw >> uint(g * 2)) & 1u);
+                int sign2 = int((sh_raw >> uint(g * 2 + 1)) & 1u);
                 float dl1 = d * float(2 * int(sl & 0x0fu) + 1);
                 float dl2 = d * float(2 * int((sl >> 4u) & 0x0fu) + 1);
                 if (sign1 != 0) dl1 = -dl1;
@@ -663,6 +669,8 @@ void main() {
     }
     // ---- IQ6_K (fmt==141): 256 weights, 212 bytes ----
     // [d:F16][extra:U16][scales:16xI8][qs:128xU8][qh:64xU8]
+    // 4 groups of 64 values. Each has 4 scales.
+    // qh shift cycles: 0,4,0,4. qh base advances by 32 every 2 groups.
     else if (p.fmt == 141) {
         int nblocks = (p.I + 255) / 256;
         for (int bi = 0; bi < nblocks; bi++) {
@@ -689,18 +697,22 @@ void main() {
                 int m1 = extra & 1; extra >>= 1;
                 int m2 = extra & 1; extra >>= 1;
                 int m3 = extra & 1; extra >>= 1;
+                // Match CPU: shift = (g%2)*4, qs advances by 32 per g,
+                // qh advances by 32 every 2 groups, with per-group shift
+                uint qshift = uint((g % 2) * 4);
                 uint gqs = qs_bo + uint(g * 32u);
-                uint gqh = qh_bo + uint(g * 16u);
+                uint gqh = qh_bo + uint((g / 2) * 32u);
                 for (int l = 0; l < 16; l++) {
                     int vi = bi * 256 + g * 64 + l;
                     if (vi >= p.I) break;
                     uint bv0 = read_byte(rowBase, gqs + uint(l));
                     uint bv1 = read_byte(rowBase, gqs + uint(l + 16u));
-                    uint qh = read_byte(rowBase, gqh + uint(l));
-                    int q1 = int((bv0 & 0x0fu) | (((qh >> 0u) & 3u) << 4u));
-                    int q2 = int((bv1 & 0x0fu) | (((qh >> 2u) & 3u) << 4u));
-                    int q3 = int((bv0 >> 4u) | (((qh >> 4u) & 3u) << 4u));
-                    int q4 = int((bv1 >> 4u) | (((qh >> 6u) & 3u) << 4u));
+                    uint qh0 = read_byte(rowBase, gqh + uint(l));
+                    uint qh1 = read_byte(rowBase, gqh + uint(l + 16u));
+                    int q1 = int((bv0 & 0x0fu) | (((qh0 >> qshift) & 3u) << 4u));
+                    int q2 = int((bv1 & 0x0fu) | (((qh1 >> qshift) & 3u) << 4u));
+                    int q3 = int((bv0 >> 4u) | (((qh0 >> qshift) & 0x0cu) << 2u));
+                    int q4 = int((bv1 >> 4u) | (((qh1 >> qshift) & 0x0cu) << 2u));
                     sum += x[xoff + vi] * dl0 * float(iq6k_lut(q1) - 128 + m0);
                     int vi2 = vi + 16;
                     if (vi2 < p.I) sum += x[xoff + vi2] * dl1 * float(iq6k_lut(q2) - 128 + m1);
@@ -713,7 +725,10 @@ void main() {
         }
     }
     // ---- IQ4_XS (fmt==23): 256 weights, 136 bytes ----
-    // [d:F16][scales_h:U16][scales_l:8xU8][qs:128xU8]
+    // [d:F16][scales_h:U16][scales_l:4xU8][qs:128xU8]
+    // 8 sub-blocks, ONE scale per 32 values (shared by both halves)
+    // scales_l[ib/2] >> (4*(ib%2)) gives 4-bit magnitude
+    // scales_h >> (2*ib) & 3 gives 2-bit high part
     else if (p.fmt == 23) {
         int nblocks = (p.I + 255) / 256;
         for (int bi = 0; bi < nblocks; bi++) {
@@ -721,24 +736,21 @@ void main() {
             float d = f16tof32(read_byte(rowBase, bo) | (read_byte(rowBase, bo+1u) << 8u));
             uint sh_raw = uint(read_byte(rowBase, bo+2u)) | (uint(read_byte(rowBase, bo+3u)) << 8u);
             uint sl_bo = bo + 4u;
-            uint qs_bo = bo + 12u;
+            uint qs_bo = bo + 8u;
             for (int g = 0; g < 8; g++) {
-                uint sl = read_byte(rowBase, sl_bo + uint(g));
-                int hb = 4 * (g % 2);
-                uint sh = (sh_raw >> hb) & 3u;
-                int sc1 = int((sl & 0x0fu) | (sh << 4u));
-                sh = (sh_raw >> (hb + 2u)) & 3u;
-                int sc2 = int(((sl >> 4u) & 0x0fu) | (sh << 4u));
-                float dl1 = d * float(sc1 - 32);
-                float dl2 = d * float(sc2 - 32);
+                uint sl_byte = read_byte(rowBase, sl_bo + uint(g / 2));
+                uint sl = (sl_byte >> uint(4 * (g % 2))) & 0x0fu;
+                uint sh = (sh_raw >> uint(2 * g)) & 3u;
+                int sc = int(sl | (sh << 4u));
+                float dl = d * float(sc - 32);
                 uint gqs = qs_bo + uint(g * 16u);
                 for (int l = 0; l < 16; l++) {
                     int vi = bi * 256 + g * 32 + l;
                     if (vi >= p.I) break;
                     uint bv = read_byte(rowBase, gqs + uint(l));
-                    sum += x[xoff + vi] * dl1 * float(iq4_nl_lut(int(bv & 0x0fu)));
+                    sum += x[xoff + vi] * dl * float(iq4_nl_lut(int(bv & 0x0fu)));
                     int vi2 = vi + 16;
-                    if (vi2 < p.I) sum += x[xoff + vi2] * dl2 * float(iq4_nl_lut(int((bv >> 4u) & 0x0fu)));
+                    if (vi2 < p.I) sum += x[xoff + vi2] * dl * float(iq4_nl_lut(int((bv >> 4u) & 0x0fu)));
                 }
             }
         }

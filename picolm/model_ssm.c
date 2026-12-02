@@ -5268,6 +5268,11 @@ static int gpu_kv_hadamard_supported(const run_state_t *s, int head_dim) {
 }
 
 float *model_forward_gpu(model_t *m, int token, int pos) {
+    static int gpu_dbg_n = -2;
+    if (gpu_dbg_n == -2) {
+        const char *en = getenv("PICOLM_DBG_LAYER_N");
+        gpu_dbg_n = en ? atoi(en) : 3;
+    }
     double _dec_t0 = ssm_now_ms();
     /* Phase 2: GPU-pipelined forward pass.
      * Keeps activations on-device across all layers.
@@ -5444,7 +5449,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                     dim, c->rms_norm_eps, gpu_dev);
 
                 /* DEBUG: dump LayerNorm output for layer 0 */
-                if (getenv("PICOLM_DBG_LAYER") && l == 0) {
+                if (getenv("PICOLM_DBG_LAYER") && l < gpu_dbg_n) {
                     picolm_gpu_sync(gpu_dev);
                     float dmp[8];
                     picolm_gpu_memcpy(dmp, pipe_xb, 32, -1, gpu_dev);
@@ -5455,6 +5460,13 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                 picolm_gpu_rmsnorm_dev(pipe_xb, pipe_x,
                     (float *)gw->attn_norm_dev[l],
                     dim, c->rms_norm_eps, gpu_dev);
+                if (getenv("PICOLM_DBG_LAYER") && l < gpu_dbg_n && pos <= 3) {
+                    picolm_gpu_sync(gpu_dev);
+                    float dmp[8];
+                    picolm_gpu_memcpy(dmp, pipe_xb, 32, -1, gpu_dev);
+                    fprintf(stderr, "[LNDBG] GPU decode l=%d LN_out[0:8]={%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f}\n",
+                            l, dmp[0],dmp[1],dmp[2],dmp[3],dmp[4],dmp[5],dmp[6],dmp[7]);
+                }
             }
 
             /* B. Q/K/V projections */
@@ -5482,7 +5494,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                 }
 
                 /* DEBUG: dump Q projection for layer 0 */
-                if (getenv("PICOLM_DBG_LAYER") && l == 0) {
+                if (getenv("PICOLM_DBG_LAYER") && l < gpu_dbg_n) {
                     picolm_gpu_sync(gpu_dev);
                     float dmp[8];
                     picolm_gpu_memcpy(dmp, pipe_q, 32, -1, gpu_dev);
@@ -5686,7 +5698,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
             }
 
             /* DEBUG: dump attention output for layer 0 */
-            if (getenv("PICOLM_DBG_LAYER") && l == 0) {
+            if (getenv("PICOLM_DBG_LAYER") && l < gpu_dbg_n) {
                 picolm_gpu_sync(gpu_dev);
                 float dmp[8];
                 picolm_gpu_memcpy(dmp, pipe_attn_out, 32, -1, gpu_dev);
@@ -5728,7 +5740,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
             }
 
             /* DEBUG: dump output projection (pipe_xb) for layer 0 */
-            if (getenv("PICOLM_DBG_LAYER") && l == 0 && pos == 3) {
+            if (getenv("PICOLM_DBG_LAYER") && l < gpu_dbg_n && pos <= 3) {
                 picolm_gpu_sync(gpu_dev);
                 float dmp[8];
                 picolm_gpu_memcpy(dmp, pipe_xb, 32, -1, gpu_dev);
@@ -5827,7 +5839,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
             }
 
             /* DEBUG: dump FFN LayerNorm output for layer 0 */
-            if (getenv("PICOLM_DBG_LAYER") && l == 0 && pos == 3) {
+            if (getenv("PICOLM_DBG_LAYER") && l < gpu_dbg_n && pos <= 3) {
                 picolm_gpu_sync(gpu_dev);
                 float dmp[8];
                 picolm_gpu_memcpy(dmp, pipe_ffn_norm, 32, -1, gpu_dev);
@@ -5860,7 +5872,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                                             (float *)gw->ffn_up_bias_dev[l], 1, n_ffn, 0, gpu_dev);
                 }
                 /* DEBUG: dump FFN up output (pre-GELU) for layer 0 */
-                if (getenv("PICOLM_DBG_LAYER") && l == 0 && pos == 3) {
+                if (getenv("PICOLM_DBG_LAYER") && l < gpu_dbg_n && pos <= 3) {
                     picolm_gpu_sync(gpu_dev);
                     float dmp[8];
                     picolm_gpu_memcpy(dmp, pipe_gate, 32, -1, gpu_dev);
@@ -5880,7 +5892,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
             }
 
             /* DEBUG: dump FFN output for layer 0 */
-            if (getenv("PICOLM_DBG_LAYER") && l == 0 && pos == 3) {
+            if (getenv("PICOLM_DBG_LAYER") && l < gpu_dbg_n && pos <= 3) {
                 picolm_gpu_sync(gpu_dev);
                 float dmp[8];
                 picolm_gpu_memcpy(dmp, pipe_xb, 32, -1, gpu_dev);

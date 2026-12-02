@@ -2903,8 +2903,15 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                 } else {
                     fprintf(stderr, "INFO: GPU weights uploaded (%d/%d tensors)\n", uploaded, attempted);
                 }
-                for (int t = 0; t < 20; t++) {
-                    if (tcounts[t]) fprintf(stderr, "  type %d (%s): %d tensors\n", t, gguf_type_name(t), tcounts[t]);
+                int tgpu = 0;
+                for (int t = 0; t < 512; t++) {
+                    if (tcounts[t]) {
+                        fprintf(stderr, "  type %d (%s): %d tensors\n", t, gguf_type_name(t), tcounts[t]);
+                        tgpu += tcounts[t];
+                    }
+                }
+                if (tgpu != uploaded) {
+                    fprintf(stderr, "  [NOTE: tgpu=%d vs uploaded=%d, possible double-count or display mismatch]\n", tgpu, uploaded);
                 }
             } else {
                 fprintf(stderr, "WARN: GPU upload failed for all tensors, using CPU\n");
@@ -3086,7 +3093,7 @@ static float *model_forward_gpt2(model_t *m, int token, int pos) {
         layernorm(s->xb, s->x, s->attn_norm_w[l], s->attn_norm_b[l], dim, c->rms_norm_eps);
 
         /* DEBUG: dump LayerNorm output for layer 0 */
-        if (getenv("PICOLM_DBG_LAYER") && l == 0) {
+        if (getenv("PICOLM_DBG_LAYER") && l < cpu_layer_dbg_n) {
             fprintf(stderr, "[LNDBG] CPU decode l=%d LN_out[0:8]={%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f}\n",
                     l, s->xb[0],s->xb[1],s->xb[2],s->xb[3],s->xb[4],s->xb[5],s->xb[6],s->xb[7]);
         }
@@ -3102,7 +3109,7 @@ static float *model_forward_gpt2(model_t *m, int token, int pos) {
         }
 
         /* DEBUG: dump Q projection for layer 0 */
-        if (getenv("PICOLM_DBG_LAYER") && l == 0) {
+        if (getenv("PICOLM_DBG_LAYER") && l < cpu_layer_dbg_n) {
             fprintf(stderr, "[LNDBG] CPU decode l=%d Q[0:8]={%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f}\n",
                     l, s->q[0],s->q[1],s->q[2],s->q[3],s->q[4],s->q[5],s->q[6],s->q[7]);
         }
@@ -3202,7 +3209,7 @@ static float *model_forward_gpt2(model_t *m, int token, int pos) {
         tensor_parallel_for(n_heads, attention_group, &gctx);
 
         /* DEBUG: dump attention output for layer 0 */
-        if (getenv("PICOLM_DBG_LAYER") && l == 0) {
+        if (getenv("PICOLM_DBG_LAYER") && l < cpu_layer_dbg_n) {
             fprintf(stderr, "[LNDBG] CPU decode l=%d ATTN_out[0:8]={%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f}\n",
                     l, s->xb[0],s->xb[1],s->xb[2],s->xb[3],s->xb[4],s->xb[5],s->xb[6],s->xb[7]);
         }
@@ -3218,7 +3225,7 @@ static float *model_forward_gpt2(model_t *m, int token, int pos) {
         }
 
         /* DEBUG: dump output projection for layer 0 */
-        if (getenv("PICOLM_DBG_LAYER") && l == 0) {
+        if (getenv("PICOLM_DBG_LAYER") && l < cpu_layer_dbg_n) {
             fprintf(stderr, "[LNDBG] CPU decode l=%d OUTPROJ[0:8]={%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f}\n",
                     l, s->xb2[0],s->xb2[1],s->xb2[2],s->xb2[3],s->xb2[4],s->xb2[5],s->xb2[6],s->xb2[7]);
         }
@@ -3228,7 +3235,7 @@ static float *model_forward_gpt2(model_t *m, int token, int pos) {
         layernorm(s->xb, s->x, s->post_attn_norm_w[l], s->post_attn_norm_b[l], dim, c->rms_norm_eps);
 
         /* DEBUG: dump FFN LayerNorm output for layer 0 */
-        if (getenv("PICOLM_DBG_LAYER") && l == 0) {
+        if (getenv("PICOLM_DBG_LAYER") && l < cpu_layer_dbg_n) {
             fprintf(stderr, "[LNDBG] CPU decode l=%d FFN_LN[0:8]={%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f}\n",
                     l, s->xb[0],s->xb[1],s->xb[2],s->xb[3],s->xb[4],s->xb[5],s->xb[6],s->xb[7]);
         }
@@ -3244,7 +3251,7 @@ static float *model_forward_gpt2(model_t *m, int token, int pos) {
         }
 
         /* DEBUG: dump FFN up output (pre-GELU) for layer 0 */
-        if (getenv("PICOLM_DBG_LAYER") && l == 0) {
+        if (getenv("PICOLM_DBG_LAYER") && l < cpu_layer_dbg_n) {
             fprintf(stderr, "[LNDBG] CPU decode l=%d FFN_up_pre_gelu[0:8]={%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f}\n",
                     l, s->hb[0],s->hb[1],s->hb[2],s->hb[3],s->hb[4],s->hb[5],s->hb[6],s->hb[7]);
         }
@@ -3256,7 +3263,7 @@ static float *model_forward_gpt2(model_t *m, int token, int pos) {
         tensor_set_repacked(m->repack_used[ri+5] ? m->repack_buffers[ri+5] : NULL);
         matmul(s->xb, s->hb, lw->ffn_down, n_ffn, dim, lw->type_ffn_down);
         tensor_set_repacked(NULL);
-        if (getenv("PICOLM_DBG_LAYER") && l == 0) {
+        if (getenv("PICOLM_DBG_LAYER") && l < cpu_layer_dbg_n) {
             fprintf(stderr, "[LNDBG] CPU decode l=%d FFN_down[0:8]={%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f}\n",
                     l, s->xb[0],s->xb[1],s->xb[2],s->xb[3],s->xb[4],s->xb[5],s->xb[6],s->xb[7]);
         }
@@ -3267,7 +3274,7 @@ static float *model_forward_gpt2(model_t *m, int token, int pos) {
         }
 
         /* DEBUG: dump FFN output for layer 0 */
-        if (getenv("PICOLM_DBG_LAYER") && l == 0) {
+        if (getenv("PICOLM_DBG_LAYER") && l < cpu_layer_dbg_n) {
             fprintf(stderr, "[LNDBG] CPU decode l=%d FFN_out[0:8]={%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f}\n",
                     l, s->xb[0],s->xb[1],s->xb[2],s->xb[3],s->xb[4],s->xb[5],s->xb[6],s->xb[7]);
         }
@@ -4095,7 +4102,7 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
                     s->q[0],s->q[1],s->q[2],s->q[3]);
         tensor_set_repacked(NULL);
         /* DEBUG: dump Q projection for layer 0 */
-        if (getenv("PICOLM_DBG_LAYER") && l == 0) {
+        if (getenv("PICOLM_DBG_LAYER") && l < cpu_layer_dbg_n) {
             fprintf(stderr, "[LNDBG] LLM decode l=%d Q[0:8]={%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f}\n",
                     l, s->q[0],s->q[1],s->q[2],s->q[3],s->q[4],s->q[5],s->q[6],s->q[7]);
         }
@@ -4499,7 +4506,7 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
             } else {
                 matmul(s->xb, s->hb, lw->ffn_down, n_ffn, dim, lw->type_ffn_down);
                 tensor_set_repacked(NULL);
-                if (getenv("PICOLM_DBG_LAYER") && l == 0) {
+                if (getenv("PICOLM_DBG_LAYER") && l < cpu_layer_dbg_n) {
                     fprintf(stderr, "[LNDBG] CPU decode l=%d FFN_down_SwiGLU[0:8]={%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f}\n",
                             l, s->xb[0],s->xb[1],s->xb[2],s->xb[3],s->xb[4],s->xb[5],s->xb[6],s->xb[7]);
                 }
@@ -4534,7 +4541,6 @@ ffn_done:
 #ifdef PICOLM_GPU
     if (gpu_ok) tensor_set_gpu_tensor((picolm_gpu_tensor_t *)m->gpu.output, gpu_dev); else tensor_set_gpu_tensor(NULL, 0);
 #endif
-    /* Debug: dump CPU decode hidden state at pos=1 */
     matmul(s->logits, s->x, w->output, dim, c->vocab_size, w->type_output);
     tensor_set_repacked(NULL);
     /* Granite 4.x: scale the final logits (default 1.0 = no-op) */
@@ -5836,6 +5842,7 @@ static float *model_forward_prefill_gptneox(model_t *m, const int *tokens, int n
     /* Final LayerNorm (last token) */
     layernorm(s->x, x_batch + (n_tokens - 1) * dim,
               s->output_norm_w, s->output_norm_b, dim, c->rms_norm_eps);
+    (void)m;  /* suppress unused */
 
     /* Output projection -> logits */
     tensor_set_repacked(m->repack_used[1] ? m->repack_buffers[1] : NULL);
