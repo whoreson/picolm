@@ -12668,6 +12668,90 @@ IQ2_DOTN_DEF(8)
 #undef IQ2_MADD2
 #endif /* __AVX2__ */
 
+
+/* ---- AVX-512 VNNI flavour of the IQ2_XXS multi-column kernel --------------------------
+ *
+ * Same decode-once structure as iq2xxs_dotn_* (256-bit), but a 64-weight tile is ONE zmm
+ * of grid bytes plus a 64-byte ksign mask, and per column the MAC part is: mask-negate
+ * the activations where the weight sign is negative, dpbusd (u8 grid x s8 act -> 16 int32,
+ * each a 4-product partial), and dpwssd with the per-32-group scale (2*ls+1) folded in
+ * (lanes 0-7 = group A, 8-15 = group B). That is 3 ALU uops per 64 MACs per column against
+ * 2 x (sign_epi8 + maddubs + madd_epi16 + add) = 8 for the 256-bit kernel.
+ *
+ * Integer-exact: each dpbusd partial is <= 4*63*127 = 32004, which fits the int16 view
+ * dpwssd reads, and integer addition is associative, so folding the two zmm halves to the
+ * 8-lane layout the 256-bit kernel accumulates in leaves every output bit unchanged.
+ *
+ * Layout for the 64-weight chunk starting at 32-group pair (g, g+1): qs is uint16_t[32],
+ * so byte offset of group g = 8*g. Group g contributes 4 grid indices at bytes [8g..8g+3]
+ * and a uint32 (signs in bits 0/7/14/21, scale in bits 28..31) at bytes [8g+4..8g+7]. */
+#if defined(__AVX2__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+static inline __m512i iq2_zjoin256(__m256i lo, __m256i hi) {
+    return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+}
+#define IQ2Z_INIT(c) if ((c) < nc_) { accf[c] = _mm256_setzero_ps(); yp[c] = (const block_q8_K *)(yb + (size_t)(c) * ys); }
+#define IQ2Z_ZERO(c) if ((c) < nc_) { s[c] = _mm512_setzero_si512(); q8p[c] = yp[c][i].qs; }
+#define IQ2Z_ACC(c) if ((c) < nc_) {                                                          \
+        const __m512i a_ = _mm512_loadu_si512((const void *)q8p[c]); q8p[c] += 64;            \
+        const __m512i as_ = _mm512_mask_sub_epi8(a_, kmask, zero, a_);                        \
+        const __m512i t_ = _mm512_dpbusd_epi32(zero, G, as_);                                 \
+        s[c] = _mm512_dpwssd_epi32(s[c], t_, scv); }
+#define IQ2Z_FIN(c) if ((c) < nc_) {                                                          \
+        const __m256i s8_ = _mm256_add_epi32(_mm512_castsi512_si256(s[c]),                    \
+                                             _mm512_extracti64x4_epi64(s[c], 1));             \
+        accf[c] = _mm256_fmadd_ps(_mm256_set1_ps(dw * yp[c][i].d), _mm256_cvtepi32_ps(s8_), accf[c]); }
+#define IQ2Z_OUT(c) if ((c) < nc_) res[c] = 0.125f * iq3xxs_hsum(accf[c]);
+#define IQ2Z_ALL(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
+#define IQ2Z_DOTN_DEF(NC)                                                                    \
+static void iq2xxs_dotz_##NC(const block_iq2_xxs *x, const char *yb, size_t ys, int nb,       \
+                             float *res) {                                                   \
+    const int nc_ = NC; __m256 accf[8]; __m512i s[8];                                        \
+    const block_q8_K *yp[8]; const int8_t *q8p[8];                                           \
+    const __m512i zero = _mm512_setzero_si512();                                             \
+    IQ2Z_ALL(IQ2Z_INIT)                                                                      \
+    for (int i = 0; i < nb; ++i) {                                                           \
+        const float dw = fp16_to_fp32_lookup(x[i].d);                                        \
+        const uint8_t *qs = (const uint8_t *)x[i].qs;                                        \
+        IQ2Z_ALL(IQ2Z_ZERO)                                                                  \
+        for (int g = 0; g < QK_K / 32; g += 2) {                                             \
+            const uint8_t *b0 = qs + 8 * g, *b1 = qs + 8 * (g + 1);                          \
+            uint32_t a1_0, a1_1; memcpy(&a1_0, b0 + 4, 4); memcpy(&a1_1, b1 + 4, 4);         \
+            const __m512i G = iq2_zjoin256(                                                  \
+                    iq_grid4x8(iq2xxs_grid, b0[0], b0[1], b0[2], b0[3]),                     \
+                    iq_grid4x8(iq2xxs_grid, b1[0], b1[1], b1[2], b1[3]));                    \
+            const __m512i sgn = iq2_zjoin256(                                               \
+                    iq_sign32((a1_0 >>  0) & 127u, (a1_0 >>  7) & 127u,                      \
+                              (a1_0 >> 14) & 127u, (a1_0 >> 21) & 127u),                     \
+                    iq_sign32((a1_1 >>  0) & 127u, (a1_1 >>  7) & 127u,                      \
+                              (a1_1 >> 14) & 127u, (a1_1 >> 21) & 127u));                    \
+            const __mmask64 kmask = _mm512_movepi8_mask(sgn);                                \
+            const __m512i scv = _mm512_mask_blend_epi32((__mmask16)0xFF00,                   \
+                    _mm512_set1_epi32(2 * (int)(a1_0 >> 28) + 1),                            \
+                    _mm512_set1_epi32(2 * (int)(a1_1 >> 28) + 1));                           \
+            IQ2Z_ALL(IQ2Z_ACC)                                                               \
+        }                                                                                    \
+        IQ2Z_ALL(IQ2Z_FIN)                                                                   \
+    }                                                                                        \
+    IQ2Z_ALL(IQ2Z_OUT)                                                                       \
+}
+IQ2Z_DOTN_DEF(1)
+IQ2Z_DOTN_DEF(2)
+IQ2Z_DOTN_DEF(3)
+IQ2Z_DOTN_DEF(4)
+IQ2Z_DOTN_DEF(5)
+IQ2Z_DOTN_DEF(6)
+IQ2Z_DOTN_DEF(7)
+IQ2Z_DOTN_DEF(8)
+#undef IQ2Z_DOTN_DEF
+#undef IQ2Z_ALL
+#undef IQ2Z_OUT
+#undef IQ2Z_FIN
+#undef IQ2Z_ACC
+#undef IQ2Z_ZERO
+#undef IQ2Z_INIT
+#define IQ2_HAVE_Z 1
+#endif /* AVX2 + AVX512F/BW/VNNI */
+
 void vec_dot_iq2_xxs_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n,
                                float *res)
 {
@@ -12677,6 +12761,29 @@ void vec_dot_iq2_xxs_q8_k_cols(const void *vx, const void *vy, size_t ystride, i
         const block_iq2_xxs *x = (const block_iq2_xxs *)vx;
         const char *y = (const char *)vy;
         const int nb = n / QK_K;
+#if defined(IQ2_HAVE_Z)
+        static int use_z = -1;                 /* PICOLM_IQ2_Z=0: 256-bit kernels, for A/B timing */
+        if (use_z < 0) { const char *e = getenv("PICOLM_IQ2_Z"); use_z = !(e && atoi(e) == 0); }
+        if (use_z) {
+            int c = 0;
+            while (c < nc) {
+                const int g = (nc - c >= 8) ? 8 : (nc - c);
+                const char *yc = y + (size_t)c * ystride; float *rc = res + c;
+                switch (g) {
+                case 8: iq2xxs_dotz_8(x, yc, ystride, nb, rc); break;
+                case 7: iq2xxs_dotz_7(x, yc, ystride, nb, rc); break;
+                case 6: iq2xxs_dotz_6(x, yc, ystride, nb, rc); break;
+                case 5: iq2xxs_dotz_5(x, yc, ystride, nb, rc); break;
+                case 4: iq2xxs_dotz_4(x, yc, ystride, nb, rc); break;
+                case 3: iq2xxs_dotz_3(x, yc, ystride, nb, rc); break;
+                case 2: iq2xxs_dotz_2(x, yc, ystride, nb, rc); break;
+                default: iq2xxs_dotz_1(x, yc, ystride, nb, rc); break;
+                }
+                c += g;
+            }
+            return;
+        }
+#endif
         int c = 0;
         while (c < nc) {
             const int g = (nc - c >= 8) ? 8 : (nc - c);
