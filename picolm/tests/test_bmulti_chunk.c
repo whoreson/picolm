@@ -327,6 +327,7 @@ int main(void)
         { "iq4_xs",  GGUF_TYPE_IQ4_XS  },
         { "iq2_k",   GGUF_TYPE_IQ2_K   },
         { "iq2_xxs", GGUF_TYPE_IQ2_XXS },   /* Ergo routed experts (up) */
+        { "iq2_s",   GGUF_TYPE_IQ2_S   },   /* Ergo IQ2_S routed experts */
         { "iq4_k",   GGUF_TYPE_IQ4_K   },
         /* NOTE: the rows_per_block > 1 (interleaved R4/R8) types are absent on
          * purpose -- see the comment in tensor_matmul_batch_multi_ok(). Their

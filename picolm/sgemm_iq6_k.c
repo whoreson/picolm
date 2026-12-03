@@ -2003,6 +2003,32 @@ int sgemm_iq2_xxs_q8_k_best(int nrows, int ncols, int k, const void *vx, const v
                                                             (const char *)vy + (size_t)c * nb * sizeof(block_q8_K), k);
     return 1;
 }
+/* IQ2_S table fn_gemm: like IQ2_XXS there is no decode-once R8 engine, so use the
+ * fused multi-column dot (decode shared across up to 8 activation columns,
+ * bit-identical to looping vec_dot_iq2_s_q8_k). Gives the MoE expert prefill a
+ * batched path so each expert's weights are streamed once per token block. */
+static int sgemm_iq2_s_q8_k_r8_noop(int nrows, int ncols, int k, const void *vx, const void *vy,
+                                    float *out, size_t bs, int ith, int nth) {
+    (void)nrows;(void)ncols;(void)k;(void)vx;(void)vy;(void)out;(void)bs;(void)ith;(void)nth;
+    return 0;
+}
+int sgemm_iq2_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth) {
+    static int en = -1;
+    if (en < 0) { const char *e = getenv("PICOLM_IQ2S_GEMM"); en = !(e && e[0] == '0'); }
+    if (en) {
+        int r = kq_best("sgemm_iq2_s_q8_k", sgemm_iq2_s_q8_k_r8_noop, sgemm_iq2_s_q8_k_r8_noop,
+                        vec_dot_iq2_s_q8_k, sizeof(block_iq2_s), nrows, ncols, k, vx, vy, out, bs, ith, nth,
+                        vec_dot_iq2_s_q8_k_cols);
+        if (r) return r;
+    }
+    const int nb = k / QK_K, gpt = (nrows + nth - 1) / nth;
+    const int r0 = ith * gpt, r1 = (ith + 1) * gpt < nrows ? (ith + 1) * gpt : nrows;
+    for (int i = r0; i < r1; ++i)
+        for (int c = 0; c < ncols; ++c)
+            out[(size_t)c * bs + i] = vec_dot_iq2_s_q8_k((const char *)vx + (size_t)i * nb * sizeof(block_iq2_s),
+                                                          (const char *)vy + (size_t)c * nb * sizeof(block_q8_K), k);
+    return 1;
+}
 int sgemm_q6_k_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth) {
     return kq_best("sgemm_q6_k_q8_k", sgemm_q6_k_q8_k_r8v, sgemm_q6_k_q8_k_r8t, vec_dot_q6_K_q8_K, sizeof(block_q6_K), nrows, ncols, k, vx, vy, out, bs, ith, nth, NULL);
 }

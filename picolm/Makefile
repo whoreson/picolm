@@ -1051,6 +1051,13 @@ test_iq2xxs_cols: tests/test_iq2xxs_cols.c tensor.c type_dispatch.c quant.c $(SG
 check-iq2xxs-cols: test_iq2xxs_cols
 	./test_iq2xxs_cols
 
+test_iq2s_cols: tests/test_iq2s_cols.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) type_dispatch.h quant.h tensor.h
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -O2 -o $@ tests/test_iq2s_cols.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp -lstdc++
+
+.PHONY: check-iq2s-cols
+check-iq2s-cols: test_iq2s_cols
+	./test_iq2s_cols
+
 bench_iq2xxs_gemm: tests/bench_iq2xxs_gemm.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) type_dispatch.h quant.h tensor.h
 	$(CC) $(TEST_NATIVE_CFLAGS) -I. -O2 -o $@ tests/bench_iq2xxs_gemm.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp -lstdc++
 

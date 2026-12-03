@@ -769,7 +769,10 @@ PICOLM_ALIGNED8 const type_info_t type_info_table[] = {
     },
     [GGUF_TYPE_IQ2_S] = {
         .act_fmt = ACT_FMT_Q8_K, .rows_per_block = 1, .fn_gemv = gemv_iq2_s,
-        .fn_gemm = NULL, .has_qgemm_d = 0, .fn_dequant_single = NULL,
+        /* Decode-once fused multi-column GEMM (sgemm_iq2_s_q8_k_best); the expert
+         * prefill streams each expert's weights once per token block instead of
+         * once per token. Bit-identical to the per-row GEMV. */
+        .fn_gemm = sgemm_iq2_s_q8_k_best, .has_qgemm_d = 0, .fn_dequant_single = NULL,
         .needs_qx = 1, .use_repacked = 0, .has_dual_scalar_path = 0,
     },
     /* IQ1_M = 29 collides with the internal GGUF_TYPE_Q8_K marker, which is a

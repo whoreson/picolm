@@ -5982,6 +5982,7 @@ int tensor_matmul_batch_multi_ok(gguf_type_t qtype, int n, int d) {
     case GGUF_TYPE_IQ3_XXS:  /* verified for DeepSeek-V3 routed experts */
     case GGUF_TYPE_IQ3_S:    /* verified; DeepSeek-V3 attention projections */
     case GGUF_TYPE_IQ2_XXS:  /* verified (make check-bmulti-chunk); Ergo routed experts (up) */
+    case GGUF_TYPE_IQ2_S:    /* verified (make check-bmulti-chunk); Ergo IQ2_S routed experts */
     case GGUF_TYPE_IQ3_K:
     case GGUF_TYPE_Q6_K:
     case GGUF_TYPE_Q5_K:

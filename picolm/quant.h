@@ -2113,6 +2113,7 @@ int sgemm_iq6_k_q8_k_best(int nrows, int ncols, int k, const void *vx, const voi
  * 1-row GEMV over this thread's rows. Always computes its whole share. */
 int sgemm_iq3_xxs_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq2_xxs_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
+int sgemm_iq2_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq3_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq3_s_q8_k_r8t(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq3_s_q8_k_r8v(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
@@ -2170,6 +2171,9 @@ float vec_dot_iq2_xs_q8_k(const void *vx, const void *vy, int n);
 float vec_dot_iq1_s_q8_k(const void *vx, const void *vy, int n);
 float vec_dot_iq3_s_q8_k(const void *vx, const void *vy, int n);
 float vec_dot_iq2_s_q8_k(const void *vx, const void *vy, int n);
+/* NC columns at once for one IQ2_S weight row: decode shared across columns,
+ * bit-identical to NC calls of vec_dot_iq2_s_q8_k(). */
+void vec_dot_iq2_s_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res);
 float vec_dot_iq1_m_q8_k(const void *vx, const void *vy, int n);
 /* Scalar reference for each of the above: dequantize-then-dot, transcribed
  * from ggml-quants.c. Exposed so tests/check_iq_gemv.c can use it as the
