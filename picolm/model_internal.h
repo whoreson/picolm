@@ -298,5 +298,6 @@ float *model_forward_sensenova(model_t *m, int token, int pos);
 
 /* --- Amazon Ergo --- */
 float *model_forward_ergo(model_t *m, int token, int pos);
+float *model_forward_prefill_ergo(model_t *m, const int *tokens, int n_tokens, int start_pos, volatile int *interrupt);
 
 #endif /* MODEL_INTERNAL_H */

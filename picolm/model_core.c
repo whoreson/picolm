@@ -6203,17 +6203,7 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
         g_is_prefill = 0;
         return ret;
     }
-    /* Amazon Ergo: per-token prefill (MoE routing is per-token, complex arch).
-     * Batched prefill can be added later if needed. */
-    if (m->config.is_ergo) {
-        g_is_prefill = 1;
-        for (int i = 0; i < n_tokens; i++) {
-            if (interrupt && *interrupt) break;
-            (void)model_forward(m, tokens[i], start_pos + i);
-        }
-        g_is_prefill = 0;
-        return m->state.logits;
-    }
+
     /* SenseNova-Loop: batched prefill lives in model_forward_prefill_range
      * (mHC route/merge batched; GDN cores per-token via mhc_sublayer_only).
      * PICOLM_MHC_TOKENWISE=1 forces the mHC layer bodies through the decode
@@ -6239,6 +6229,13 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
     /* Spark-X2.5: batched prefill */
     if (m->config.is_spark25) {
         return model_forward_prefill_spark25(m, tokens, n_tokens, start_pos, interrupt);
+    }
+    /* Amazon Ergo: batched prefill */
+    if (m->config.is_ergo) {
+        g_is_prefill = 1;
+        float *ret = model_forward_prefill_ergo(m, tokens, n_tokens, start_pos, interrupt);
+        g_is_prefill = 0;
+        return ret;
     }
 
     model_config_t *c = &m->config;

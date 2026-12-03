@@ -172,6 +172,263 @@ static void ergo_moe_ffn(const model_t *m, const layer_weights_t *lw,
 }
 
 /* ------------------------------------------------------------- */
+/*  Batched Ergo prefill: batched attention + per-token MoE FFN    */
+/* ------------------------------------------------------------- */
+typedef struct {
+    float *out, *x;
+    const float *w;
+    int dim;
+    float eps;
+} batch_rmsnorm_ctx_t;
+
+static void batch_rmsnorm_task_ergo(int idx, void *ctxp) {
+    batch_rmsnorm_ctx_t *ctx = (batch_rmsnorm_ctx_t *)ctxp;
+    rmsnorm(ctx->out + (size_t)idx * ctx->dim, ctx->x + (size_t)idx * ctx->dim,
+            ctx->w, ctx->dim, ctx->eps);
+}
+
+float *model_forward_prefill_ergo(model_t *m, const int *tokens,
+                                         int n_tokens, int start_pos,
+                                         volatile int *interrupt)
+{
+    (void)interrupt;
+    const model_config_t *c = &m->config;
+    const model_weights_t *w = &m->weights;
+    run_state_t *s = &m->state;
+
+    int dim = c->n_embd;
+    int n_heads = c->n_heads;
+    int n_kv_heads = c->n_kv_heads;
+    int head_dim = c->head_dim;
+    int q_dim = n_heads * head_dim;
+    int kv_dim = n_kv_heads * head_dim;
+    int qkv_dim = q_dim + 2 * kv_dim;
+    int n_ffn = c->n_ffn;
+    int seq_len = c->max_seq_len;
+    int rope_dim = (c->rope_dim > 0) ? c->rope_dim : head_dim;
+    int half_dim = rope_dim / 2;
+
+    /* Bounds check */
+    if (start_pos + n_tokens > c->max_seq_len) {
+        n_tokens = c->max_seq_len - start_pos;
+        if (n_tokens <= 0) return s->logits;
+    }
+    if (!kv_mirror_ensure(m)) return NULL;
+
+    /* Batch buffers: x_batch, xb_batch (rmsnorm out / matmul io),
+     * xb2_batch (attn out / ffn out), q_batch (fused QKV)
+     *
+     * matmul_batch writes output with stride = d (output dim), so all
+     * buffers that receive matmul_batch output must use stride = dim.
+     * q_batch is special: it holds QKV (stride = qkv_dim) and is NOT
+     * written by matmul_batch's output path.
+     */
+    size_t bs = (size_t)n_tokens;
+    float *x_batch = (float *)malloc(bs * dim * sizeof(float) * 3);
+    if (!x_batch) { fprintf(stderr, "OOM: Ergo prefill batch\n"); exit(1); }
+    float *xb_batch = x_batch + bs * dim;
+    float *xb2_batch = xb_batch + bs * dim;
+    /* q_batch has stride qkv_dim (larger than dim) */
+    float *q_batch = (float *)malloc(bs * qkv_dim * sizeof(float));
+    if (!q_batch) { free(x_batch); fprintf(stderr, "OOM: Ergo prefill q_batch\n"); exit(1); }
+
+    /* 1. Embedding lookup (batched) */
+    {
+        size_t row_bytes = gguf_type_row_size(w->type_token_embd, dim);
+        for (int bi = 0; bi < n_tokens; bi++) {
+            const void *embd_row = (const uint8_t *)w->token_embd + (size_t)tokens[bi] * row_bytes;
+            dequantize_row(embd_row, x_batch + bi * dim, dim, w->type_token_embd);
+        }
+    }
+
+    /* 2. Layer loop */
+    for (int li = 0; li < c->n_layers; li++) {
+#ifdef PICOLM_VIZ
+        int l = viz_layer_permute(li);
+#else
+        int l = li;
+#endif
+        layer_weights_t *lw = &w->layers[l];
+        BENCH_LAYER_START();
+
+#ifdef PICOLM_VIZ
+        if (viz_layer_skip(l)) {
+            BENCH_LAYER_END(l, 1);
+            continue;
+        }
+#endif
+
+        int n_swa = c->n_swa_layer[l];
+
+        /* ---- Attention branch ---- */
+
+        /* Batched RMSNorm */
+        {
+            batch_rmsnorm_ctx_t rctx = { xb_batch, x_batch, s->attn_norm_w[l], dim, c->rms_norm_eps };
+            tensor_parallel_for(n_tokens, batch_rmsnorm_task_ergo, &rctx);
+        }
+
+        /* Batched fused QKV projection */
+        tensor_set_repacked(NULL);
+        matmul_batch(q_batch, xb_batch, n_tokens, lw->attn_qkv, dim, qkv_dim, lw->type_attn_qkv);
+        tensor_set_repacked(NULL);
+
+        /* Per-token: Q/K RMSNorm + RoPE + KV store */
+        {
+            const float *q_norm_w = (const float *)lw->attn_q_norm;
+            const float *k_norm_w = (const float *)lw->attn_k_norm;
+            float eps = c->rms_norm_eps;
+            uint8_t *kcl = s->key_cache + (size_t)l * seq_len * s->kv_row_size_k;
+            uint8_t *vcl = s->val_cache + (size_t)l * seq_len * s->kv_row_size_v;
+
+            for (int bi = 0; bi < n_tokens; bi++) {
+                int pos = start_pos + bi;
+                float *qkv = q_batch + bi * qkv_dim;
+                float *q_ptr = qkv;
+                float *k_ptr = qkv + q_dim;
+                float *v_ptr = qkv + q_dim + kv_dim;
+
+                /* Per-head Q RMSNorm */
+                for (int h = 0; h < n_heads; h++) {
+                    float *qh = q_ptr + h * head_dim;
+                    float sum = 0.0f;
+                    for (int i = 0; i < head_dim; i++) sum += qh[i] * qh[i];
+                    float inv = 1.0f / sqrtf(sum / head_dim + eps);
+                    for (int i = 0; i < head_dim; i++)
+                        qh[i] = qh[i] * inv * q_norm_w[i];
+                }
+                /* Per-head K RMSNorm */
+                for (int h = 0; h < n_kv_heads; h++) {
+                    float *kh = k_ptr + h * head_dim;
+                    float sum = 0.0f;
+                    for (int i = 0; i < head_dim; i++) sum += kh[i] * kh[i];
+                    float inv = 1.0f / sqrtf(sum / head_dim + eps);
+                    for (int i = 0; i < head_dim; i++)
+                        kh[i] = kh[i] * inv * k_norm_w[i];
+                }
+
+                /* RoPE on SWA layers only */
+                if (n_swa > 0) {
+                    const float *cos_pos = s->rope_cos + (size_t)pos * half_dim;
+                    const float *sin_pos = s->rope_sin + (size_t)pos * half_dim;
+                    rope(q_ptr, k_ptr, head_dim, n_heads, n_kv_heads,
+                         cos_pos, sin_pos, c->rope_type, half_dim);
+                }
+
+                /* Store K */
+                uint8_t *kp = kcl + (size_t)pos * s->kv_row_size_k;
+                for (int hkv = 0; hkv < n_kv_heads; hkv++) {
+                    float *k_head = k_ptr + hkv * head_dim;
+                    uint16_t *kf = (uint16_t *)(kp + hkv * s->kv_head_stride_k);
+                    for (int d2 = 0; d2 < head_dim; d2++)
+                        kf[d2] = fp32_to_fp16(k_head[d2]);
+                }
+                /* Store V */
+                uint8_t *vp = vcl + (size_t)pos * s->kv_row_size_v;
+                for (int hkv = 0; hkv < n_kv_heads; hkv++) {
+                    float *v_head = v_ptr + hkv * head_dim;
+                    uint16_t *vf = (uint16_t *)(vp + hkv * s->kv_head_stride_v);
+                    for (int d2 = 0; d2 < head_dim; d2++)
+                        vf[d2] = fp32_to_fp16(v_head[d2]);
+                }
+            }
+        }
+
+        /* Compact Q from QKV for batch_attention_layer */
+        /* q_batch has stride qkv_dim; extract Q portion to xb2_batch with stride q_dim */
+        for (int bi = 0; bi < n_tokens; bi++)
+            memcpy(xb2_batch + bi * q_dim, q_batch + bi * qkv_dim, q_dim * sizeof(float));
+
+        /* Batched attention: output to xb_batch (reuse, has stride space) */
+        memset(xb_batch, 0, (size_t)n_tokens * q_dim * sizeof(float));
+        batch_attention_layer(xb_batch, xb2_batch,
+                              s->key_cache + (size_t)l * seq_len * s->kv_row_size_k,
+                              s->val_cache + (size_t)l * seq_len * s->kv_row_size_v,
+                              n_tokens, start_pos,
+                              n_heads, n_kv_heads, head_dim,
+                              q_dim, s->kv_type_k, s->kv_type_v,
+                              s->kv_row_size_k, s->kv_row_size_v,
+                              s->kv_head_stride_k, s->kv_head_stride_v,
+                              1.0f / sqrtf((float)head_dim),
+                              n_swa);
+
+        /* Batched output projection: [q_dim, dim] */
+        tensor_set_repacked(NULL);
+        matmul_batch(xb2_batch, xb_batch, n_tokens, lw->attn_output, q_dim, dim, lw->type_attn_output);
+
+        /* ERGO_MIX: per-token (can't batch the sigmoid+sqrt easily) */
+        {
+            const float *norm_w = (const float *)lw->post_attn_norm;
+            const float *gate_w = (const float *)lw->attn_residual;
+            for (int bi = 0; bi < n_tokens; bi++) {
+                ergo_mix(x_batch + bi * dim,
+                         xb2_batch + bi * dim,
+                         x_batch + bi * dim,
+                         norm_w, gate_w, dim, c->rms_norm_eps);
+            }
+        }
+
+        /* ---- FFN branch ---- */
+
+        /* Batched RMSNorm before FFN */
+        {
+            const float *ffn_norm_w = s->post_attn_norm_w[l]; /* fallback */
+            if (lw->ffn_input_norm) {
+                dequantize_row(lw->ffn_input_norm, s->hb, dim, lw->type_ffn_input_norm);
+                ffn_norm_w = s->hb;
+            }
+            batch_rmsnorm_ctx_t rctx = { xb_batch, x_batch, ffn_norm_w, dim, c->rms_norm_eps };
+            tensor_parallel_for(n_tokens, batch_rmsnorm_task_ergo, &rctx);
+        }
+
+        /* FFN: per-token (MoE routing is per-token) */
+        for (int bi = 0; bi < n_tokens; bi++) {
+            float *inp = xb_batch + bi * dim;
+            float *out = xb2_batch + bi * dim;
+            if (li == 0) {
+                ergo_dense_ffn(lw, s, inp, out, dim, n_ffn);
+            } else {
+                ergo_moe_ffn(m, lw, s, inp, out,
+                             dim, c->n_ff_exp,
+                             c->n_expert, c->n_expert_used,
+                             c->ergo_expert_scale);
+            }
+        }
+
+        /* ERGO_MIX: per-token for FFN residual */
+        {
+            const float *norm_w = (const float *)lw->post_ffn_norm;
+            const float *gate_w = (const float *)lw->ffn_residual;
+            for (int bi = 0; bi < n_tokens; bi++) {
+                ergo_mix(x_batch + bi * dim,
+                         xb2_batch + bi * dim,
+                         x_batch + bi * dim,
+                         norm_w, gate_w, dim, c->rms_norm_eps);
+            }
+        }
+
+        BENCH_LAYER_END(l, 1);
+
+#ifdef PICOLM_VIZ
+        for (int t = 0; t < n_tokens; t++)
+            viz_push_row(l, start_pos + t, x_batch + (size_t)t * dim, dim);
+#endif
+    }
+
+    /* 3. Output: last token's hidden state -> logits */
+    {
+        float *last_x = x_batch + (n_tokens - 1) * dim;
+        rmsnorm(s->xb, last_x, s->output_norm_w, dim, c->rms_norm_eps);
+        matmul(s->logits, s->xb, w->output, dim, c->vocab_size, w->type_output);
+    }
+
+    free(x_batch);
+    free(q_batch);
+    return s->logits;
+}
+
+
+/* ------------------------------------------------------------- */
 /*  Main Ergo forward pass                                            */
 /* ------------------------------------------------------------- */
 float *model_forward_ergo(model_t *m, int token, int pos)
@@ -215,6 +472,14 @@ float *model_forward_ergo(model_t *m, int token, int pos)
 #endif
         layer_weights_t *lw = &w->layers[l];
         BENCH_LAYER_START();
+
+#ifdef PICOLM_VIZ
+        if (viz_layer_skip(l)) {
+            viz_push_row(l, pos, s->x, dim);
+            BENCH_LAYER_END(l, 0);
+            continue;
+        }
+#endif
 
         /* ---- Attention branch ---- */
 
@@ -345,6 +610,10 @@ float *model_forward_ergo(model_t *m, int token, int pos)
                  dim, c->rms_norm_eps);
 
         BENCH_LAYER_END(l, g_is_prefill);
+
+#ifdef PICOLM_VIZ
+        viz_push_row(l, pos, s->x, dim);
+#endif
     }
 
     /* 3. Output norm + logits */
