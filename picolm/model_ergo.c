@@ -355,80 +355,139 @@ static int ergo_moe_ffn_prefill(const model_t *m, const layer_weights_t *lw,
         }
     }
 
-    /* 4. Routed experts, grouped by expert.
+    /* 4. Routed experts, bucketed by expert and issued as ONE batched dispatch.
      *
      * The routed experts used to be computed one (token, expert) pair at a
-     * time with matmul(), i.e. a batch-1 GEMV per expert per token. Every
-     * expert weight row was therefore decoded once PER TOKEN and the
-     * IQ2_XXS / Q2_K table GEMMs (which amortise that decode over several
-     * activation columns) never ran. Grouping the token block by expert lets
-     * each expert's up/down projection go through matmul_batch(ncols = tokens
-     * that picked it), so the weights are streamed and decoded once per expert
-     * for the whole token block. The per-token routing weights and RMSNorm are
-     * applied afterwards, exactly as before.
+     * time with matmul(), i.e. a batch-1 GEMV per expert per token, so every
+     * expert weight row was decoded once PER TOKEN and the IQ2_XXS / Q2_K
+     * table GEMMs never ran for prefill.
      *
-     * expert_tokens is laid out [n_expert][n_tokens]. */
+     * Here each expert's assigned token rows are gathered into a contiguous
+     * slice of `g_in` (expert e occupies [cursor[e], cursor[e]+cnt[e])), then
+     * ALL experts' up-projections are issued as one tensor_matmul_batch_multi()
+     * call and all down-projections as a second one -- one pool dispatch each
+     * for the whole layer instead of ~n_expert*2 per-expert matmul_batch calls.
+     * Experts with a single assigned token have no batched GEMM (batch==1) and
+     * keep the exact decode-path matmul() GEMV. The per-token routing weight and
+     * RMSNorm are applied afterwards, exactly as before. */
     const size_t up_stride = (size_t)n_ff_exp * gguf_type_row_size(lw->type_ffn_up_exps, dim);
     const size_t down_stride = (size_t)dim * gguf_type_row_size(lw->type_ffn_down_exps, n_ff_exp);
     const float *exp_norm_base = (const float *)lw->ffn_exp_norm;  /* [dim][n_expert] */
 
-    int *exp_cnt   = (int *)calloc((size_t)n_expert, sizeof(int));
-    int *exp_tok   = (int *)malloc((size_t)n_expert * n_tokens * sizeof(int));
-    int *exp_slot  = (int *)malloc((size_t)n_expert * n_tokens * sizeof(int));
-    /* gathered per-expert scratch: inputs, up out, down out. */
-    float *g_in  = (float *)malloc((size_t)n_tokens * dim * sizeof(float));
-    float *g_up  = (float *)malloc((size_t)n_tokens * n_ff_exp * sizeof(float));
-    float *g_dn  = (float *)malloc((size_t)n_tokens * dim * sizeof(float));
-    if (exp_cnt && exp_tok && exp_slot && g_in && g_up && g_dn) {
+    int *cnt    = (int *)calloc((size_t)n_expert, sizeof(int));   /* tokens per expert */
+    int *cursor = (int *)malloc((size_t)n_expert * sizeof(int));  /* slice start */
+    /* owner[q] = token index of gathered row q; slot[q] = its routing slot */
+    int *owner  = (int *)malloc((size_t)n_tokens * n_expert_used * sizeof(int));
+    int *slot   = (int *)malloc((size_t)n_tokens * n_expert_used * sizeof(int));
+    /* qof[bi*n_expert_used + k] = gathered row holding (token,slot k), for
+     * in-order accumulation (see the scatter loop). */
+    int *qof    = (int *)malloc((size_t)n_tokens * n_expert_used * sizeof(int));
+    float *g_in = (float *)malloc((size_t)n_tokens * n_expert_used * dim * sizeof(float));
+    float *g_up = (float *)malloc((size_t)n_tokens * n_expert_used * n_ff_exp * sizeof(float));
+    float *g_dn = (float *)malloc((size_t)n_tokens * n_expert_used * dim * sizeof(float));
+    const int npairs = n_tokens * n_expert_used;
+    if (cnt && cursor && owner && slot && qof && g_in && g_up && g_dn) {
+        /* count, then prefix-sum the per-expert slice starts */
         for (int bi = 0; bi < n_tokens; bi++)
-            for (int k = 0; k < n_expert_used; k++) {
-                if (all_wts[(size_t)bi * n_expert_used + k] == 0.0f) continue;
-                int e = all_sel[(size_t)bi * n_expert_used + k];
-                int c = exp_cnt[e]++;
-                exp_tok[(size_t)e * n_tokens + c] = bi;
-                exp_slot[(size_t)e * n_tokens + c] = k;
+            for (int k = 0; k < n_expert_used; k++)
+                if (all_wts[(size_t)bi * n_expert_used + k] != 0.0f)
+                    cnt[all_sel[(size_t)bi * n_expert_used + k]]++;
+        int acc = 0;
+        for (int e = 0; e < n_expert; e++) { cursor[e] = acc; acc += cnt[e]; }
+        int *fill = (int *)malloc((size_t)n_expert * sizeof(int));
+        if (fill) {
+            memcpy(fill, cursor, (size_t)n_expert * sizeof(int));
+            /* gather: put each (token,expert) row into its expert's contiguous slice */
+            for (int bi = 0; bi < n_tokens; bi++)
+                for (int k = 0; k < n_expert_used; k++) {
+                    if (all_wts[(size_t)bi * n_expert_used + k] == 0.0f) continue;
+                    int e = all_sel[(size_t)bi * n_expert_used + k];
+                    int q = fill[e]++;
+                    owner[q] = bi; slot[q] = k; qof[(size_t)bi * n_expert_used + k] = q;
+                    memcpy(g_in + (size_t)q * dim, xb_batch + (size_t)bi * dim, (size_t)dim * sizeof(float));
+                }
+            free(fill);
+
+            mm_bjob_t *jobs = (mm_bjob_t *)malloc((size_t)n_expert * sizeof(mm_bjob_t));
+            int nj;
+
+            /* ---- up: dim -> n_ff_exp, all experts in one dispatch ---- */
+            _t0 = ergo_prof_on ? get_time_ms() : 0;
+            nj = 0;
+            for (int e = 0; e < n_expert; e++) {
+                int nc = cnt[e]; if (nc < 2) continue;
+                int pos = cursor[e];
+                jobs[nj++] = (mm_bjob_t){ g_up + (size_t)pos * n_ff_exp, g_in + (size_t)pos * dim,
+                                          (const uint8_t *)lw->ffn_up_exps + (size_t)e * up_stride,
+                                          nc, dim, n_ff_exp, lw->type_ffn_up_exps };
             }
-        _t0 = ergo_prof_on ? get_time_ms() : 0;
-        for (int e = 0; e < n_expert; e++) {
-            int nc = exp_cnt[e];
-            if (nc <= 0) continue;
-            const int *tok = exp_tok + (size_t)e * n_tokens;
-            const void *up_w = (const uint8_t *)lw->ffn_up_exps + (size_t)e * up_stride;
-            const void *down_w = (const uint8_t *)lw->ffn_down_exps + (size_t)e * down_stride;
-            const float *e_norm_w = exp_norm_base + (size_t)e * dim;
-            /* gather this expert's input rows */
-            for (int t = 0; t < nc; t++)
-                memcpy(g_in + (size_t)t * dim, xb_batch + (size_t)tok[t] * dim, (size_t)dim * sizeof(float));
-            double _u0 = ergo_prof_on ? get_time_ms() : 0;
-            /* up: dim -> n_ff_exp (IQ2_XXS table GEMM, decode shared across nc tokens) */
-            matmul_batch(g_up, g_in, nc, up_w, dim, n_ff_exp, lw->type_ffn_up_exps);
-            ERGO_PROF_T(6, _u0);
-            for (int t = 0; t < nc; t++) relu2(g_up + (size_t)t * n_ff_exp, n_ff_exp);
-            _u0 = ergo_prof_on ? get_time_ms() : 0;
-            /* down: n_ff_exp -> dim (Q2_K table GEMM) */
-            matmul_batch(g_dn, g_up, nc, down_w, n_ff_exp, dim, lw->type_ffn_down_exps);
-            ERGO_PROF_T(7, _u0);
-            /* scatter: RMSNorm with the expert norm, weight, accumulate */
-            for (int t = 0; t < nc; t++) {
-                int bi = tok[t];
-                float wk = all_wts[(size_t)bi * n_expert_used + exp_slot[(size_t)e * n_tokens + t]];
-                float *dn = g_dn + (size_t)t * dim;
+            if (nj && !tensor_matmul_batch_multi(jobs, nj))
+                for (int j = 0; j < nj; j++)
+                    matmul_batch(jobs[j].out, jobs[j].x, jobs[j].n_batch, jobs[j].W, jobs[j].n, jobs[j].d, jobs[j].qtype);
+            for (int e = 0; e < n_expert; e++)   /* single-token experts: exact GEMV */
+                if (cnt[e] == 1) {
+                    int pos = cursor[e];
+                    matmul(g_up + (size_t)pos * n_ff_exp, g_in + (size_t)pos * dim,
+                           (const uint8_t *)lw->ffn_up_exps + (size_t)e * up_stride, dim, n_ff_exp, lw->type_ffn_up_exps);
+                }
+            ERGO_PROF_T(6, _t0);
+            for (int q = 0; q < acc; q++) relu2(g_up + (size_t)q * n_ff_exp, n_ff_exp);
+
+            /* ---- down: n_ff_exp -> dim, all experts in one dispatch ---- */
+            _t0 = ergo_prof_on ? get_time_ms() : 0;
+            nj = 0;
+            for (int e = 0; e < n_expert; e++) {
+                int nc = cnt[e]; if (nc < 2) continue;
+                int pos = cursor[e];
+                jobs[nj++] = (mm_bjob_t){ g_dn + (size_t)pos * dim, g_up + (size_t)pos * n_ff_exp,
+                                          (const uint8_t *)lw->ffn_down_exps + (size_t)e * down_stride,
+                                          nc, n_ff_exp, dim, lw->type_ffn_down_exps };
+            }
+            if (nj && !tensor_matmul_batch_multi(jobs, nj))
+                for (int j = 0; j < nj; j++)
+                    matmul_batch(jobs[j].out, jobs[j].x, jobs[j].n_batch, jobs[j].W, jobs[j].n, jobs[j].d, jobs[j].qtype);
+            for (int e = 0; e < n_expert; e++)
+                if (cnt[e] == 1) {
+                    int pos = cursor[e];
+                    matmul(g_dn + (size_t)pos * dim, g_up + (size_t)pos * n_ff_exp,
+                           (const uint8_t *)lw->ffn_down_exps + (size_t)e * down_stride, n_ff_exp, dim, lw->type_ffn_down_exps);
+                }
+            ERGO_PROF_T(7, _t0);
+            free(jobs);
+
+            /* ---- scatter: RMSNorm with the expert norm, weight, accumulate ----
+             * Accumulate in the original routing-slot order (k ascending) so
+             * the float summation order -- and therefore the output -- matches
+             * the per-token reference exactly. */
+            _t0 = ergo_prof_on ? get_time_ms() : 0;
+            for (int bi = 0; bi < n_tokens; bi++) {
                 float *out = out_batch + (size_t)bi * dim;
-                float sum = 0.0f;
-                for (int i = 0; i < dim; i++) sum += dn[i] * dn[i];
-                float inv = 1.0f / sqrtf(sum / dim + eps);
-                for (int i = 0; i < dim; i++) out[i] += dn[i] * inv * e_norm_w[i] * wk;
+                for (int k = 0; k < n_expert_used; k++) {
+                    float wk = all_wts[(size_t)bi * n_expert_used + k];
+                    if (wk == 0.0f) continue;
+                    int e = all_sel[(size_t)bi * n_expert_used + k];
+                    int q = qof[(size_t)bi * n_expert_used + k];
+                    const float *e_norm_w = exp_norm_base + (size_t)e * dim;
+                    const float *dn = g_dn + (size_t)q * dim;
+                    float sum = 0.0f;
+                    for (int i = 0; i < dim; i++) sum += dn[i] * dn[i];
+                    float inv = 1.0f / sqrtf(sum / dim + eps);
+                    for (int i = 0; i < dim; i++) out[i] += dn[i] * inv * e_norm_w[i] * wk;
+                }
             }
+            ERGO_PROF_T(3, _t0);
+            free(cnt); free(cursor); free(owner); free(slot); free(qof);
+            free(g_in); free(g_up); free(g_dn);
+            free(logits); free(sh_up); free(all_sel); free(all_wts);
+            (void)npairs;
+            return 1;
         }
-        ERGO_PROF_T(3, _t0);
-        free(exp_cnt); free(exp_tok); free(exp_slot);
-        free(g_in); free(g_up); free(g_dn);
-        free(logits); free(sh_up); free(all_sel); free(all_wts);
-        return 1;
     }
 
+    free(cnt); free(cursor); free(owner); free(slot); free(qof);
+    free(g_in); free(g_up); free(g_dn);
+
     /* OOM fallback: per (token, expert) GEMV, the original behaviour. */
-    free(exp_cnt); free(exp_tok); free(exp_slot); free(g_in); free(g_up); free(g_dn);
     _t0 = ergo_prof_on ? get_time_ms() : 0;
     for (int bi = 0; bi < n_tokens; bi++) {
         const float *input = xb_batch + (size_t)bi * dim;
