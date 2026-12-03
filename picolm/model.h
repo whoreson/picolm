@@ -235,6 +235,16 @@ typedef struct {
      * ERGO_MIX gated residuals, shared+routed experts. */
     int ergo_global_period;     /* every Nth layer uses global attention (4) */
     float ergo_expert_scale;    /* expert_weights_scale from GGUF (2.82843) */
+    /* 1 = llama.cpp-converted Ergo GGUF (conversion/ergo.py, PR #33485).
+     * That converter PRE-BAKES the ds4 ERGO_MIX sigmoid gate into the weights:
+     *   post_attention_norm/weight = norm * sigmoid(w)     (the branch gate)
+     *   attn_resid_scale/weight    = sqrt(1+sigmoid(w)) * exp(-0.5*softplus(w))
+     * so the residual mix is the plain `post_norm(branch) + residual*scale`, not
+     * the runtime sigmoid ERGO_MIX the antirez/ds4 GGUF stores (raw gate in
+     * attn_residual/ffn_residual + plain norm in post_attn_norm/post_ffn_norm).
+     * Detected from the llama.cpp-only metadata keys (ergo.expert_weights_norm
+     * or ergo.expert_gating_func); ds4 GGUFs omit both. */
+    int ergo_prebaked_gates;
 } model_config_t;
 
 /* ---- GPU-resident weight handles (compiled in only with PICOLM_GPU) ---- */
@@ -945,6 +955,11 @@ typedef struct {
     /* Pre-tokenizer type: 0=U+2581 (default), 1=U+0100 (smollm), 2=literal space, 3=qwen35 */
     int         tok_space_marker;
     int         tok_unknown_model; /* non-zero if tokenizer.ggml.model is unsupported (e.g. gpt2) */
+    int         tok_is_llama_spm;  /* 1 if tokenizer.ggml.model == "llama" (SentencePiece/SPM).
+                                    * Forces the old tokenizer.c SPM path even for architectures
+                                    * that otherwise default to the native GPT-2 BPE tokenizer
+                                    * (e.g. llama.cpp-converted Ergo GGUFs ship an "llama" SPM
+                                    * vocab; the antirez/ds4 Ergo ships a "bpe" vocab). */
     /* GGUF tokenizer flags */
     int         tok_add_bos;          /* tokenizer.ggml.add_bos_token (default: 1) */
     int         tok_add_bos_set;      /* 1 if the GGUF explicitly set add_bos_token */

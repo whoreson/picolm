@@ -1891,8 +1891,11 @@ int parse_gguf(model_t *m, int max_seq_len) {
                     if (m->tok_bos_id == 1) m->tok_bos_id = 11;
                     m->tok_unknown_model = 1; /* clear when pre=smollm etc is seen */
                 } else if (model_name.len == 5 && strncmp(model_name.str, "llama", 5) == 0) {
-                    /* llama tokenizer: BOS=1 (already default) */
-                    ;
+                    /* llama tokenizer: BOS=1 (already default). SentencePiece/SPM
+                     * vocab: force the old SPM tokenizer even on archs that would
+                     * otherwise pick the native BPE one (e.g. llama.cpp Ergo). */
+                    m->tok_is_llama_spm = 1;
+                    m->tok_unknown_model = 0;
                 }
             } else {
                 skip_meta_value_warn(&r, vtype, key.str);
@@ -2047,6 +2050,14 @@ int parse_gguf(model_t *m, int max_seq_len) {
             int dummy; cfg->n_ff_shexp = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (cfg->is_ergo && str_eq(key, "ergo.attention.global_period")) {
             int dummy; cfg->ergo_global_period = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_ergo && str_eq(key, "ergo.expert_weights_norm")) {
+            /* Written by llama.cpp's conversion/ergo.py only: its presence means
+             * the ERGO_MIX sigmoid gate is pre-baked into the weights. */
+            cfg->ergo_prebaked_gates = 1;
+            skip_meta_value(&r, vtype, NULL);
+        } else if (cfg->is_ergo && str_eq(key, "ergo.expert_gating_func")) {
+            cfg->ergo_prebaked_gates = 1;
+            skip_meta_value(&r, vtype, NULL);
         } else if (cfg->is_ergo && str_eq(key, "ergo.expert_weights_scale")) {
             if (vtype == GGUF_META_FLOAT32) {
                 cfg->ergo_expert_scale = read_f32(&r);
@@ -2647,6 +2658,24 @@ int parse_gguf(model_t *m, int max_seq_len) {
                 } else if (strcmp(suffix, "ffn_shexp_norm.weight") == 0) {
                     lw->ffn_shexp_norm = ptr; /* F32 */
                 } else if (strcmp(suffix, "exp_probs_b.weight") == 0) {
+                    lw->exp_probs_b = ptr; /* F32 */
+                }
+                /* ---- Amazon Ergo, llama.cpp converter naming (conversion/ergo.py) ----
+                 * Same slots, different names. The two residual tensors hold the
+                 * PRE-BAKED scale (see cfg->ergo_prebaked_gates), not the raw ds4
+                 * gate logits, and the post norm holds norm*sigmoid(w). The forward
+                 * pass only branches on the flag. */
+                else if (cfg->is_ergo && strcmp(suffix, "attn_resid_scale.weight") == 0) {
+                    lw->attn_residual = ptr; lw->type_attn_residual = qtype;
+                } else if (cfg->is_ergo && strcmp(suffix, "ffn_resid_scale.weight") == 0) {
+                    lw->ffn_residual = ptr; lw->type_ffn_residual = qtype;
+                } else if (cfg->is_ergo && strcmp(suffix, "post_ffw_norm.weight") == 0) {
+                    lw->post_ffn_norm = ptr; lw->type_post_ffn_norm = qtype;
+                } else if (cfg->is_ergo && strcmp(suffix, "ffn_post_exp_norm.weight") == 0) {
+                    lw->ffn_exp_norm = ptr; /* F32 */
+                } else if (cfg->is_ergo && strcmp(suffix, "ffn_post_shexp_norm.weight") == 0) {
+                    lw->ffn_shexp_norm = ptr; /* F32 */
+                } else if (cfg->is_ergo && strcmp(suffix, "exp_probs_b.bias") == 0) {
                     lw->exp_probs_b = ptr; /* F32 */
                 }
                 /* SSM tensors (Qwen3.5) / GPT-2 fused QKV */
@@ -3368,6 +3397,12 @@ int parse_gguf(model_t *m, int max_seq_len) {
         }
     }
     fprintf(stderr, "  head_dim=%d, rope_dim=%d, rope_base=%.1f\n", cfg->head_dim, cfg->rope_dim, (double)cfg->rope_freq_base);
+    if (cfg->is_ergo) {
+        fprintf(stderr, "  Ergo residuals: %s\n",
+                cfg->ergo_prebaked_gates
+                    ? "llama.cpp (sigmoid pre-baked: post_norm + residual*resid_scale)"
+                    : "ds4/antirez (runtime ERGO_MIX sigmoid gate)");
+    }
     if (cfg->has_moe) {
         fprintf(stderr, "  MoE: experts=%d used=%d ff_exp=%d ff_shexp=%d\n",
                 cfg->n_expert, cfg->n_expert_used, cfg->n_ff_exp, cfg->n_ff_shexp);

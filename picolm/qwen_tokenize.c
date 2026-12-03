@@ -784,6 +784,9 @@ int qwen_tokenize_should_use(const model_t *m) {
      * (see qwen_enc_t.pretok_type / pretok_next vs pretok_next_tekken).
      * Llama SPM and other architectures should use the old tokenizer.
      * Safetensors Qwen models also use this tokenizer (from_safetensors path). */
+    /* A "llama"-model (SentencePiece) vocab must use the old SPM tokenizer, even
+     * if the architecture would otherwise default to the native BPE one. */
+    if (m->tok_is_llama_spm) return 0;
     return m->config.is_qwen || m->config.is_gpt2 || m->config.is_tekken ||
            m->config.is_gptneox || m->config.is_glm4_tok || m->config.is_spark25 ||
            m->config.is_granite || m->config.is_deepseek2 || m->config.is_ergo ||

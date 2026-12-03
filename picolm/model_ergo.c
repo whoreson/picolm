@@ -174,6 +174,26 @@ static void ergo_mix(float *out, const float *branch_input,
     }
 }
 
+/* ERGO_MIX, llama.cpp-converter style (cfg->ergo_prebaked_gates).
+ *
+ * conversion/ergo.py bakes the sigmoid gate into the weights, so there is no
+ * per-token expf/sqrt at all:
+ *   post_norm   = norm * sigmoid(w)                       (the branch gate)
+ *   resid_scale = sqrt(1+sigmoid(w)) * exp(-0.5*softplus(w))
+ * and the forward does the plain   out = post_norm(branch) + aux * resid_scale.
+ * post_norm and resid_scale are the F32 vectors the ds4 path calls
+ * norm_w and gate_w respectively (same layer_weights slots). */
+static void ergo_mix_prebaked(float *out, const float *branch_input,
+                              const float *aux, const float *post_norm,
+                              const float *resid_scale, int dim, float eps)
+{
+    float sum = 0.0f;
+    for (int i = 0; i < dim; i++) sum += branch_input[i] * branch_input[i];
+    float inv = 1.0f / sqrtf(sum / dim + eps);
+    for (int i = 0; i < dim; i++)
+        out[i] = branch_input[i] * inv * post_norm[i] + aux[i] * resid_scale[i];
+}
+
 /* Ergo MoE routing: single-pass top-K with insertion sort.
  * Sigmoid is only computed for the K selected experts. */
 static void ergo_route(const float *logits, const float *bias,
@@ -560,6 +580,7 @@ float *model_forward_prefill_ergo(model_t *m, const int *tokens,
 
     if (ergo_prof_on < 0) ergo_prof_on = getenv("PICOLM_ERGO_PROF") ? 1 : 0;
     double _p_all = ergo_prof_on ? get_time_ms() : 0;
+    const int prebaked = c->ergo_prebaked_gates;
 
     /* Batch buffers: x_batch, xb_batch (rmsnorm out / matmul io),
      * xb2_batch (attn out / ffn out), q_batch (fused QKV)
@@ -705,15 +726,17 @@ float *model_forward_prefill_ergo(model_t *m, const int *tokens,
         matmul_batch(xb2_batch, xb_batch, n_tokens, lw->attn_output, q_dim, dim, lw->type_attn_output);
         ERGO_PROF_T(1, _pt); _pt = ergo_prof_on ? get_time_ms() : 0;
 
-        /* ERGO_MIX: per-token (can't batch the sigmoid+sqrt easily) */
+        /* ERGO_MIX: per-token */
         {
             const float *norm_w = (const float *)lw->post_attn_norm;
             const float *gate_w = (const float *)lw->attn_residual;
             for (int bi = 0; bi < n_tokens; bi++) {
-                ergo_mix(x_batch + bi * dim,
-                         xb2_batch + bi * dim,
-                         x_batch + bi * dim,
-                         norm_w, gate_w, dim, c->rms_norm_eps);
+                if (prebaked)
+                    ergo_mix_prebaked(x_batch + bi * dim, xb2_batch + bi * dim,
+                                      x_batch + bi * dim, norm_w, gate_w, dim, c->rms_norm_eps);
+                else
+                    ergo_mix(x_batch + bi * dim, xb2_batch + bi * dim,
+                             x_batch + bi * dim, norm_w, gate_w, dim, c->rms_norm_eps);
             }
         }
 
@@ -723,8 +746,12 @@ float *model_forward_prefill_ergo(model_t *m, const int *tokens,
         {
             const float *ffn_norm_w = s->post_attn_norm_w[l]; /* fallback */
             if (lw->ffn_input_norm) {
-                dequantize_row(lw->ffn_input_norm, s->hb, dim, lw->type_ffn_input_norm);
-                ffn_norm_w = s->hb;
+                if (lw->type_ffn_input_norm == GGUF_TYPE_F32) {
+                    ffn_norm_w = (const float *)lw->ffn_input_norm;
+                } else {
+                    dequantize_row(lw->ffn_input_norm, s->hb, dim, lw->type_ffn_input_norm);
+                    ffn_norm_w = s->hb;
+                }
             }
             batch_rmsnorm_ctx_t rctx = { xb_batch, x_batch, ffn_norm_w, dim, c->rms_norm_eps };
             tensor_parallel_for(n_tokens, batch_rmsnorm_task_ergo, &rctx);
@@ -751,10 +778,12 @@ float *model_forward_prefill_ergo(model_t *m, const int *tokens,
             const float *norm_w = (const float *)lw->post_ffn_norm;
             const float *gate_w = (const float *)lw->ffn_residual;
             for (int bi = 0; bi < n_tokens; bi++) {
-                ergo_mix(x_batch + bi * dim,
-                         xb2_batch + bi * dim,
-                         x_batch + bi * dim,
-                         norm_w, gate_w, dim, c->rms_norm_eps);
+                if (prebaked)
+                    ergo_mix_prebaked(x_batch + bi * dim, xb2_batch + bi * dim,
+                                      x_batch + bi * dim, norm_w, gate_w, dim, c->rms_norm_eps);
+                else
+                    ergo_mix(x_batch + bi * dim, xb2_batch + bi * dim,
+                             x_batch + bi * dim, norm_w, gate_w, dim, c->rms_norm_eps);
             }
         }
 
@@ -818,8 +847,11 @@ float *model_forward_ergo(model_t *m, int token, int pos)
     /* Ensure the CPU KV mirror exists */
     if (!kv_mirror_ensure(m)) return NULL;
 
+    /* llama.cpp-converted GGUFs pre-bake the ERGO_MIX sigmoid into the weights,
+     * so there are no runtime sigmoid tables to build. */
+    const int prebaked = c->ergo_prebaked_gates;
     /* Precompute ERGO_MIX tables (sigmoid + sqrt, per layer/mix) */
-    const int mix_ok = ergo_mix_tables_ensure(m);
+    const int mix_ok = prebaked ? 0 : ergo_mix_tables_ensure(m);
 
     /* 1. Embedding lookup */
     {
@@ -926,7 +958,12 @@ float *model_forward_ergo(model_t *m, int token, int pos)
         matmul(s->xb2, s->xb, lw->attn_output, q_dim, dim, lw->type_attn_output);
 
         /* ERGO_MIX residual for attention */
-        if (mix_ok)
+        if (prebaked)
+            ergo_mix_prebaked(s->x, s->xb2, s->x,
+                              (const float *)lw->post_attn_norm,
+                              (const float *)lw->attn_residual,
+                              dim, c->rms_norm_eps);
+        else if (mix_ok)
             ergo_mix_fast(s->x, s->xb2, s->x, (const float *)lw->post_attn_norm,
                           g_mix.tab + (((size_t)l * 2 + 0) * 2 + 0) * dim,
                           g_mix.tab + (((size_t)l * 2 + 0) * 2 + 1) * dim,
@@ -964,7 +1001,12 @@ float *model_forward_ergo(model_t *m, int token, int pos)
         }
 
         /* ERGO_MIX residual for FFN */
-        if (mix_ok)
+        if (prebaked)
+            ergo_mix_prebaked(s->x, s->xb2, s->x,
+                              (const float *)lw->post_ffn_norm,
+                              (const float *)lw->ffn_residual,
+                              dim, c->rms_norm_eps);
+        else if (mix_ok)
             ergo_mix_fast(s->x, s->xb2, s->x, (const float *)lw->post_ffn_norm,
                           g_mix.tab + (((size_t)l * 2 + 1) * 2 + 0) * dim,
                           g_mix.tab + (((size_t)l * 2 + 1) * 2 + 1) * dim,
