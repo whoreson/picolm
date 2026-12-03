@@ -12,15 +12,143 @@
 /*  64-layer MoE, fused QKV, Q/K RMSNorm, ReLU^2, ERGO_MIX gating    */
 /* ------------------------------------------------------------- */
 
+/* ------------------------------------------------------------- */
+/*  SIMD helpers                                                       */
+/* ------------------------------------------------------------- */
+
+/* Sum of squares with SIMD.  Uses independent accumulators so the compiler
+ * cannot fuse the reduction (strict FP order).  Result differs from the serial
+ * sum by normal float reassociation error only. */
+static inline float ergo_sumsq(const float *x, int n)
+{
+    int i = 0;
+#if defined(PICOLM_AVX512)
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    for (; i + 32 <= n; i += 32) {
+        __m512 v0 = _mm512_loadu_ps(x + i), v1 = _mm512_loadu_ps(x + i + 16);
+        a0 = _mm512_fmadd_ps(v0, v0, a0);
+        a1 = _mm512_fmadd_ps(v1, v1, a1);
+    }
+    for (; i + 16 <= n; i += 16) {
+        __m512 v = _mm512_loadu_ps(x + i);
+        a0 = _mm512_fmadd_ps(v, v, a0);
+    }
+    float sum = _mm512_reduce_add_ps(_mm512_add_ps(a0, a1));
+#elif defined(PICOLM_AVX2) && defined(PICOLM_FMA)
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    for (; i + 16 <= n; i += 16) {
+        __m256 v0 = _mm256_loadu_ps(x + i), v1 = _mm256_loadu_ps(x + i + 8);
+        a0 = _mm256_fmadd_ps(v0, v0, a0);
+        a1 = _mm256_fmadd_ps(v1, v1, a1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(x + i);
+        a0 = _mm256_fmadd_ps(v, v, a0);
+    }
+    a0 = _mm256_add_ps(a0, a1);
+    __m128 lo = _mm256_castps256_ps128(a0), hi = _mm256_extractf128_ps(a0, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+    float sum = _mm_cvtss_f32(lo);
+#else
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (; i + 8 <= n; i += 8)
+        for (int j = 0; j < 8; j++) acc[j] += x[i + j] * x[i + j];
+    float sum = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+#endif
+    for (; i < n; i++) sum += x[i] * x[i];
+    return sum;
+}
+
 /* ReLU^2 activation: (max(0, x))^2 */
 static void relu2(float *x, int n) {
-    for (int i = 0; i < n; i++) {
+    int i = 0;
+#if defined(PICOLM_AVX512)
+    const __m512 z16 = _mm512_setzero_ps();
+    for (; i + 16 <= n; i += 16) {
+        __m512 v = _mm512_max_ps(_mm512_loadu_ps(x + i), z16);
+        _mm512_storeu_ps(x + i, _mm512_mul_ps(v, v));
+    }
+#elif defined(PICOLM_AVX2)
+    const __m256 z8 = _mm256_setzero_ps();
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_max_ps(_mm256_loadu_ps(x + i), z8);
+        _mm256_storeu_ps(x + i, _mm256_mul_ps(v, v));
+    }
+#endif
+    for (; i < n; i++) {
         float v = x[i] > 0.0f ? x[i] : 0.0f;
         x[i] = v * v;
     }
 }
 
-/* ERGO_MIX: gated residual mix
+/* In-place RMSNorm of one head.  The apply loop is plain (auto-vectorised). */
+static inline void ergo_head_rmsnorm(float *x, const float *w, int n, float eps)
+{
+    float inv = 1.0f / sqrtf(ergo_sumsq(x, n) / n + eps);
+    for (int i = 0; i < n; i++) x[i] = x[i] * inv * w[i];
+}
+
+/* ------------------------------------------------------------- */
+/*  ERGO_MIX constant tables                                           */
+/* ------------------------------------------------------------- */
+/* The gate vector g is a weight: sigmoid(g) and
+ * sqrt((1+sigmoid(g))/(1+exp(g))) never change between tokens.  They
+ * are computed once lazily so no expf remains on the per-token path. */
+static struct {
+    const model_t *owner;
+    int n_layers, dim;
+    float *tab;
+} g_mix;
+
+static int ergo_mix_tables_ensure(const model_t *m)
+{
+    const model_config_t *c = &m->config;
+    if (g_mix.owner == m && g_mix.tab && g_mix.n_layers == c->n_layers &&
+        g_mix.dim == c->n_embd)
+        return 1;
+    free(g_mix.tab);
+    memset(&g_mix, 0, sizeof g_mix);
+    int dim = c->n_embd;
+    size_t n = (size_t)c->n_layers * 4 * dim;
+    float *tab = (float *)malloc(n * sizeof(float));
+    if (!tab) return 0;
+    for (int l = 0; l < c->n_layers; l++) {
+        const layer_weights_t *lw = &m->weights.layers[l];
+        const float *gw[2] = { (const float *)lw->attn_residual,
+                               (const float *)lw->ffn_residual };
+        for (int mx = 0; mx < 2; mx++) {
+            float *sg = tab + (((size_t)l * 2 + mx) * 2 + 0) * dim;
+            float *cc = tab + (((size_t)l * 2 + mx) * 2 + 1) * dim;
+            if (!gw[mx]) { free(tab); return 0; }
+            for (int i = 0; i < dim; i++) {
+                float g = gw[mx][i];
+                float s1 = 1.0f / (1.0f + expf(-g));
+                sg[i] = s1;
+                cc[i] = sqrtf((1.0f + s1) / (1.0f + expf(g)));
+            }
+        }
+    }
+    g_mix.owner = m; g_mix.n_layers = c->n_layers; g_mix.dim = dim; g_mix.tab = tab;
+    return 1;
+}
+
+/* ERGO_MIX fast path: precomputed sigmoid/sqrt tables.
+ * out may alias aux (in-place residual update). */
+static void ergo_mix_fast(float *out, const float *branch_input,
+                          const float *aux, const float *norm_w,
+                          const float *sg, const float *cc,
+                          int dim, float eps)
+{
+    float inv = 1.0f / sqrtf(ergo_sumsq(branch_input, dim) / dim + eps);
+    for (int i = 0; i < dim; i++) {
+        float norm_val = branch_input[i] * inv * norm_w[i];
+        out[i] = norm_val * sg[i] + aux[i] * cc[i];
+    }
+}
+
+/* ERGO_MIX: gated residual mix (scalar fallback)
  *
  * From ds4 ergo.metal ERGO_MIX kernel:
  *   g = gate_w[i]       (pre-stored per-dim scalar)
@@ -34,11 +162,9 @@ static void ergo_mix(float *out, const float *branch_input,
                      const float *gate_w,
                      int dim, float eps)
 {
-    /* RMSNorm the branch input */
     float sum = 0.0f;
     for (int i = 0; i < dim; i++) sum += branch_input[i] * branch_input[i];
     float inv = 1.0f / sqrtf(sum / dim + eps);
-
 
     for (int i = 0; i < dim; i++) {
         float norm_val = branch_input[i] * inv * norm_w[i];
@@ -48,47 +174,37 @@ static void ergo_mix(float *out, const float *branch_input,
     }
 }
 
-/* Ergo MoE routing:
- * 1. Compute router logits: input @ ffn_gate_inp -> [n_expert]
- * 2. Compute sigmoid probabilities: p[i] = sigmoid(logits[i])
- * 3. For SELECTION: add bias (exp_probs_b) to logits, pick top-K
- * 4. For WEIGHTS: use raw sigmoid probs of selected experts
- * 5. Normalize weights: w[k] *= scale / sum(w)
- */
+/* Ergo MoE routing: single-pass top-K with insertion sort.
+ * Sigmoid is only computed for the K selected experts. */
 static void ergo_route(const float *logits, const float *bias,
                        int n_expert, int n_used,
                        int *ids, float *weights, float scale)
 {
-    float probs[512];
-    float biased[512];
-
+    float top_v[16];
+    int cnt = 0;
     for (int i = 0; i < n_expert; i++) {
-        probs[i] = 1.0f / (1.0f + expf(-logits[i]));
-        biased[i] = logits[i] + bias[i];
-    }
-
-    /* Top-K selection by greedy argmax on biased values */
-    for (int k = 0; k < n_used; k++) {
-        int best = 0;
-        float bv = biased[0];
-        for (int i = 1; i < n_expert; i++) {
-            if (biased[i] > bv) { bv = biased[i]; best = i; }
+        float v = logits[i] + bias[i];
+        if (cnt == n_used && !(v > top_v[cnt - 1])) continue;
+        int j = (cnt < n_used) ? cnt++ : cnt - 1;
+        while (j > 0 && v > top_v[j - 1]) {
+            top_v[j] = top_v[j - 1]; ids[j] = ids[j - 1]; j--;
         }
-        ids[k] = best;
-        biased[best] = -1e30f;  /* remove from further selection */
+        top_v[j] = v; ids[j] = i;
     }
-
-    /* Normalize selected weights */
+    /* Sigmoid only for the K selected experts */
     float sum = 0.0f;
     for (int k = 0; k < n_used; k++) {
-        weights[k] = probs[ids[k]];
+        weights[k] = 1.0f / (1.0f + expf(-logits[ids[k]]));
         sum += weights[k];
     }
     float sc = scale / sum;
-    for (int k = 0; k < n_used; k++) {
-        weights[k] *= sc;
-    }
+    for (int k = 0; k < n_used; k++) weights[k] *= sc;
 }
+
+/* ---- temporary prefill phase profiler (PICOLM_ERGO_PROF) ---- */
+double ergo_prof_acc[8];
+static int ergo_prof_on = -1;
+#define ERGO_PROF_T(i, t0) do { if (ergo_prof_on) ergo_prof_acc[i] += get_time_ms() - (t0); } while (0)
 
 /* Dense FFN (block 0 only): up -> ReLU^2 -> down */
 static void ergo_dense_ffn(const layer_weights_t *lw, run_state_t *s,
@@ -112,8 +228,10 @@ static void ergo_moe_ffn(const model_t *m, const layer_weights_t *lw,
                          float expert_scale)
 {
     /* 1. Router */
+    double _t0 = ergo_prof_on ? get_time_ms() : 0;
     float *logits = s->expert_logits;
     matmul(logits, input, lw->ffn_gate_inp, dim, n_expert, lw->type_ffn_gate_inp);
+    ERGO_PROF_T(4, _t0);
 
     /* 2. Route: top-K selection with bias */
     int sel[16];
@@ -122,9 +240,11 @@ static void ergo_moe_ffn(const model_t *m, const layer_weights_t *lw,
                n_expert, n_expert_used, sel, wts, expert_scale);
 
     /* 3. Shared expert: up -> ReLU^2 -> down -> RMSNorm(shexp_norm) */
+    _t0 = ergo_prof_on ? get_time_ms() : 0;
     matmul(s->hb, input, lw->ffn_up_shexp, dim, dim, lw->type_ffn_up_shexp);
     relu2(s->hb, dim);
     matmul(out, s->hb, lw->ffn_down_shexp, dim, dim, lw->type_ffn_down_shexp);
+    ERGO_PROF_T(5, _t0);
 
     /* RMSNorm with shared expert norm */
     {
@@ -148,6 +268,7 @@ static void ergo_moe_ffn(const model_t *m, const layer_weights_t *lw,
         if (wts[k] == 0.0f) continue;
         int e = sel[k];
 
+        _t0 = ergo_prof_on ? get_time_ms() : 0;
         const void *up_w = (const uint8_t *)lw->ffn_up_exps + (size_t)e * up_stride;
         const void *down_w = (const uint8_t *)lw->ffn_down_exps + (size_t)e * down_stride;
         const float *e_norm_w = exp_norm_base + (size_t)e * dim;
@@ -156,8 +277,11 @@ static void ergo_moe_ffn(const model_t *m, const layer_weights_t *lw,
         matmul(s->hb_exp, input, up_w, dim, n_ff_exp, lw->type_ffn_up_exps);
         /* ReLU^2 */
         relu2(s->hb_exp, n_ff_exp);
+        ERGO_PROF_T(6, _t0);
+        _t0 = ergo_prof_on ? get_time_ms() : 0;
         /* down projection: n_ff_exp -> dim */
         matmul(s->hb2_exp, s->hb_exp, down_w, n_ff_exp, dim, lw->type_ffn_down_exps);
+        ERGO_PROF_T(7, _t0);
 
         /* RMSNorm with per-expert norm weights, then weighted accumulate */
         {
@@ -169,6 +293,166 @@ static void ergo_moe_ffn(const model_t *m, const layer_weights_t *lw,
             }
         }
     }
+}
+
+
+/* ------------------------------------------------------------- */
+/*  Batched MoE FFN for prefill                                    */
+/* ------------------------------------------------------------- */
+/* The shared expert and the router are the same weights for every token, so
+ * during prefill they must be issued as one batched GEMM over the whole token
+ * block (matmul_batch) instead of one GEMV per token: previously the shared
+ * expert re-read 2 x 134 MB of bf16 weights once per token, and at 15 tokens
+ * that alone was ~27% of prefill. The routed experts still route per token
+ * (top-K differs), but they now go through the IQ2_XXS / Q2_K table GEMMs.
+ *
+ * xb_batch[n_tokens][dim] holds the FFN input (already RMSNormed).
+ * out_batch[n_tokens][dim] receives the rounded FFN branch output. */
+static int ergo_moe_ffn_prefill(const model_t *m, const layer_weights_t *lw,
+                                run_state_t *s, const float *xb_batch,
+                                float *out_batch, int n_tokens, int dim,
+                                int n_ff_exp, int n_expert, int n_expert_used,
+                                float expert_scale)
+{
+    const float eps = m->config.rms_norm_eps;
+    /* Scratch: router logits, shared-expert hidden, shared out. */
+    float *logits = (float *)malloc((size_t)n_tokens * n_expert * sizeof(float));
+    float *sh_up  = (float *)malloc((size_t)n_tokens * dim * sizeof(float));
+    if (!logits || !sh_up) { free(logits); free(sh_up); return 0; }
+
+    /* 1. Batched router */
+    double _t0 = ergo_prof_on ? get_time_ms() : 0;
+    matmul_batch(logits, xb_batch, n_tokens, lw->ffn_gate_inp, dim, n_expert,
+                 lw->type_ffn_gate_inp);
+    ERGO_PROF_T(4, _t0);
+
+    /* 2. Route each token */
+    int sel[16]; float wts[16];
+    int *all_sel = (int *)malloc((size_t)n_tokens * n_expert_used * sizeof(int));
+    float *all_wts = (float *)malloc((size_t)n_tokens * n_expert_used * sizeof(float));
+    if (!all_sel || !all_wts) { free(logits); free(sh_up); free(all_sel); free(all_wts); return 0; }
+    for (int bi = 0; bi < n_tokens; bi++) {
+        ergo_route(logits + (size_t)bi * n_expert, (const float *)lw->exp_probs_b,
+                   n_expert, n_expert_used, sel, wts, expert_scale);
+        memcpy(all_sel + (size_t)bi * n_expert_used, sel, (size_t)n_expert_used * sizeof(int));
+        memcpy(all_wts + (size_t)bi * n_expert_used, wts, (size_t)n_expert_used * sizeof(float));
+    }
+
+    /* 3. Batched shared expert: up -> ReLU^2 -> down -> RMSNorm, per token. */
+    _t0 = ergo_prof_on ? get_time_ms() : 0;
+    matmul_batch(sh_up, xb_batch, n_tokens, lw->ffn_up_shexp, dim, dim, lw->type_ffn_up_shexp);
+    for (int bi = 0; bi < n_tokens; bi++) relu2(sh_up + (size_t)bi * dim, dim);
+    matmul_batch(out_batch, sh_up, n_tokens, lw->ffn_down_shexp, dim, dim, lw->type_ffn_down_shexp);
+    ERGO_PROF_T(5, _t0);
+    {
+        const float *snw = (const float *)lw->ffn_shexp_norm;
+        for (int bi = 0; bi < n_tokens; bi++) {
+            float *o = out_batch + (size_t)bi * dim;
+            float sum = 0.0f;
+            for (int i = 0; i < dim; i++) sum += o[i] * o[i];
+            float inv = 1.0f / sqrtf(sum / dim + eps);
+            for (int i = 0; i < dim; i++) o[i] = o[i] * inv * snw[i];
+        }
+    }
+
+    /* 4. Routed experts, grouped by expert.
+     *
+     * The routed experts used to be computed one (token, expert) pair at a
+     * time with matmul(), i.e. a batch-1 GEMV per expert per token. Every
+     * expert weight row was therefore decoded once PER TOKEN and the
+     * IQ2_XXS / Q2_K table GEMMs (which amortise that decode over several
+     * activation columns) never ran. Grouping the token block by expert lets
+     * each expert's up/down projection go through matmul_batch(ncols = tokens
+     * that picked it), so the weights are streamed and decoded once per expert
+     * for the whole token block. The per-token routing weights and RMSNorm are
+     * applied afterwards, exactly as before.
+     *
+     * expert_tokens is laid out [n_expert][n_tokens]. */
+    const size_t up_stride = (size_t)n_ff_exp * gguf_type_row_size(lw->type_ffn_up_exps, dim);
+    const size_t down_stride = (size_t)dim * gguf_type_row_size(lw->type_ffn_down_exps, n_ff_exp);
+    const float *exp_norm_base = (const float *)lw->ffn_exp_norm;  /* [dim][n_expert] */
+
+    int *exp_cnt   = (int *)calloc((size_t)n_expert, sizeof(int));
+    int *exp_tok   = (int *)malloc((size_t)n_expert * n_tokens * sizeof(int));
+    int *exp_slot  = (int *)malloc((size_t)n_expert * n_tokens * sizeof(int));
+    /* gathered per-expert scratch: inputs, up out, down out. */
+    float *g_in  = (float *)malloc((size_t)n_tokens * dim * sizeof(float));
+    float *g_up  = (float *)malloc((size_t)n_tokens * n_ff_exp * sizeof(float));
+    float *g_dn  = (float *)malloc((size_t)n_tokens * dim * sizeof(float));
+    if (exp_cnt && exp_tok && exp_slot && g_in && g_up && g_dn) {
+        for (int bi = 0; bi < n_tokens; bi++)
+            for (int k = 0; k < n_expert_used; k++) {
+                if (all_wts[(size_t)bi * n_expert_used + k] == 0.0f) continue;
+                int e = all_sel[(size_t)bi * n_expert_used + k];
+                int c = exp_cnt[e]++;
+                exp_tok[(size_t)e * n_tokens + c] = bi;
+                exp_slot[(size_t)e * n_tokens + c] = k;
+            }
+        _t0 = ergo_prof_on ? get_time_ms() : 0;
+        for (int e = 0; e < n_expert; e++) {
+            int nc = exp_cnt[e];
+            if (nc <= 0) continue;
+            const int *tok = exp_tok + (size_t)e * n_tokens;
+            const void *up_w = (const uint8_t *)lw->ffn_up_exps + (size_t)e * up_stride;
+            const void *down_w = (const uint8_t *)lw->ffn_down_exps + (size_t)e * down_stride;
+            const float *e_norm_w = exp_norm_base + (size_t)e * dim;
+            /* gather this expert's input rows */
+            for (int t = 0; t < nc; t++)
+                memcpy(g_in + (size_t)t * dim, xb_batch + (size_t)tok[t] * dim, (size_t)dim * sizeof(float));
+            double _u0 = ergo_prof_on ? get_time_ms() : 0;
+            /* up: dim -> n_ff_exp (IQ2_XXS table GEMM, decode shared across nc tokens) */
+            matmul_batch(g_up, g_in, nc, up_w, dim, n_ff_exp, lw->type_ffn_up_exps);
+            ERGO_PROF_T(6, _u0);
+            for (int t = 0; t < nc; t++) relu2(g_up + (size_t)t * n_ff_exp, n_ff_exp);
+            _u0 = ergo_prof_on ? get_time_ms() : 0;
+            /* down: n_ff_exp -> dim (Q2_K table GEMM) */
+            matmul_batch(g_dn, g_up, nc, down_w, n_ff_exp, dim, lw->type_ffn_down_exps);
+            ERGO_PROF_T(7, _u0);
+            /* scatter: RMSNorm with the expert norm, weight, accumulate */
+            for (int t = 0; t < nc; t++) {
+                int bi = tok[t];
+                float wk = all_wts[(size_t)bi * n_expert_used + exp_slot[(size_t)e * n_tokens + t]];
+                float *dn = g_dn + (size_t)t * dim;
+                float *out = out_batch + (size_t)bi * dim;
+                float sum = 0.0f;
+                for (int i = 0; i < dim; i++) sum += dn[i] * dn[i];
+                float inv = 1.0f / sqrtf(sum / dim + eps);
+                for (int i = 0; i < dim; i++) out[i] += dn[i] * inv * e_norm_w[i] * wk;
+            }
+        }
+        ERGO_PROF_T(3, _t0);
+        free(exp_cnt); free(exp_tok); free(exp_slot);
+        free(g_in); free(g_up); free(g_dn);
+        free(logits); free(sh_up); free(all_sel); free(all_wts);
+        return 1;
+    }
+
+    /* OOM fallback: per (token, expert) GEMV, the original behaviour. */
+    free(exp_cnt); free(exp_tok); free(exp_slot); free(g_in); free(g_up); free(g_dn);
+    _t0 = ergo_prof_on ? get_time_ms() : 0;
+    for (int bi = 0; bi < n_tokens; bi++) {
+        const float *input = xb_batch + (size_t)bi * dim;
+        float *out = out_batch + (size_t)bi * dim;
+        for (int k = 0; k < n_expert_used; k++) {
+            float wk = all_wts[(size_t)bi * n_expert_used + k];
+            if (wk == 0.0f) continue;
+            int e = all_sel[(size_t)bi * n_expert_used + k];
+            const void *up_w = (const uint8_t *)lw->ffn_up_exps + (size_t)e * up_stride;
+            const void *down_w = (const uint8_t *)lw->ffn_down_exps + (size_t)e * down_stride;
+            const float *e_norm_w = exp_norm_base + (size_t)e * dim;
+            matmul(s->hb_exp, input, up_w, dim, n_ff_exp, lw->type_ffn_up_exps);
+            relu2(s->hb_exp, n_ff_exp);
+            matmul(s->hb2_exp, s->hb_exp, down_w, n_ff_exp, dim, lw->type_ffn_down_exps);
+            float sum = 0.0f;
+            for (int i = 0; i < dim; i++) sum += s->hb2_exp[i] * s->hb2_exp[i];
+            float inv = 1.0f / sqrtf(sum / dim + eps);
+            for (int i = 0; i < dim; i++) out[i] += s->hb2_exp[i] * inv * e_norm_w[i] * wk;
+        }
+    }
+    ERGO_PROF_T(3, _t0);
+
+    free(logits); free(sh_up); free(all_sel); free(all_wts);
+    return 1;
 }
 
 /* ------------------------------------------------------------- */
@@ -215,6 +499,9 @@ float *model_forward_prefill_ergo(model_t *m, const int *tokens,
     }
     if (!kv_mirror_ensure(m)) return NULL;
 
+    if (ergo_prof_on < 0) ergo_prof_on = getenv("PICOLM_ERGO_PROF") ? 1 : 0;
+    double _p_all = ergo_prof_on ? get_time_ms() : 0;
+
     /* Batch buffers: x_batch, xb_batch (rmsnorm out / matmul io),
      * xb2_batch (attn out / ffn out), q_batch (fused QKV)
      *
@@ -259,6 +546,7 @@ float *model_forward_prefill_ergo(model_t *m, const int *tokens,
 #endif
 
         int n_swa = c->n_swa_layer[l];
+        double _pt = ergo_prof_on ? get_time_ms() : 0;
 
         /* ---- Attention branch ---- */
 
@@ -272,6 +560,7 @@ float *model_forward_prefill_ergo(model_t *m, const int *tokens,
         tensor_set_repacked(NULL);
         matmul_batch(q_batch, xb_batch, n_tokens, lw->attn_qkv, dim, qkv_dim, lw->type_attn_qkv);
         tensor_set_repacked(NULL);
+        ERGO_PROF_T(0, _pt); _pt = ergo_prof_on ? get_time_ms() : 0;
 
         /* Per-token: Q/K RMSNorm + RoPE + KV store */
         {
@@ -355,6 +644,7 @@ float *model_forward_prefill_ergo(model_t *m, const int *tokens,
         /* Batched output projection: [q_dim, dim] */
         tensor_set_repacked(NULL);
         matmul_batch(xb2_batch, xb_batch, n_tokens, lw->attn_output, q_dim, dim, lw->type_attn_output);
+        ERGO_PROF_T(1, _pt); _pt = ergo_prof_on ? get_time_ms() : 0;
 
         /* ERGO_MIX: per-token (can't batch the sigmoid+sqrt easily) */
         {
@@ -381,20 +671,22 @@ float *model_forward_prefill_ergo(model_t *m, const int *tokens,
             tensor_parallel_for(n_tokens, batch_rmsnorm_task_ergo, &rctx);
         }
 
-        /* FFN: per-token (MoE routing is per-token) */
-        for (int bi = 0; bi < n_tokens; bi++) {
-            float *inp = xb_batch + bi * dim;
-            float *out = xb2_batch + bi * dim;
-            if (li == 0) {
-                ergo_dense_ffn(lw, s, inp, out, dim, n_ffn);
-            } else {
-                ergo_moe_ffn(m, lw, s, inp, out,
-                             dim, c->n_ff_exp,
-                             c->n_expert, c->n_expert_used,
+        /* FFN: batched shared expert + router, per-token routed experts */
+        ERGO_PROF_T(2, _pt); _pt = ergo_prof_on ? get_time_ms() : 0;
+        if (li == 0) {
+            for (int bi = 0; bi < n_tokens; bi++)
+                ergo_dense_ffn(lw, s, xb_batch + (size_t)bi * dim, xb2_batch + (size_t)bi * dim, dim, n_ffn);
+        } else if (!ergo_moe_ffn_prefill(m, lw, s, xb_batch, xb2_batch, n_tokens,
+                                         dim, c->n_ff_exp, c->n_expert, c->n_expert_used,
+                                         c->ergo_expert_scale)) {
+            /* OOM fallback: the original per-token path. */
+            for (int bi = 0; bi < n_tokens; bi++)
+                ergo_moe_ffn(m, lw, s, xb_batch + (size_t)bi * dim, xb2_batch + (size_t)bi * dim,
+                             dim, c->n_ff_exp, c->n_expert, c->n_expert_used,
                              c->ergo_expert_scale);
-            }
         }
 
+        _pt = ergo_prof_on ? get_time_ms() : 0;
         /* ERGO_MIX: per-token for FFN residual */
         {
             const float *norm_w = (const float *)lw->post_ffn_norm;
@@ -420,6 +712,17 @@ float *model_forward_prefill_ergo(model_t *m, const int *tokens,
         float *last_x = x_batch + (n_tokens - 1) * dim;
         rmsnorm(s->xb, last_x, s->output_norm_w, dim, c->rms_norm_eps);
         matmul(s->logits, s->xb, w->output, dim, c->vocab_size, w->type_output);
+    }
+
+    if (ergo_prof_on) {
+        double tot = get_time_ms() - _p_all;
+        double sum = 0; int i;
+        static const char *nm[8] = { "attn qkv gemm", "attn out gemm", "attn rmsnorm+rope+attn+mix", "ffn total",
+                                     "  router", "  shared expert", "  routed up (iq2_xxs)", "  routed down (q2_k)" };
+        for (i = 0; i < 8; i++) sum += ergo_prof_acc[i];
+        fprintf(stderr, "[ERGO-PROF] n_tokens=%d layers=%d total=%.0f ms (%.1f ms/layer)\n", n_tokens, c->n_layers, tot, tot / c->n_layers);
+        for (i = 0; i < 8; i++) fprintf(stderr, "  %-32s %9.1f ms  %5.1f%%\n", nm[i], ergo_prof_acc[i], 100.0 * ergo_prof_acc[i] / tot);
+        memset(ergo_prof_acc, 0, sizeof ergo_prof_acc);
     }
 
     free(x_batch);
@@ -455,6 +758,9 @@ float *model_forward_ergo(model_t *m, int token, int pos)
 
     /* Ensure the CPU KV mirror exists */
     if (!kv_mirror_ensure(m)) return NULL;
+
+    /* Precompute ERGO_MIX tables (sigmoid + sqrt, per layer/mix) */
+    const int mix_ok = ergo_mix_tables_ensure(m);
 
     /* 1. Embedding lookup */
     {
@@ -492,30 +798,15 @@ float *model_forward_ergo(model_t *m, int token, int pos)
         float *k = s->q + q_dim;
         float *v = s->q + q_dim + kv_dim;
 
-        /* Per-head Q/K RMSNorm (head_dim=128) */
+        /* Per-head Q/K RMSNorm */
         {
             const float *q_norm_w = (const float *)lw->attn_q_norm;
             const float *k_norm_w = (const float *)lw->attn_k_norm;
             float eps = c->rms_norm_eps;
-
-            for (int h = 0; h < n_heads; h++) {
-                float *qh = q + h * head_dim;
-                float sum = 0.0f;
-                for (int i = 0; i < head_dim; i++) sum += qh[i] * qh[i];
-                float inv = 1.0f / sqrtf(sum / head_dim + eps);
-                for (int i = 0; i < head_dim; i++) {
-                    qh[i] = qh[i] * inv * q_norm_w[i];
-                }
-            }
-            for (int h = 0; h < n_kv_heads; h++) {
-                float *kh = k + h * head_dim;
-                float sum = 0.0f;
-                for (int i = 0; i < head_dim; i++) sum += kh[i] * kh[i];
-                float inv = 1.0f / sqrtf(sum / head_dim + eps);
-                for (int i = 0; i < head_dim; i++) {
-                    kh[i] = kh[i] * inv * k_norm_w[i];
-                }
-            }
+            for (int h = 0; h < n_heads; h++)
+                ergo_head_rmsnorm(q + (size_t)h * head_dim, q_norm_w, head_dim, eps);
+            for (int h = 0; h < n_kv_heads; h++)
+                ergo_head_rmsnorm(k + (size_t)h * head_dim, k_norm_w, head_dim, eps);
         }
 
         /* RoPE: only applied on SWA layers.
@@ -576,10 +867,16 @@ float *model_forward_ergo(model_t *m, int token, int pos)
         matmul(s->xb2, s->xb, lw->attn_output, q_dim, dim, lw->type_attn_output);
 
         /* ERGO_MIX residual for attention */
-        ergo_mix(s->x, s->xb2, s->x,
-                 (const float *)lw->post_attn_norm,
-                 (const float *)lw->attn_residual,
-                 dim, c->rms_norm_eps);
+        if (mix_ok)
+            ergo_mix_fast(s->x, s->xb2, s->x, (const float *)lw->post_attn_norm,
+                          g_mix.tab + (((size_t)l * 2 + 0) * 2 + 0) * dim,
+                          g_mix.tab + (((size_t)l * 2 + 0) * 2 + 1) * dim,
+                          dim, c->rms_norm_eps);
+        else
+            ergo_mix(s->x, s->xb2, s->x,
+                     (const float *)lw->post_attn_norm,
+                     (const float *)lw->attn_residual,
+                     dim, c->rms_norm_eps);
 
         /* ---- FFN branch ---- */
 
@@ -587,8 +884,12 @@ float *model_forward_ergo(model_t *m, int token, int pos)
         {
             const float *ffn_norm_w = s->post_attn_norm_w[l]; /* fallback */
             if (lw->ffn_input_norm) {
-                dequantize_row(lw->ffn_input_norm, s->hb, dim, lw->type_ffn_input_norm);
-                ffn_norm_w = s->hb;
+                if (lw->type_ffn_input_norm == GGUF_TYPE_F32) {
+                    ffn_norm_w = (const float *)lw->ffn_input_norm;
+                } else {
+                    dequantize_row(lw->ffn_input_norm, s->hb, dim, lw->type_ffn_input_norm);
+                    ffn_norm_w = s->hb;
+                }
             }
             rmsnorm(s->xb, s->x, ffn_norm_w, dim, c->rms_norm_eps);
         }
@@ -604,10 +905,16 @@ float *model_forward_ergo(model_t *m, int token, int pos)
         }
 
         /* ERGO_MIX residual for FFN */
-        ergo_mix(s->x, s->xb2, s->x,
-                 (const float *)lw->post_ffn_norm,
-                 (const float *)lw->ffn_residual,
-                 dim, c->rms_norm_eps);
+        if (mix_ok)
+            ergo_mix_fast(s->x, s->xb2, s->x, (const float *)lw->post_ffn_norm,
+                          g_mix.tab + (((size_t)l * 2 + 1) * 2 + 0) * dim,
+                          g_mix.tab + (((size_t)l * 2 + 1) * 2 + 1) * dim,
+                          dim, c->rms_norm_eps);
+        else
+            ergo_mix(s->x, s->xb2, s->x,
+                     (const float *)lw->post_ffn_norm,
+                     (const float *)lw->ffn_residual,
+                     dim, c->rms_norm_eps);
 
         BENCH_LAYER_END(l, g_is_prefill);
 

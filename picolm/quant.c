@@ -12588,6 +12588,118 @@ float vec_dot_iq2_xxs_q8_k(const void *vx, const void *vy, int n) {
 #endif
     return vec_dot_iq2_xxs_q8_k_scalar(vx, vy, n);
 }
+
+/* ================================================================
+ * vec_dot_iq2_xxs_q8_k_cols: decode-once multi-column dot for IQ2_XXS.
+ *
+ * vec_dot_iq2_xxs_q8_k() redoes the grid gather, the sign-table loads and the
+ * per-sub-block scale setup for EVERY activation column. In MoE prefill each
+ * expert only sees a handful of tokens, which is below the decode-once R8
+ * engine's gate, so the table GEMM ran the single-column dot ncols times with
+ * no amortisation at all.
+ *
+ * This kernel hoists the per-block weight decode (grid v, signs s, scale mul)
+ * out of the column loop; per column only the activation sign-negate, maddubs
+ * and int16 madd remain. It does the same integer work per column, in the same
+ * order, with the same float accumulation (per-column accumulator,
+ * fmadd(d_w*d_y, sumi) per block, hsum, *0.125), so results are BIT-IDENTICAL
+ * to calling vec_dot_iq2_xxs_q8_k per column: the integer part is exact
+ * (maddubs cannot saturate: grid <= 63, |q8| <= 127) and folding the madd
+ * results into one accumulator only reorders exact int32 additions.
+ *
+ * ystride is the byte stride between activation columns (nb*sizeof(block_q8_K)).
+ * ================================================================ */
+#if defined(__AVX2__)
+#define IQ2_MADD2(s_, d1_, sc1_, d2_, sc2_) \
+    (s_) = _mm256_add_epi32((s_), _mm256_add_epi32(_mm256_madd_epi16((d1_), (sc1_)), \
+                                                   _mm256_madd_epi16((d2_), (sc2_))));
+#define IQ2_INIT(c) if ((c) < nc_) { accf[c] = _mm256_setzero_ps(); yp[c] = (const block_q8_K *)(yb + (size_t)(c) * ys); }
+#define IQ2_ZERO(c) if ((c) < nc_) { s[c] = _mm256_setzero_si256(); q8p[c] = yp[c][i].qs; }
+#define IQ2_ACC(c) if ((c) < nc_) {                                                          \
+        const __m256i a_ = _mm256_loadu_si256((const __m256i *)q8p[c]); q8p[c] += 32;        \
+        const __m256i qn_ = _mm256_sign_epi8(a_, sgn_);                                      \
+        const __m256i d_ = iq_mac32(v_, qn_);                                                \
+        s[c] = _mm256_add_epi32(s[c], _mm256_madd_epi16(d_, mulv_)); }
+#define IQ2_FIN(c) if ((c) < nc_) accf[c] = _mm256_fmadd_ps(_mm256_set1_ps(dw * yp[c][i].d),   \
+                                          _mm256_cvtepi32_ps(s[c]), accf[c]);
+#define IQ2_OUT(c) if ((c) < nc_) res[c] = 0.125f * iq3xxs_hsum(accf[c]);
+#define IQ2_ALL(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
+
+/* One 32-weight group per iteration: 4 grid entries -> 32 grid bytes, 4 sign
+ * codes -> 32 sign bytes, one packed scale (2*ls+1). Hoist v_/sgn_/mulv_ once,
+ * then dot every column against them. */
+#define IQ2_DOTN_DEF(NC)                                                                     \
+static void iq2xxs_dotn_##NC(const block_iq2_xxs *x, const char *yb, size_t ys, int nb,       \
+                             float *res) {                                                   \
+    const int nc_ = NC; __m256 accf[8]; __m256i s[8]; const block_q8_K *yp[8]; const int8_t *q8p[8]; \
+    IQ2_ALL(IQ2_INIT)                                                                        \
+    for (int i = 0; i < nb; ++i) {                                                           \
+        IQ2_ALL(IQ2_ZERO)                                                                    \
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {                                       \
+            uint32_t aux32[2];                                                               \
+            memcpy(aux32, x[i].qs + 4 * ib32, sizeof aux32);                                 \
+            const unsigned char *a8_ = (const unsigned char *)aux32;                         \
+            const __m256i v_ = iq_grid4x8(iq2xxs_grid, a8_[0], a8_[1], a8_[2], a8_[3]);      \
+            const __m256i sgn_ = iq_sign32((aux32[1] >> 0) & 127u, (aux32[1] >> 7) & 127u,   \
+                                           (aux32[1] >> 14) & 127u, (aux32[1] >> 21) & 127u); \
+            const __m256i mulv_ = _mm256_set1_epi16((short)(2 * (int)(aux32[1] >> 28) + 1)); \
+            IQ2_ALL(IQ2_ACC)                                                                 \
+        }                                                                                    \
+        { const float dw = fp16_to_fp32_lookup(x[i].d);                                      \
+          (void)dw; IQ2_ALL(IQ2_FIN) }                                                       \
+    }                                                                                        \
+    IQ2_ALL(IQ2_OUT)                                                                         \
+}
+IQ2_DOTN_DEF(1)
+IQ2_DOTN_DEF(2)
+IQ2_DOTN_DEF(3)
+IQ2_DOTN_DEF(4)
+IQ2_DOTN_DEF(5)
+IQ2_DOTN_DEF(6)
+IQ2_DOTN_DEF(7)
+IQ2_DOTN_DEF(8)
+#undef IQ2_DOTN_DEF
+#undef IQ2_ALL
+#undef IQ2_OUT
+#undef IQ2_FIN
+#undef IQ2_ACC
+#undef IQ2_ZERO
+#undef IQ2_INIT
+#undef IQ2_MADD2
+#endif /* __AVX2__ */
+
+void vec_dot_iq2_xxs_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n,
+                               float *res)
+{
+#if defined(__AVX2__)
+    if (n % QK_K == 0) {
+        iq3xxs_sign_init();
+        const block_iq2_xxs *x = (const block_iq2_xxs *)vx;
+        const char *y = (const char *)vy;
+        const int nb = n / QK_K;
+        int c = 0;
+        while (c < nc) {
+            const int g = (nc - c >= 8) ? 8 : (nc - c);
+            const char *yc = y + (size_t)c * ystride; float *rc = res + c;
+            switch (g) {
+            case 8: iq2xxs_dotn_8(x, yc, ystride, nb, rc); break;
+            case 7: iq2xxs_dotn_7(x, yc, ystride, nb, rc); break;
+            case 6: iq2xxs_dotn_6(x, yc, ystride, nb, rc); break;
+            case 5: iq2xxs_dotn_5(x, yc, ystride, nb, rc); break;
+            case 4: iq2xxs_dotn_4(x, yc, ystride, nb, rc); break;
+            case 3: iq2xxs_dotn_3(x, yc, ystride, nb, rc); break;
+            case 2: iq2xxs_dotn_2(x, yc, ystride, nb, rc); break;
+            default: iq2xxs_dotn_1(x, yc, ystride, nb, rc); break;
+            }
+            c += g;
+        }
+        return;
+    }
+#endif
+    for (int c = 0; c < nc; ++c)
+        res[c] = vec_dot_iq2_xxs_q8_k(vx, (const char *)vy + (size_t)c * ystride, n);
+}
+
 float vec_dot_iq2_xs_q8_k(const void *vx, const void *vy, int n) {
 #if defined(__AVX2__)
     if (n % QK_K == 0) return vec_dot_iq2_xs_q8_k_avx2(vx, vy, n);

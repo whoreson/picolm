@@ -745,7 +745,11 @@ PICOLM_ALIGNED8 const type_info_t type_info_table[] = {
      * the type table (quant_size), not from a per-row helper. */
     [GGUF_TYPE_IQ2_XXS] = {
         .act_fmt = ACT_FMT_Q8_K, .rows_per_block = 1, .fn_gemv = gemv_iq2_xxs,
-        .fn_gemm = NULL, .has_qgemm_d = 0, .fn_dequant_single = NULL,
+        /* Decode-once fused multi-column GEMM (sgemm_iq2_xxs_q8_k_best): shares
+         * the IQ2_XXS grid/sign/scale decode across activation columns so the
+         * MoE prefill streams the expert weights once per expert instead of
+         * once per token. Bit-identical to the per-row GEMV. */
+        .fn_gemm = sgemm_iq2_xxs_q8_k_best, .has_qgemm_d = 0, .fn_dequant_single = NULL,
         .needs_qx = 1, .use_repacked = 0, .has_dual_scalar_path = 0,
     },
     [GGUF_TYPE_IQ2_XS] = {

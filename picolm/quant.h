@@ -2112,6 +2112,7 @@ int sgemm_iq6_k_q8_k_best(int nrows, int ncols, int k, const void *vx, const voi
 /* IQ3_XXS x Q8_K table fn_gemm: decode-once R8 (VNNI/AVX2) for big shapes, else the
  * 1-row GEMV over this thread's rows. Always computes its whole share. */
 int sgemm_iq3_xxs_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
+int sgemm_iq2_xxs_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq3_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq3_s_q8_k_r8t(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq3_s_q8_k_r8v(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
@@ -2161,6 +2162,10 @@ void dequantize_row_iq3_s(const void *src, float *dst, int n);
 void dequantize_row_iq2_s(const void *src, float *dst, int n);
 void dequantize_row_iq1_m(const void *src, float *dst, int n);
 float vec_dot_iq2_xxs_q8_k(const void *vx, const void *vy, int n);
+/* NC columns at once for one IQ2_XXS weight row: decode shared across columns,
+ * bit-identical to NC calls of vec_dot_iq2_xxs_q8_k(). ystride = byte stride
+ * between activation columns; res[c] gets column c's dot. */
+void vec_dot_iq2_xxs_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res);
 float vec_dot_iq2_xs_q8_k(const void *vx, const void *vy, int n);
 float vec_dot_iq1_s_q8_k(const void *vx, const void *vy, int n);
 float vec_dot_iq3_s_q8_k(const void *vx, const void *vy, int n);

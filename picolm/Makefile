@@ -1022,6 +1022,16 @@ test_bmulti_chunk: tests/test_bmulti_chunk.c tensor.c type_dispatch.c quant.c $(
 check-bmulti-chunk: test_bmulti_chunk
 	PICOLM_BMULTI_TEST_VERBOSE=1 ./test_bmulti_chunk
 
+# Equivalence test for the optimised Ergo CPU path (model_ergo.c): routing, ReLU^2,
+# Q/K RMSNorm, ERGO_MIX tables and the threaded shared+routed expert FFN are compared
+# against verbatim copies of the original scalar code on random IQ2_XXS/Q2_K experts.
+test_ergo_opt: tests/test_ergo_opt.c model_ergo.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) type_dispatch.h quant.h tensor.h model.h
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -O2 -o $@ tests/test_ergo_opt.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp -lstdc++
+
+.PHONY: check-ergo-opt
+check-ergo-opt: test_ergo_opt
+	./test_ergo_opt
+
 # vec_dot_iq3_xxs_q8_k_cols() (decode-once multi-column IQ3_XXS dot, used by the table GEMM
 # below the R8 gate) must equal the single-column dot bit for bit, for every column count.
 test_iq3xxs_cols: tests/test_iq3xxs_cols.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) type_dispatch.h quant.h tensor.h
@@ -1030,6 +1040,19 @@ test_iq3xxs_cols: tests/test_iq3xxs_cols.c tensor.c type_dispatch.c quant.c $(SG
 .PHONY: check-iq3xxs-cols
 check-iq3xxs-cols: test_iq3xxs_cols
 	./test_iq3xxs_cols
+
+# vec_dot_iq2_xxs_q8_k_cols() and sgemm_iq2_xxs_q8_k_best(): the decode-once multi-column
+# IQ2_XXS dot must be bit-identical to the per-column vec_dot_iq2_xxs_q8_k(), and the table
+# fn_gemm must match below the R8 gate.
+test_iq2xxs_cols: tests/test_iq2xxs_cols.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) type_dispatch.h quant.h tensor.h
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -O2 -o $@ tests/test_iq2xxs_cols.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp -lstdc++
+
+.PHONY: check-iq2xxs-cols
+check-iq2xxs-cols: test_iq2xxs_cols
+	./test_iq2xxs_cols
+
+bench_iq2xxs_gemm: tests/bench_iq2xxs_gemm.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) type_dispatch.h quant.h tensor.h
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -O2 -o $@ tests/bench_iq2xxs_gemm.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp -lstdc++
 
 # The vectorized IQ3_XXS group decode in the R8 engines must give byte-identical GEMM output
 # to the reference scalar decode (PICOLM_IQ3_VDEC=0), for r8v and r8t, all column counts.
