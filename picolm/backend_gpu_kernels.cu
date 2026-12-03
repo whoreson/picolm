@@ -1499,6 +1499,497 @@ picolm_iq6_K_gemv(float *y,
 }
 
 
+/* ================================================================
+ * Unified IQ GEMV (decode, S=1) -- one skeleton, per-type group dequant
+ * ================================================================
+ *
+ * gfx906 (MI50) has no tensor cores: the FA3 fp16 GEMM never compiles in
+ * (FA3_ENABLED is 0 under HIP), so every IQ type fell through to
+ * picolm_quant_matmul -- one thread per OUTPUT element, each re-dequantising
+ * its whole weight row in fp32, with no activation quantisation and no
+ * DP4A. The K-quants avoided that with the warp-per-row GEMVs above;
+ * picolm_iq6_K_gemv proved the same shape works for a grid/LUT-based IQ
+ * type. This kernel generalises it to every remaining IQ type whose
+ * activation format is Q8_K (qtype_act_format()): the skeleton -- row
+ * assignment, super-block loop, DP4A, reduction -- is type-independent
+ * and only the per-16-value group dequant differs (compile-time WTYPE
+ * switch, dead branches folded).
+ *
+ * Shape (identical to picolm_iq6_K_gemv): GEMV_WARPS warps per block, ONE
+ * output row per block, 16 threads per 256-value super-block (one
+ * 16-value group each), stride 8 super-blocks per thread per step. The
+ * int8 dot is exact in int32 (gpu_dot4_i8_packed: SDOT on gfx906, DP4A on
+ * NVIDIA); the only float multiplies are one per group (dl * acc) and the
+ * per-super-block activation scale xd[sb].
+ *
+ * Sign handling for the grid types (IQ3_XXS/IQ2_XS/IQ2_S/IQ2_XXS/IQ3_S):
+ * the CPU reference negates the ACTIVATION (signs bit ? -q8 : q8); folding
+ * the sign into the WEIGHT byte gives the identical integer dot and keeps
+ * the whole group one signed-int8 DP4A. Grid bytes are unsigned (max 62),
+ * so the negated byte always fits int8. IQ1_S is the one type with an
+ * additive term (delta = +-0.125 per value): value = dl*(w+delta) splits
+ * into dl*dot(w,q8) + dl*delta*dot(ones,q8) -- the same two-dot trick the
+ * Q6_K GEMV uses for its -32 bias. xbsums is unused by every type here
+ * (no mins/bias term; that is Q4_K/Q5_K only).
+ */
+/* ---- Unified IQ group dequant: one 16-value group per call ----
+ *
+ * wb = 256-value super-block base, g = 0..15 (values g*16 .. g*16+15).
+ * Fills w[0..15] with SIGNED int8 weights (grid-sign types fold the sign
+ * into the byte) and *dl with the float group scale; *dc is the additive
+ * per-value term (dl*delta for IQ1_S, 0 for everything else), so
+ * value[j] = *dl * w[j] + *dc. The caller dots w against the 16 Q8_K
+ * activations with gpu_dot4_i8_packed and accumulates *dl*acc + *dc*ones.
+ * All layouts follow the per-element dequant_* helpers in
+ * backend_gpu_dequant.cuh (verified transcriptions of quant.c); the group
+ * mapping is that helper's (ib32, lo/l, j) decomposition re-indexed by g.
+ */
+
+__device__ static inline void iqg_iq4_k(const uint8_t *wb, int g, int8_t *w, float *dl, float *dc)
+{
+    const float d = gpu_fp16_to_fp32((uint16_t)(wb[0] | ((uint16_t)wb[1] << 8)));
+    const int ib = g >> 1, lo = g & 1;
+    const uint8_t sh  = wb[4 + (ib >> 1)] >> (4 * (ib & 1));
+    const uint8_t slb = wb[8 + ib];
+    const int sc = lo ? ((slb >> 4) | ((sh & 0xC) << 2))
+                      : ((slb & 0xF) | ((sh & 3) << 4));
+    *dl = d * (float)(sc - 32);
+    *dc = 0.0f;
+    const int tbl = (int)(((wb[2] | ((uint16_t)wb[3] << 8)) >> (2 * ib + lo)) & 1u) * 16;
+    const uint8_t *qs = wb + 16 + 16 * ib;
+    for (int j = 0; j < 16; j++) {
+        const uint8_t q = lo ? (uint8_t)(qs[j] >> 4) : (uint8_t)(qs[j] & 0xF);
+        w[j] = (int8_t)iq4k_values_dev[tbl + q];
+    }
+}
+
+
+/* IQ4_XS (23, 136 B): d@0, scales_h u16@2 (2 bits per sub-block),
+ * scales_l[4]@4, qs[128]@8. ONE 6-bit scale per 32-value sub-block
+ * (ib = g>>1): low nibble of scales_l[ib/2] for even ib, high for odd,
+ * plus the 2-bit scales_h field << 4, biased -32. The group's half
+ * (lo = g&1) selects the VALUE nibble only -- both groups of a
+ * sub-block share the scale (unlike IQ4_K, which has two scales). */
+__device__ static inline void iqg_iq4_xs(const uint8_t *wb, int g, int8_t *w, float *dl, float *dc)
+{
+    const float d = gpu_fp16_to_fp32((uint16_t)(wb[0] | ((uint16_t)wb[1] << 8)));
+    const int ib = g >> 1, lo = g & 1;
+    const uint16_t sh = (uint16_t)(wb[2] | ((uint16_t)wb[3] << 8));
+    const uint8_t slb = wb[4 + (ib >> 1)];
+    const int sc = (int)(((ib & 1) ? (slb >> 4) : slb) & 0xFu) | (int)((sh >> (2 * ib)) & 3u) << 4;
+    *dl = d * (float)(sc - 32);
+    *dc = 0.0f;
+    const uint8_t *qs = wb + 8 + 16 * ib;
+    for (int j = 0; j < 16; j++) {
+        const uint8_t q = lo ? (uint8_t)(qs[j] >> 4) : (uint8_t)(qs[j] & 0xF);
+        w[j] = (int8_t)kvalues_iq4nl_dev[q];
+    }
+}
+
+
+/* IQ3_XXS (18, 98 B): d@0, qs[96]@2 -- qs[0..63] grid indices (8 bytes per
+ * 32-value sub-block), qs[64..95] = 8 u32 aux words (scale in the high
+ * nibble, four 7-bit sign codes). Group g = two l-groups of ib32 = g>>1. */
+__device__ static inline void iqg_iq3_xxs(const uint8_t *wb, int g, int8_t *w, float *dl, float *dc)
+{
+    const float d = gpu_fp16_to_fp32((uint16_t)(wb[0] | ((uint16_t)wb[1] << 8)));
+    const int ib32 = g >> 1;
+    const uint32_t aux32 = (uint32_t)wb[66 + 4 * ib32] | ((uint32_t)wb[67 + 4 * ib32] << 8)
+                         | ((uint32_t)wb[68 + 4 * ib32] << 16) | ((uint32_t)wb[69 + 4 * ib32] << 24);
+    *dl = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+    *dc = 0.0f;
+    const uint8_t *qs = wb + 2 + 8 * ib32;
+    for (int k = 0; k < 16; k++) {
+        const int l = 2 * (g & 1) + (k >> 3), j = k & 7;
+        const uint8_t signs = picolm_ksigns_iq2xs_dev[(aux32 >> (7 * l)) & 127u];
+        const uint32_t g1 = picolm_iq3xxs_grid_dev[qs[2 * l]];
+        const uint32_t g2 = picolm_iq3xxs_grid_dev[qs[2 * l + 1]];
+        const int t = j & 3;
+        const uint8_t gb = (uint8_t)((j < 4) ? (g1 >> (8 * t)) : (g2 >> (8 * t)));
+        w[k] = (int8_t)(((signs >> j) & 1u) ? -(int)gb : (int)gb);
+    }
+}
+
+
+/* IQ3_K (138, 110 B): d@0, extra u16@2 (LUT half select), scales_h u16@4
+ * (sign bits), scales_l[8]@6, qs[64]@14, qh[32]@78. Sub-block ib32 = g>>1,
+ * half lo = g&1. dl = d*(2*magnitude+1)*(sign), LUT half from extra bit. */
+__device__ static inline void iqg_iq3_k(const uint8_t *wb, int g, int8_t *w, float *dl, float *dc)
+{
+    const float d = gpu_fp16_to_fp32((uint16_t)(wb[0] | ((uint16_t)wb[1] << 8)));
+    const int ib32 = g >> 1, lo = g & 1;
+    const uint16_t extra = (uint16_t)(wb[2] | ((uint16_t)wb[3] << 8));
+    const uint16_t sh    = (uint16_t)(wb[4] | ((uint16_t)wb[5] << 8));
+    const uint8_t slb = wb[6 + ib32];
+    const int shb = 2 * ib32 + lo;
+    *dl = d * (float)(2 * (int)((lo ? (slb >> 4) : slb) & 0xFu) + 1)
+        * (((sh >> shb) & 1u) ? -1.0f : 1.0f);
+    *dc = 0.0f;
+    const int tb = (int)((extra >> shb) & 1u) * 8;
+    const int shift_l = 2 * (ib32 & 3), shift_h = ib32 & 7;
+    const uint8_t *qs = wb + 14 + 32 * (ib32 >> 2) + 16 * lo;
+    const uint8_t *qh = wb + 78 + 16 * lo;
+    for (int j = 0; j < 16; j++) {
+        const int idx = (int)((qs[j] >> shift_l) & 3u)
+                      | (int)(((qh[j] >> shift_h) & 1u) << 2);
+        w[j] = (int8_t)iq3nl_values_dev[tb + idx];
+    }
+}
+
+
+/* IQ2_K (137, 76 B): d@0, extra u16@2, scales[8]@4 (signed 4-bit, -8
+ * offset), qs[64]@12 (4 codes/byte). Sub-block ib32 = g>>1, half lo = g&1:
+ * dl = d*((nibble)-8), LUT half = extra bit 2*ib32+lo (offset 0/4 into the
+ * 8-entry iq2nl table), shift = 2*(ib32&3), qs chunk = 32*(ib32>>2)+16*lo. */
+__device__ static inline void iqg_iq2_k(const uint8_t *wb, int g, int8_t *w, float *dl, float *dc)
+{
+    const float d = gpu_fp16_to_fp32((uint16_t)(wb[0] | ((uint16_t)wb[1] << 8)));
+    const int ib32 = g >> 1, lo = g & 1;
+    const uint16_t extra = (uint16_t)(wb[2] | ((uint16_t)wb[3] << 8));
+    const uint8_t slb = wb[4 + ib32];
+    *dl = d * (float)((int)((lo ? (slb >> 4) : slb) & 0xFu) - 8);
+    *dc = 0.0f;
+    const int tb = (int)((extra >> (2 * ib32 + lo)) & 1u) * 4;
+    const int shift = 2 * (ib32 & 3);
+    const uint8_t *qs = wb + 12 + 32 * (ib32 >> 2) + 16 * lo;
+    for (int j = 0; j < 16; j++)
+        w[j] = (int8_t)iq2nl_values_dev[tb + (int)((qs[j] >> shift) & 3u)];
+}
+
+
+/* IQ3_S (21, 110 B): d@0, qs[64]@2, qh[8]@66, signs[32]@74, scales[4]@106.
+ * Reference loop (dequantize_row_iq3_s): per pair p = 0..3 (64 values),
+ * half = 0 uses db1 = d*(1+2*(scales[p]&0xF)), qh byte qh[2p], signs bytes
+ * signs[4p..4p+3], qs bytes qs[16p..16p+7]; half = 1 uses db2 (high nibble),
+ * qh[2p+1], signs[4p+4..4p+7], qs[16p+8..16p+15]. Within the half, l = 0..3
+ * covers 8 values each: grid1 = qs[2l] | ((qhbyte << (8-2l)) & 256),
+ * grid2 = qs[2l+1] | ((qhbyte << (7-2l)) & 256), sign byte signs[4*half+l],
+ * value 8l+j (j<4) = grid1 byte j with sign bit j, value 8l+4+j = grid2
+ * byte j with sign bit j+4.
+ * Group g of 16: p = g>>2, half = (g>>1)&1, lp = 2*(g&1) + (k>>3). */
+__device__ static inline void iqg_iq3_s(const uint8_t *wb, int g, int8_t *w, float *dl, float *dc)
+{
+    const float d = gpu_fp16_to_fp32((uint16_t)(wb[0] | ((uint16_t)wb[1] << 8)));
+    const int p = g >> 2, half = (g >> 1) & 1;
+    const uint8_t slb = wb[106 + p];
+    *dl = d * (float)(1 + 2 * (int)((half ? (slb >> 4) : slb) & 0xFu));
+    *dc = 0.0f;
+    const uint8_t qhb = wb[66 + 2 * p + half];
+    const int qbase = 2 + 16 * p + 8 * half;
+    const int so = 74 + 8 * p + 4 * half;
+    for (int k = 0; k < 16; k++) {
+        /* l = 2*(g&1) + (k>>3): the group covers l and l+1 of its half;
+         * j = k&7: value 8l+j, j<4 from grid1 byte j (sign j), j>=4 from
+         * grid2 byte j-4 (sign j). */
+        const int l = 2 * (g & 1) + (k >> 3);
+        const int j = k & 7;
+        const uint32_t g1i = (uint32_t)wb[qbase + 2 * l]     | ((uint32_t)((qhb << (8 - 2 * l)) & 0x100u));
+        const uint32_t g2i = (uint32_t)wb[qbase + 2 * l + 1] | ((uint32_t)((qhb << (7 - 2 * l)) & 0x100u));
+        const uint8_t sg = wb[so + l];
+        const int t = j & 3;
+        const uint32_t gr = picolm_iq3s_grid_dev[(j < 4) ? g1i : g2i];
+        const uint8_t gb = (uint8_t)(gr >> (8 * t));
+        w[k] = (int8_t)(((sg >> j) & 1u) ? -(int)gb : (int)gb);
+    }
+}
+
+
+/* IQ2_XS (17, 74 B): d@0, qs[32] u16 codes @2, scales[8]@66.
+ * Group g: ib32 = g>>1; its 16 values span l = 2*(g&1) and 2*(g&1)+1
+ * (8 values each, same scale nibble lo = g&1). One u16 code per l. */
+__device__ static inline void iqg_iq2_xs(const uint8_t *wb, int g, int8_t *w, float *dl, float *dc)
+{
+    const float d = gpu_fp16_to_fp32((uint16_t)(wb[0] | ((uint16_t)wb[1] << 8)));
+    const int ib32 = g >> 1;
+    const uint8_t slb = wb[66 + ib32];
+    *dl = d * (0.5f + (float)((int)((g & 1) ? (slb >> 4) : slb) & 0xFu)) * 0.25f;
+    *dc = 0.0f;
+    const uint8_t *qs = wb + 2 + 8 * ib32 + 4 * (g & 1);
+    for (int k = 0; k < 16; k++) {
+        const int h = k >> 3, j = k & 7;
+        const int l = 2 * (g & 1) + h;
+        const uint16_t code = (uint16_t)(qs[2 * h] | ((uint16_t)qs[2 * h + 1] << 8));
+        const uint64_t gr = picolm_iq2xs_grid_dev[code & 511u];
+        const uint8_t signs = picolm_ksigns_iq2xs_dev[(code >> 9) & 127u];
+        const uint8_t gb = (uint8_t)(gr >> (8 * j));
+        w[k] = (int8_t)(((signs >> j) & 1u) ? -(int)gb : (int)gb);
+    }
+}
+
+
+/* IQ2_S (22, 82 B): d@0, qs[64]@2 (grid code bytes 2..33, sign bytes
+ * 34..65), qh[8]@66, scales[8]@74. Group g: ib32 = g>>1; its 16 values
+ * span l = 2*(g&1)+h (h = k>>3), 8 values each; lo = l>>1 = g&1 for both
+ * halves, so ONE scale nibble per group. Grid index 10-bit: code byte +
+ * 2 high bits from qh[ib32]; sign byte per l. */
+__device__ static inline void iqg_iq2_s(const uint8_t *wb, int g, int8_t *w, float *dl, float *dc)
+{
+    const float d = gpu_fp16_to_fp32((uint16_t)(wb[0] | ((uint16_t)wb[1] << 8)));
+    const int ib32 = g >> 1;
+    const uint8_t slb = wb[74 + ib32];
+    *dl = d * (0.5f + (float)((int)((g & 1) ? (slb >> 4) : slb) & 0xFu)) * 0.25f;
+    *dc = 0.0f;
+    const uint8_t qhb = wb[66 + ib32];
+    const uint8_t *qsb = wb + 2 + 4 * ib32;
+    const uint8_t *sgb = wb + 34 + 4 * ib32;
+    for (int k = 0; k < 16; k++) {
+        const int h = k >> 3, j = k & 7;
+        const int l = 2 * (g & 1) + h;
+        const int gidx = (int)qsb[l] | (((int)(qhb << (8 - 2 * l))) & 0x300);
+        const uint64_t gr = picolm_iq2s_grid_dev[gidx & 1023u];
+        const uint8_t sg = sgb[l];
+        const uint8_t gb = (uint8_t)(gr >> (8 * j));
+        w[k] = (int8_t)(((sg >> j) & 1u) ? -(int)gb : (int)gb);
+    }
+}
+
+
+/* IQ2_XXS (16, 66 B): d@0, qs[32] u16 codes @2. Per 32-value sub-block
+ * ib32 the reference memcpy's 8 bytes = 4 u16 codes code0..code3:
+ * scale = d*(0.5+(code3>>28))*0.25 (high nibble of code3); grid index =
+ * byte l of the aux32 low word (low/high byte of code0 for l=0/1, of
+ * code1 for l=2/3); signs = ksigns[(aux32b >> 7*l) & 127] over the high
+ * word (code2 | code3<<16). Group g spans l = 2*(g&1) + (k>>3). */
+__device__ static inline void iqg_iq2_xxs(const uint8_t *wb, int g, int8_t *w, float *dl, float *dc)
+{
+    const float d = gpu_fp16_to_fp32((uint16_t)(wb[0] | ((uint16_t)wb[1] << 8)));
+    const int ib32 = g >> 1;
+    const int base = 2 + 8 * ib32;
+    const uint16_t code0 = (uint16_t)(wb[base]     | ((uint16_t)wb[base + 1] << 8));
+    const uint16_t code1 = (uint16_t)(wb[base + 2] | ((uint16_t)wb[base + 3] << 8));
+    const uint32_t aux32b = (uint32_t)wb[base + 4] | ((uint32_t)wb[base + 5] << 8)
+                          | ((uint32_t)wb[base + 6] << 16) | ((uint32_t)wb[base + 7] << 24);
+    *dl = d * (0.5f + (float)(aux32b >> 28)) * 0.25f;
+    *dc = 0.0f;
+    for (int k = 0; k < 16; k++) {
+        const int l = 2 * (g & 1) + (k >> 3), j = k & 7;
+        const int gidx = (l < 2) ? ((l ? code0 >> 8 : code0) & 0xFF)
+                                 : ((l == 2 ? code1 : code1 >> 8) & 0xFF);
+        const uint8_t signs = picolm_ksigns_iq2xs_dev[(aux32b >> (7 * l)) & 127u];
+        const uint8_t gb = (uint8_t)(picolm_iq2xxs_grid_dev[gidx] >> (8 * j));
+        w[k] = (int8_t)(((signs >> j) & 1u) ? -(int)gb : (int)gb);
+    }
+}
+
+
+/* IQ1_S (19, 50 B): d@0, qs[32]@2, qh[8] u16@34. Per 32-value sub-block
+ * ib: qh16 = u16 at 34+2*ib; dl = d*(2*((qh16>>12)&7)+1); delta =
+ * qh16 & 0x8000 ? -0.125 : +0.125. Per l-group (8 values):
+ * gidx = qs[4*ib+l] | ((qh16 >> 3*l) & 7) << 8; grid bytes SIGNED.
+ * value = dl * (grid_byte + delta) -> dot = dl*dot(w,q8) + dl*delta*dot(1,q8).
+ * Group g: ib = g>>1, l = 2*(g&1) + (k>>3), j = k&7. */
+__device__ static inline void iqg_iq1_s(const uint8_t *wb, int g, int8_t *w, float *dl, float *dc)
+{
+    const float d = gpu_fp16_to_fp32((uint16_t)(wb[0] | ((uint16_t)wb[1] << 8)));
+    const int ib = g >> 1;
+    const uint16_t qh16 = (uint16_t)(wb[34 + 2 * ib] | ((uint16_t)wb[35 + 2 * ib] << 8));
+    *dl = d * (2.0f * (float)((qh16 >> 12) & 7u) + 1.0f);
+    *dc = *dl * ((qh16 & 0x8000u) ? -0.125f : 0.125f);
+    const uint8_t *qs = wb + 2 + 4 * ib;
+    for (int k = 0; k < 16; k++) {
+        const int l = 2 * (g & 1) + (k >> 3), j = k & 7;
+        const int gidx = (int)qs[l] | (((int)(qh16 >> (3 * l)) & 7u) << 8);
+        const uint64_t gr = picolm_iq1s_grid_dev[gidx & 2047u];
+        w[k] = (int8_t)(gr >> (8 * j));   /* signed byte: grid values are int8 */
+    }
+}
+
+
+/* ---- The unified kernel ----
+ *
+ * One output row per block, GEMV_WARPS warps, 16 threads per super-block
+ * (one 16-value group each, GEMVK_THREADS_PER_SB = 16), stride 8
+ * super-blocks per thread. Q8_K activations come from the shared
+ * picolm_quantize_q8_K scratch (xq = int8 qs, xd = per-super-block d).
+ * Per group: dequant to 16 int8 weights + scale, 4x DP4A against the
+ * activations, sumf += dl*acc (+ dc*ones for IQ1_S). The int8 dot is
+ * exact; the only fp32 rounding is the two multiplies per group and the
+ * cross-group accumulation, matching the IQ6_K GEMV's numerics shape. */
+#define IQG_THREADS_PER_SB 16
+
+template <int WTYPE>
+__global__ void
+picolm_iq_gemv(float *y, const int8_t *xq, const float *xd, const int16_t *xbsums,
+               const void *weights, int I, int O, int row_bytes, int y_stride) {
+    (void)xbsums; (void)y_stride;
+    const int lane = (int)(gpuThreadIdx_x & 31);
+    const int warp = (int)(gpuThreadIdx_x >> 5);
+    const int tid  = warp * 32 + lane;
+    const int o    = (int)gpuBlockIdx_x;
+    if (o >= O) return;
+
+    const int n_super = I / 256;
+    /* Block size is a per-type constant; the compiler folds the switch away
+     * (WTYPE is a template parameter). Sizes from gguf_block_size(). */
+    const int bsz = WTYPE == 139 ? 144 : WTYPE == 23 ? 136 : WTYPE == 18 ? 98
+                  : WTYPE == 138 ? 110 : WTYPE == 137 ? 76 : WTYPE == 21 ? 110
+                  : WTYPE == 17 ? 74 : WTYPE == 22 ? 82 : WTYPE == 16 ? 66
+                  : 50;  /* IQ1_S */
+    const uint8_t *wrow = (const uint8_t *)weights + (size_t)o * row_bytes;
+    const int sb0    = tid / IQG_THREADS_PER_SB;   /* 0..7 */
+    const int grp    = tid % IQG_THREADS_PER_SB;   /* 0..15 */
+    const int stride = (GEMV_WARPS * 32) / IQG_THREADS_PER_SB;
+    float sumf = 0.0f;
+    for (int sb = sb0; sb < n_super; sb += stride) {
+        const uint8_t *wb = wrow + (size_t)sb * bsz;
+        int8_t w[16];
+        float dl, dc = 0.0f;
+        const int8_t *q8 = xq + (size_t)sb * 256 + 16 * grp;
+        if (WTYPE == 139)      iqg_iq4_k(wb, grp, w, &dl, &dc);
+        else if (WTYPE == 23)  iqg_iq4_xs(wb, grp, w, &dl, &dc);
+        else if (WTYPE == 18)  iqg_iq3_xxs(wb, grp, w, &dl, &dc);
+        else if (WTYPE == 138) iqg_iq3_k(wb, grp, w, &dl, &dc);
+        else if (WTYPE == 137) iqg_iq2_k(wb, grp, w, &dl, &dc);
+        else if (WTYPE == 21)  iqg_iq3_s(wb, grp, w, &dl, &dc);
+        else if (WTYPE == 17)  iqg_iq2_xs(wb, grp, w, &dl, &dc);
+        else if (WTYPE == 22)  iqg_iq2_s(wb, grp, w, &dl, &dc);
+        else if (WTYPE == 16)  iqg_iq2_xxs(wb, grp, w, &dl, &dc);
+        else                   iqg_iq1_s(wb, grp, w, &dl, &dc);
+        /* 16 int8 weights x 16 int8 activations: 4x gpu_dot4_i8_packed.
+         * q8 is 16-byte aligned within the row buffer (sb*256 + 16*grp and
+         * gpuMalloc alignment); the w[16] array has constant indices after
+         * unroll, so it stays in registers. */
+        int a0 = *(const int *)(const void *)(q8 + 0);
+        int a1 = *(const int *)(const void *)(q8 + 4);
+        int a2 = *(const int *)(const void *)(q8 + 8);
+        int a3 = *(const int *)(const void *)(q8 + 12);
+        int wp[4];
+#pragma unroll
+        for (int p = 0; p < 4; p++) {
+            int v = 0;
+#pragma unroll
+            for (int b = 0; b < 4; b++)
+                v |= (int)(uint8_t)w[4 * p + b] << (8 * b);
+            wp[p] = v;
+        }
+        int acc = gpu_dot4_i8_packed(wp[0], a0, gpu_dot4_i8_packed(wp[1], a1, 0));
+        acc = gpu_dot4_i8_packed(wp[2], a2, gpu_dot4_i8_packed(wp[3], a3, acc));
+        if (WTYPE == 19) {
+            const int ones = gpu_dot4_i8_packed(0x01010101, a0, gpu_dot4_i8_packed(0x01010101, a1, gpu_dot4_i8_packed(0x01010101, a2, gpu_dot4_i8_packed(0x01010101, a3, 0))));
+            sumf += xd[sb] * (dl * (float)acc + dc * (float)ones);
+        } else {
+            sumf += xd[sb] * dl * (float)acc;
+        }
+    }
+    /* Cross-warp reduction: warps 1..N-1 stash per-warp partials in shared
+     * memory, warp 0 sums them and butterflies. Identical to iq6_K. */
+    __shared__ float red[GEMV_WARPS > 1 ? GEMV_WARPS - 1 : 1][32];
+    if (warp > 0) red[warp - 1][lane] = sumf;
+    gpuSyncthreads();
+    if (warp > 0) return;
+    for (int w2 = 0; w2 < GEMV_WARPS - 1; w2++) sumf += red[w2][lane];
+    for (int off = 16; off > 0; off >>= 1)
+        sumf += gpuShflXorSync(0xFFFFFFFFu, sumf, off);
+    if (lane == 0) y[o] = sumf;
+}
+
+/* Host-side launch: same shape selection as picolm_kquant_gemv_w_launch.
+ * WTYPE is the GGUF type id (139 IQ4_K, 23 IQ4_XS, 18 IQ3_XXS, 138 IQ3_K,
+ * 137 IQ2_K, 21 IQ3_S, 17 IQ2_XS, 22 IQ2_S, 16 IQ2_XXS, 19 IQ1_S). */
+int picolm_iq_gemv_launch(int which, gpuStream_t stream, float *y,
+                          const int8_t *xq, const float *xd, const void *weights,
+                          int I, int O, int row_bytes) {
+    dim3 grid((unsigned)O);
+#define IQG_GO(WT) picolm_iq_gemv<WT><<<grid, 32 * GEMV_WARPS, 0, stream>>>( \
+        y, xq, xd, NULL, weights, I, O, row_bytes, O)
+    switch (which) {
+    case 139: IQG_GO(139); break;
+    case 23:  IQG_GO(23);  break;
+    case 18:  IQG_GO(18);  break;
+    case 138: IQG_GO(138); break;
+    case 137: IQG_GO(137); break;
+    case 21:  IQG_GO(21);  break;
+    case 17:  IQG_GO(17);  break;
+    case 22:  IQG_GO(22);  break;
+    case 16:  IQG_GO(16);  break;
+    case 19:  IQG_GO(19);  break;
+    default: return 0;
+    }
+#undef IQG_GO
+    return 1;
+}
+
+/* ---- IQ4_NL GEMV (decode, S=1) ----
+ *
+ * IQ4_NL is the one IQ type whose activations are Q8_0 (32-value blocks,
+ * qtype_act_format() == ACT_FMT_Q8_0), so it cannot share the unified
+ * Q8_K-activation kernel above. Block = 18 bytes (fp16 d + 16 nibble
+ * bytes), LUT dequant to int8, DP4A against the Q8_0 activations.
+ *
+ * Thread mapping: 2 threads per 32-value block, 16 values (8 qs bytes,
+ * 4 DP4A) each. Blocks are 18 bytes (2-byte aligned only), so the weight
+ * bytes are read individually while the activations use the 2-byte-safe
+ * gemv_get_int_b2 uint16-pair loads (xq block bases are 16-byte aligned). */
+__global__ void
+picolm_iq4_nl_gemv(float *y, const int8_t *xq, const float *xd,
+                   const void *weights, int I, int O, int row_bytes, int y_stride) {
+    (void)y_stride;
+    const int lane = (int)(gpuThreadIdx_x & 31);
+    const int warp = (int)(gpuThreadIdx_x >> 5);
+    const int tid  = warp * 32 + lane;
+    const int o    = (int)gpuBlockIdx_x;
+    if (o >= O) return;
+    const int n_blocks = I / 32;
+    const uint8_t *wrow = (const uint8_t *)weights + (size_t)o * row_bytes;
+
+    /* 2 threads per 32-value block: half = tid & 1 selects the value half.
+ * Both halves read the SAME 16 qs bytes (values 0..15 are the low nibbles
+ * of qs[0..15], 16..31 the high nibbles of the same bytes); the activation
+ * half-vectors are disjoint (16 values each). Block index strides by
+ * GEMV_WARPS*32/2 = 64 blocks per iteration step. */
+    const int half = tid & 1;
+    const int kb0  = tid >> 1;
+    const int kstride = GEMV_WARPS * 32 / 2;
+    float sumf = 0.0f;
+    for (int kbx = kb0; kbx < n_blocks; kbx += kstride) {
+        const uint8_t *b = wrow + (size_t)kbx * 18;
+        const float wd = gpu_fp16_to_fp32((uint16_t)(b[0] | ((uint16_t)b[1] << 8)));
+        const float xdv = xd[kbx];
+        const uint8_t *qs = b + 2;
+        /* Both halves read the same 16 qs bytes: half 0 takes the low
+         * nibbles (values 0..15), half 1 the high nibbles (16..31). The
+         * activations split cleanly: xqp covers this half's 16 values. */
+        const int8_t *xqp = xq + (size_t)kbx * 32 + 16 * half;
+        int acc = 0;
+#pragma unroll
+        for (int p = 0; p < 4; p++) {
+            int8_t w4[4];
+#pragma unroll
+            for (int t = 0; t < 4; t++) {
+                const uint8_t byte = qs[4 * p + t];
+                const uint8_t q = half ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0xF);
+                w4[t] = (int8_t)kvalues_iq4nl_dev[q];
+            }
+            int wA;
+            memcpy(&wA, w4, 4);
+            acc = gpu_dot4_i8_packed(wA, gemv_get_int_b2(xqp, p), acc);
+        }
+        sumf += wd * xdv * (float)acc;
+    }
+
+    __shared__ float red[GEMV_WARPS > 1 ? GEMV_WARPS - 1 : 1][32];
+    if (warp > 0) red[warp - 1][lane] = sumf;
+    gpuSyncthreads();
+    if (warp > 0) return;
+    for (int w2 = 0; w2 < GEMV_WARPS - 1; w2++) sumf += red[w2][lane];
+    for (int off = 16; off > 0; off >>= 1)
+        sumf += gpuShflXorSync(0xFFFFFFFFu, sumf, off);
+    if (lane == 0) y[o] = sumf;
+}
+
+/* Host-side launch for the IQ4_NL GEMV. Returns 0 if the shape does not
+ * fit (caller falls back to picolm_quant_matmul). */
+int picolm_iq4nl_gemv_launch(gpuStream_t stream, float *y,
+                             const int8_t *xq, const float *xd, const void *weights,
+                             int I, int O, int row_bytes) {
+    if (I % 32 != 0 || O < 1) return 0;
+    dim3 grid((unsigned)O);
+    picolm_iq4_nl_gemv<<<grid, 32 * GEMV_WARPS, 0, stream>>>(
+        y, xq, xd, weights, I, O, row_bytes, O);
+    return 1;
+}
+
+
 /* lines 351-426 from backend_gpu_kernels.cuh */
 __global__ void
 picolm_q8_q8_matmul_tiled(float *y,

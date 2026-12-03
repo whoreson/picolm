@@ -78,6 +78,17 @@ static int picolm_gpu_no_gemv(void) {
     return cached;
 }
 
+/* PICOLM_IQ_GEMV: opt-in gate for the unified IQ GEMV (picolm_iq_gemv_launch,
+ * the ten Q8_K-activation IQ types) and the IQ4_NL GEMV (Q8_0 activations).
+ * Default OFF: those types keep the per-element picolm_quant_matmul fallback
+ * until the new kernels are validated on hardware. Set PICOLM_IQ_GEMV=1 to
+ * route decode (S==1) IQ matmuls through the DP4A GEMVs. */
+static int picolm_gpu_iq_gemv(void) {
+    static int cached = -1;
+    if (cached < 0) cached = picolm_gpu_env_flag("PICOLM_IQ_GEMV");
+    return cached;
+}
+
 /* K-quant (and IQ6_K) decode GEMV for this type, 0 if none. These kernels
  * are plain CUDA (DP4A), no IMMA needed. */
 static int kquant_which(gguf_type_t qt) {
@@ -88,6 +99,23 @@ static int kquant_which(gguf_type_t qt) {
     case GGUF_TYPE_Q5_K: return 5;
     case GGUF_TYPE_Q6_K: return 6;
     case GGUF_TYPE_IQ6_K: return 141;
+    /* IQ types with native GEMVs (picolm_iq_gemv_launch). Q8_K
+     * activations for all of them; IQ4_NL (20) is NOT in this set --
+     * its activation format is Q8_0, handled by iq4nl_gemv_dev. */
+    case GGUF_TYPE_IQ4_K: return 139;
+    case GGUF_TYPE_IQ4_XS: return 23;
+    case GGUF_TYPE_IQ3_XXS: return 18;
+    case GGUF_TYPE_IQ3_K: return 138;
+    case GGUF_TYPE_IQ2_K: return 137;
+    case GGUF_TYPE_IQ3_S: return 21;
+    case GGUF_TYPE_IQ2_XS: return 17;
+    case GGUF_TYPE_IQ2_S: return 22;
+    case GGUF_TYPE_IQ2_XXS: return 16;
+    case GGUF_TYPE_IQ1_S: return 19;
+    /* IQ4_NL joins the GEMV set too, but its activation format is Q8_0
+     * (32-value blocks), not Q8_K -- kquant_gemv_dev branches on it before
+     * the Q8_K quantize. */
+    case GGUF_TYPE_IQ4_NL: return 20;
     default: return 0;
     }
 }
@@ -1660,7 +1688,38 @@ iq6_k_hmma_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
 static int
 kquant_gemv_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
                 const float *x_dev, int I, int O, int ys, int x_stride,
-                int which /* 5 or 6 */) {
+                int which /* 2..6, 141, or the IQ ids 16..23 */) {
+    /* PICOLM_IQ_GEMV gate: the ten unified-IQ types and IQ4_NL are opt-in
+     * (PICOLM_IQ_GEMV=1). Until validated on hardware, the default declines
+     * here -- BEFORE the Q8_K/Q8_0 activation quantize -- and the caller
+     * falls back to the per-element picolm_quant_matmul path (which has all
+     * of these types). The K-quants (2..6, 141) are always on. */
+    if (which >= 16 && !picolm_gpu_iq_gemv()) return 0;
+    /* IQ4_NL (20): activations are Q8_0 (32-value blocks), not Q8_K --
+     * quantize with picolm_quantize_q8_0 and run the dedicated GEMV.
+     * Everything else below quantizes Q8_K (256-value super-blocks). */
+    if (which == 20) {
+        if (I % 32 != 0) return 0;
+        if (x_stride > 0 && x_stride != I) return 0;
+        const int n_blocks = I / 32;
+        if (!reserve_i8(&ctx->q8_xq, &ctx->q8_xq_cap, (size_t)I) ||
+            !reserve(&ctx->q8_xd, &ctx->q8_xd_cap, (size_t)n_blocks * sizeof(float)))
+            return 0;
+        if (getenv("PICOLM_GEMV_DBG"))
+            fprintf(stderr, "[GEMV] L=%d which=20 I=%d O=%d row_bytes=%d\n",
+                    picolm_gpu_dbg_layer, I, O, (int)t->row_bytes);
+        int _psn = picolm_gpu_prof_slot("gemv_iq4_NL");
+        picolm_gpu_prof_begin(ctx->device);
+        picolm_quantize_q8_0<<<dim3((unsigned)n_blocks, 1), 32, 32 * sizeof(float), ctx->stream>>>(
+            ctx->q8_xq, ctx->q8_xd, x_dev, I, 1);
+        if (!gpu_ok(gpuGetLastError(), "q8_0 quantize (iq4nl gemv)")) return 0;
+        if (!picolm_iq4nl_gemv_launch(ctx->stream, y_dev, ctx->q8_xq, ctx->q8_xd,
+                                      t->weights, I, O, (int)t->row_bytes))
+            return 0;
+        picolm_gpu_prof_end(_psn);
+        return gpu_ok(gpuGetLastError(), "iq4nl gemv (dev)");
+    }
+
     const int n_super = I / 256;
     if (n_super < 1 || I % 256 != 0) return 0;
     if (x_stride > 0 && x_stride != I) return 0;   /* GEMV assumes packed x */
@@ -1687,7 +1746,7 @@ kquant_gemv_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
     if (getenv("PICOLM_GEMV_DBG"))
         fprintf(stderr, "[GEMV] L=%d which=%d I=%d O=%d row_bytes=%d\n",
                 picolm_gpu_dbg_layer, which, I, O, (int)t->row_bytes);
-    int _ps = picolm_gpu_prof_slot(which == 141 ? "gemv_iq6_K" : which == 2 ? "gemv_q2_K" : which == 3 ? "gemv_q3_K" : which == 4 ? "gemv_q4_K" : which == 5 ? "gemv_q5_K" : "gemv_q6_K");
+    int _ps = picolm_gpu_prof_slot(which == 141 ? "gemv_iq6_K" : which == 2 ? "gemv_q2_K" : which == 3 ? "gemv_q3_K" : which == 4 ? "gemv_q4_K" : which == 5 ? "gemv_q5_K" : which == 139 ? "gemv_iq4_K" : which == 23 ? "gemv_iq4_XS" : which == 18 ? "gemv_iq3_XXS" : which == 138 ? "gemv_iq3_K" : which == 137 ? "gemv_iq2_K" : which == 21 ? "gemv_iq3_S" : which == 17 ? "gemv_iq2_XS" : which == 22 ? "gemv_iq2_S" : which == 16 ? "gemv_iq2_XXS" : which == 19 ? "gemv_iq1_S" : "gemv_q6_K");
     /* The begin must cover the activation quantize too: it is a real kernel on
      * this stream and, at one launch per matmul call, it is part of the cost
      * being attributed. This used to pass device 0 unconditionally as well,
@@ -1715,6 +1774,14 @@ kquant_gemv_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
         picolm_q3_K_gemv<<<grid, 32 * GEMV_WARPS, 0, ctx->stream>>>(
             y_dev, ctx->q8_xq, ctx->q8_xd, ctx->q8_k_bsums, t->weights,
             I, O, (int)t->row_bytes, ys);
+    } else if (which >= 16) {
+        /* Unified IQ GEMV: one templated kernel, per-type group dequant.
+         * which is the GGUF type id here (139/23/18/138/137/21/17/22/16/19);
+         * the K-quants (2..6) and IQ6_K (141) are handled above. */
+        gpu_dispatch_print("matmul_iq_gemv_dev");
+        if (!picolm_iq_gemv_launch(which, ctx->stream, y_dev, ctx->q8_xq, ctx->q8_xd,
+                                   t->weights, I, O, (int)t->row_bytes))
+            return 0;
     } else {
         gpu_dispatch_print(which == 4 ? "matmul_q4_gemv_dev" : which == 5 ? "matmul_q5_gemv_dev" : "matmul_q6_gemv_dev");
         picolm_kquant_gemv_w_launch(which, ctx->stream, y_dev, ctx->q8_xq, ctx->q8_xd,

@@ -125,6 +125,23 @@ int picolm_kquant_gemv_w_launch(int which, gpuStream_t stream, float *y,
                                 const int8_t *xq, const float *xd, const void *weights,
                                 int I, int O, int row_bytes);
 
+/* Unified IQ GEMV against Q8_K activations (decode, S=1): one templated
+ * kernel, per-type group dequant. which is the GGUF type id: 139 IQ4_K,
+ * 23 IQ4_XS, 18 IQ3_XXS, 138 IQ3_K, 137 IQ2_K, 21 IQ3_S, 17 IQ2_XS,
+ * 22 IQ2_S, 16 IQ2_XXS, 19 IQ1_S. Returns 0 for any other value.
+ * IQ4_NL (20) is NOT here: its activations are Q8_0, not Q8_K. */
+int picolm_iq_gemv_launch(int which, gpuStream_t stream, float *y,
+                          const int8_t *xq, const float *xd, const void *weights,
+                          int I, int O, int row_bytes);
+
+/* IQ4_NL GEMV (decode, S=1): the one IQ type with Q8_0 activations
+ * (qtype_act_format() == ACT_FMT_Q8_0), so it cannot share the unified
+ * Q8_K-activation kernel above. xq/xd are the picolm_quantize_q8_0
+ * scratch buffers (32-value blocks). Returns 0 if the shape does not fit. */
+int picolm_iq4nl_gemv_launch(gpuStream_t stream, float *y,
+                             const int8_t *xq, const float *xd, const void *weights,
+                             int I, int O, int row_bytes);
+
 /* Number of sequence positions per tile in the tiled Q8_0 matmul.
  * Shared memory usage (row_bytes, up to ~15KB for a 14336-wide FFN row)
  * doesn't depend on this constant -- positions are handled in an inner
