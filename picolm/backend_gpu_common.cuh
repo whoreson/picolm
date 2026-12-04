@@ -604,12 +604,15 @@ __device__ static inline int gpu_dp4a_fallback(const int8_t *a, const int8_t *b,
  * AMD note: __builtin_amdgcn_sdot4 is a compiler builtin, not inline asm for
  * a raw AMDGPU mnemonic. That matters -- hand-written asm for gfx-specific
  * instructions is what breaks when hipcc targets an unexpected arch. gfx906
- * (MI50) has SDOT natively; architectures without it take the scalar path.
+ * (MI50) has SDOT natively; architectures without it take the scalar path --
+ * EXCEPT gfx900/909/90c (GCN5 without V_DOT4) and RDNA1 (gfx1010/12/13),
+ * which get the GCN asm emulation below.
  *
  * NVIDIA note (measured, see picolm_q8_q8_matmul): __dp4a requires sm_61 and
  * is CORRECT on every newer part, but ptxas lowers it to scalar IMAD on
  * GB10/sm_121. So this is the right source formulation, not a guarantee of
  * 4x. PICOLM_NO_DP4A forces the scalar path for A/B measurement. */
+__device__ static inline int gpu_dot4_i8_packed(int a, int b, int acc);
 __device__ static inline int gpu_dot4_i8(const int8_t *a, const int8_t *b, int acc) {
 #if defined(PICOLM_NO_DP4A)
     return gpu_dp4a_fallback(a, b, acc);
@@ -623,6 +626,13 @@ __device__ static inline int gpu_dot4_i8(const int8_t *a, const int8_t *b, int a
     memcpy(&ai, a, 4);
     memcpy(&bi, b, 4);
     return __builtin_amdgcn_sdot4(ai, bi, acc, false);
+#elif defined(__gfx900__) || defined(__gfx909__) || defined(__gfx90c__) || \
+      defined(__gfx1010__) || defined(__gfx1012__) || defined(__gfx1013__)
+    /* GCN5/RDNA1 asm emulation -- see gpu_dot4_i8_packed. */
+    int ai, bi;
+    memcpy(&ai, a, 4);
+    memcpy(&bi, b, 4);
+    return gpu_dot4_i8_packed(ai, bi, acc);
 #else
     return gpu_dp4a_fallback(a, b, acc);
 #endif
@@ -656,6 +666,32 @@ __device__ static inline int gpu_dot4_i8_packed(int a, int b, int acc) {
     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
     defined(__gfx1103__) || defined(__gfx1200__) || defined(__gfx1201__)
     return __builtin_amdgcn_sdot4(a, b, acc, false);
+#elif defined(__gfx900__) || defined(__gfx909__) || defined(__gfx90c__) || \
+      defined(__gfx1010__) || defined(__gfx1012__) || defined(__gfx1013__)
+    /* GCN5 (Vega 10) and RDNA1: no V_DOT4_I32_I8 instruction. Emulate it
+     * with the GCN asm llama.cpp uses for the same arches (ggml-cuda/
+     * common.cuh ggml_cuda_dp4a): v_mul_i32_i24 with src_sel BYTE_0..3
+     * sign-extends the selected byte for free as part of the operand, and
+     * v_add3_u32 is a 3-input add. 7 VALU ops per 4-byte dot vs ~12+ from
+     * the scalar C fallback, where the compiler emits explicit byte
+     * extracts (s_bfe/shift+and) that the src selectors make unnecessary.
+     *
+     * Exactness: sext(byte) fits i24 by construction, |byte_a*byte_b| <=
+     * 128*128 = 16384 < 2^22, so each v_mul_i32_i24 product is exact; the
+     * two v_add3_u32 adds are plain i32 -- identical result to __dp4a. */
+    int tmp1, tmp2;
+    asm("\n \
+        v_mul_i32_i24 %1, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_0 src1_sel:BYTE_0 \n \
+        v_mul_i32_i24 %2, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:BYTE_1 \n \
+        v_add3_u32 %0, %1, %2, %0 \n \
+        v_mul_i32_i24 %1, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_2 src1_sel:BYTE_2 \n \
+        v_mul_i32_i24 %2, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_3 src1_sel:BYTE_3 \n \
+        v_add3_u32 %0, %1, %2, %0 \n \
+        "
+        : "+v"(acc), "=&v"(tmp1), "=&v"(tmp2)
+        : "v"(a), "v"(b)
+    );
+    return acc;
 #else
     const int8_t *a8 = (const int8_t *)&a;
     const int8_t *b8 = (const int8_t *)&b;
