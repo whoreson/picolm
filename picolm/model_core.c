@@ -1,5 +1,6 @@
 #include "model.h"
 #include "model_internal.h"
+#include "qprobe.h"
 #include "tensor.h"
 #include "quant.h"
 #include "steer.h"
@@ -2430,6 +2431,9 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                      * and emit garbage. Veto; weights stay uploaded for future
                      * kernel work. */
                     if (c->is_sensenova_loop) { eligible = 0; el_reason = 14; }
+                    /* Qwen4: HC mixers, QSA indexer and PLE have no GPU kernels, and the
+                     * GDN gated-norm kernel hard-codes silu (Qwen4 uses sigmoid). */
+                    if (c->is_qwen4) { eligible = 0; el_reason = 15; }
                     /* -ngl N < n_layers: GPU runs layers [0, N) resident for both prefill
                      * and decode; layers [N, n_layers) run on the CPU for decode. Their
                      * PREFILL is either streamed through the GPU (stream_active, decided
@@ -2802,6 +2806,8 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                                            "(no MLA/KDA/DSA/hyper-connection/nextn kernels)";
                         else if (el_reason == 14) reason = "SenseNova-Loop not implemented by the GPU decode pipeline "
                                                            "(no mHC routing / looped weight-reuse / sensenova_layer kernels)";
+                        else if (el_reason == 15) reason = "Qwen4 not implemented by the GPU decode pipeline "
+                                                           "(no hyper-connection / QSA indexer / PLE kernels, sigmoid GDN gate)";
                         else if (el_reason == 11) reason = "-ngl 0 needs weight streaming, which this backend/model does not provide "
                                                          "(use -ngl N>0, or leave -ngl unset)";
                         else if (el_reason >= 3) reason = "SSM config incompatible with GPU pipeline";
@@ -3875,6 +3881,10 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
     if (m->config.is_sensenova_loop) {
         return model_forward_sensenova(m, token, pos);
     }
+    /* Qwen4: hyper-connections + QSA sparse attention + PLE (CPU only) */
+    if (m->config.is_qwen4) {
+        return model_forward_qwen4(m, token, pos);
+    }
     /* Amazon Ergo: 64-layer MoE, fused QKV, Q/K RMSNorm, ReLU^2, ERGO_MIX */
     if (m->config.is_ergo) {
         extern float *model_forward_ergo(model_t *, int, int);
@@ -4603,6 +4613,7 @@ float *model_forward(model_t *m, int token, int pos) {
 
 void model_free(model_t *m) {
     ds2_free_mla();
+    qwen4_state_free(m);
 #ifdef PICOLM_GPU
     /* Free GPU weight tensors */
     if (m->gpu.output) { picolm_gpu_tensor_free(m->gpu.output); m->gpu.output = NULL; }
@@ -6184,6 +6195,24 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
         return model_forward(m, tokens[0], start_pos);
     }
 
+    /* Qwen4: per-token prefill (HC residual is hc-wide; batched path not
+     * implemented). The LM head is skipped for every token but the last. */
+    if (m->config.is_qwen4) {
+        g_is_prefill = 1;
+        /* Tell the dumper where "the last prompt token" is. Without this the
+         * sentinel in qprobe_picolm.c stays unresolved and the first forward
+         * call (pos start_pos) is captured instead -- which is pos 0, not the
+         * last prompt token the reference reports. */
+        if (n_tokens > 0) qprobe_set_last_pos(start_pos + n_tokens - 1);
+        for (int i = 0; i < n_tokens; i++) {
+            if (interrupt && *interrupt) break;
+            m->state.q4.skip_logits = (i + 1 < n_tokens);
+            (void)model_forward(m, tokens[i], start_pos + i);
+        }
+        m->state.q4.skip_logits = 0;
+        g_is_prefill = 0;
+        return m->state.logits;
+    }
     /* TODO: Gemma-3n batched prefill not yet implemented -- falls back to per-token forward */
     if (m->config.is_gemma3n) {
         g_is_prefill = 1;

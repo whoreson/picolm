@@ -25,28 +25,43 @@ int model_has_recurrent_state(const model_t *m) {
 
 size_t model_recurrent_state_size(const model_t *m) {
     const model_config_t *c = &m->config;
-    if (c->has_ssm) return model_ssm_snapshot_size(m);
+    if (c->has_ssm) return model_ssm_snapshot_size(m) + (c->is_qwen4 ? qwen4_extra_state_size(m) : 0);
     if (c->is_glm5)  return model_glm5_kda_state_size(m);
     return 0;
 }
 
 size_t model_recurrent_state_save(const model_t *m, uint8_t *buf, size_t buf_size) {
     const model_config_t *c = &m->config;
-    if (c->has_ssm) return model_ssm_state_save(m, buf, buf_size);
+    if (c->has_ssm) {
+        size_t n = model_ssm_state_save(m, buf, buf_size);
+        /* Qwen4: PLE conv history rides behind the GDN blob. */
+        if (c->is_qwen4 && n > 0 && n <= buf_size)
+            n += qwen4_extra_state_save(m, buf + n, buf_size - n);
+        return n;
+    }
     if (c->is_glm5)  return model_glm5_kda_state_save(m, buf, buf_size);
     return 0;
 }
 
 size_t model_recurrent_state_restore(model_t *m, const uint8_t *buf, size_t buf_size) {
     const model_config_t *c = &m->config;
-    if (c->has_ssm) return model_ssm_state_restore(m, buf, buf_size);
+    if (c->has_ssm) {
+        size_t n = model_ssm_state_restore(m, buf, buf_size);
+        if (c->is_qwen4 && n > 0 && n <= buf_size)
+            n += qwen4_extra_state_restore(m, buf + n, buf_size - n);
+        return n;
+    }
     if (c->is_glm5)  return model_glm5_kda_state_restore(m, buf, buf_size);
     return 0;
 }
 
 void model_recurrent_state_reset(model_t *m) {
     const model_config_t *c = &m->config;
-    if (c->has_ssm) { model_ssm_state_reset(m); return; }
+    if (c->has_ssm) {
+        model_ssm_state_reset(m);
+        if (c->is_qwen4) qwen4_extra_state_reset(m);
+        return;
+    }
     if (c->is_glm5) {
         /* Zero every KDA buffer. Equivalent to restoring a zeroed snapshot,
          * but without allocating one. */

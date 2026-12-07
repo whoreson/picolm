@@ -35,6 +35,7 @@ typedef struct {
     int bos_id;
     int eos_id;
     int pretok_type; /* QWEN_PRETOK_DEFAULT / _TEKKEN / _GLM4 */
+    int ignore_merges; /* Qwen4: if the whole pretoken is a vocab entry, emit it directly */
 } qwen_enc_t;
 
 /* Check if a model should use the Qwen tokenizer */

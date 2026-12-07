@@ -2304,7 +2304,10 @@ void ssm_forward(model_t *m, run_state_t *s, float *x, float *residual,
     float *tmp = s->ssm_tmp;
 
     /* 1. RMSNorm (attn_norm) */
-    rmsnorm(s->xb, x, s->attn_norm_w[il], dim, eps);
+    /* Qwen4: the hyper-connection mixer already produced the (normalised)
+     * sublayer input; there is no attn_norm tensor. */
+    if (s->ssm_no_input_norm) memcpy(s->xb, x, (size_t)dim * sizeof(float));
+    else rmsnorm(s->xb, x, s->attn_norm_w[il], dim, eps);
 #ifdef DEBUG_SSM
     if (il == 0 && pos == 0) dbg_vec("xb[:8]", s->xb, 8, 8);
 #endif
@@ -2694,7 +2697,7 @@ void ssm_forward(model_t *m, run_state_t *s, float *x, float *residual,
         /* Try GPU gated norm if GPU is active.
          * Note: we pass head_map=NULL so the kernel writes in sequential order.
          * The GGUF v-head remap (do_remap) is handled separately in step 19. */
-        if (gpu_lw && m->gpu.active && m->gpu.kv_active) {
+        if (gpu_lw && m->gpu.active && m->gpu.kv_active && !s->ssm_gate_sigmoid) {
             if (picolm_gpu_ssm_gated_norm(final_output, ssm_output, s->xb2,
                                            norm_w, NULL, head_v_dim, n_v_heads, eps,
                                            m->gpu.device)) {
@@ -2714,7 +2717,9 @@ void ssm_forward(model_t *m, run_state_t *s, float *x, float *residual,
                 for (int d = 0; d < head_v_dim; d++) {
                     float v = ssm_output[d * n_v_heads + h];
                     float zv = s->xb2[h * head_v_dim + d];
-                    float silu_z = zv * (1.0f / (1.0f + expf(-zv)));
+                    /* Qwen3.5: silu(z).  Qwen4: sigmoid(z). */
+                    float sg = 1.0f / (1.0f + expf(-zv));
+                    float silu_z = s->ssm_gate_sigmoid ? sg : zv * sg;
                     final_output[h * head_v_dim + d] = v * nrm * norm_w[d] * silu_z;
                 }
             }

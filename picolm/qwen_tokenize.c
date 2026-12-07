@@ -742,6 +742,13 @@ static int bpe_piece(qwen_enc_t *enc, const char *s, int n, int *out, int cap) {
         ns++;
     }
 
+    /* ignore_merges (Qwen4): a pretoken that is itself a vocab entry is emitted
+     * as one token without running the merge loop. */
+    if (enc->ignore_merges && ns == n && n > 0 && w < (int)sizeof(buf)) {
+        int whole = tok_lookup(enc->vocab, enc->vocab_len, enc->tok_tab, enc->vocab_size, buf, w);
+        if (whole >= 0 && cap > 0) { out[0] = whole; return 1; }
+    }
+
     for (;;) {
         int best = -1, bi = -1;
         for (int i = 0; i + 1 < ns; i++) {
@@ -804,6 +811,7 @@ int qwen_tokenize_init(qwen_enc_t *enc, const model_t *m) {
                      : m->config.is_deepseek2 ? QWEN_PRETOK_DEEPSEEK3
                      : m->config.is_ergo ? QWEN_PRETOK_ERGO
                      : QWEN_PRETOK_DEFAULT;
+    enc->ignore_merges = m->config.tok_ignore_merges;
     /* granite-docling (and all families): type-3+4 tokens are whole tokens
      * in EVERY mode -- verified against llama.cpp b12300, whose /tokenize
      * endpoint maps im_start/im_end and the think/tool tags to single IDs

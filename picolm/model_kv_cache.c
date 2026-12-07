@@ -170,7 +170,8 @@ int kvcache_save_ex(const model_t *m, const char *path, int n_pos, const int *to
     uint8_t *buf = alloca(buf_size);
     size_t buf_off = 0;
 
-    size_t ssm_sz = model_ssm_snapshot_size(m);
+    /* Qwen4: the PLE conv history is appended behind the GDN state blob. */
+    size_t ssm_sz = model_ssm_snapshot_size(m) + (c->is_qwen4 ? qwen4_extra_state_size(m) : 0);
     size_t glm5_sz = model_glm5_snapshot_size(m, n_pos);
     /* Version 6: split glm5_sz into lo/hi uint32_t pair to handle models
      * where the GLM-5 state exceeds 4 GB (e.g. GLM-5 with 193K context
@@ -302,6 +303,24 @@ int kvcache_save_ex(const model_t *m, const char *path, int n_pos, const int *to
                 buf_off += chunk;
                 src += chunk;
                 sz -= chunk;
+            }
+        }
+        /* Qwen4: PLE conv history */
+        if (c->is_qwen4) {
+            size_t xsz = qwen4_extra_state_size(m);
+            if (xsz > 0) {
+                uint8_t *xbuf = (uint8_t *)malloc(xsz);
+                if (!xbuf) return -1;
+                qwen4_extra_state_save(m, xbuf, xsz);
+                const uint8_t *src = xbuf;
+                size_t rem = xsz;
+                while (rem > 0) {
+                    size_t chunk = rem < buf_size ? rem : buf_size;
+                    if (buf_off + chunk > buf_size) { if (_kv_flush(fd, buf, &buf_off)) { free(xbuf); return -1; } }
+                    memcpy(buf + buf_off, src, chunk);
+                    buf_off += chunk; src += chunk; rem -= chunk;
+                }
+                free(xbuf);
             }
         }
     }
@@ -606,6 +625,25 @@ int kvcache_load(model_t *m, const char *path, int **tokens_out) {
                 bytes_left -= copy;
             }
         }
+        /* Qwen4: PLE conv history (appended behind the GDN blob) */
+        if (c->is_qwen4) {
+            size_t xsz = qwen4_extra_state_size(m);
+            if (xsz > 0 && bytes_left >= xsz) {
+                uint8_t *xbuf = (uint8_t *)malloc(xsz);
+                if (!xbuf) { free(*tokens_out); *tokens_out = NULL; _kv_close(fd); return 0; }
+                size_t remain = xsz; uint8_t *dst = xbuf;
+                while (remain > 0) {
+                    size_t need = remain < buf_size ? remain : buf_size;
+                    if (_kv_ensure(fd, buf, buf_size, need, &buf_avail, &buf_pos, &file_offset)) {
+                        free(xbuf); free(*tokens_out); *tokens_out = NULL; _kv_close(fd); return 0;
+                    }
+                    memcpy(dst, buf + buf_pos, need);
+                    dst += need; buf_pos += need; remain -= need; bytes_left -= need;
+                }
+                qwen4_extra_state_restore(m, xbuf, xsz);
+                free(xbuf);
+            }
+        }
     }
 
     /* GLM-5 state blob (v5/v6): MLA latent caches + KDA states. Same layout as
@@ -672,6 +710,8 @@ int kvcache_load(model_t *m, const char *path, int **tokens_out) {
         }
     }
     fprintf(stderr, "\n");
+    /* Qwen4: PLE hashes the preceding tokens; repopulate the positional token log. */
+    if (m->config.is_qwen4 && *tokens_out) qwen4_set_token_log(m, (const int *)*tokens_out, n_pos);
     return n_pos;
 }
 

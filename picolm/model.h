@@ -245,6 +245,30 @@ typedef struct {
      * Detected from the llama.cpp-only metadata keys (ergo.expert_weights_norm
      * or ergo.expert_gating_func); ds4 GGUFs omit both. */
     int ergo_prebaked_gates;
+
+    /* ---- Qwen4 (GGUF arch "qwen4exp"; llama.cpp src/models/qwen4exp.cpp) ----
+     * Qwen3.5-style GDN/attention hybrid with hyper-connections instead of
+     * layer norms, QSA sparse attention, and one PLE n-gram hash layer. */
+    int is_qwen4;
+    int q4_hc;                  /* hyper_connection.count (>1) */
+    int q4_hc_lr;               /* hyper_connection.low_rank */
+    int q4_idx_nh;              /* attention.indexer.head_count */
+    int q4_idx_dim;             /* attention.indexer.key_length */
+    int q4_idx_topk;            /* attention.indexer.top_k (token budget) */
+    int q4_kpool;               /* QSA pool size (0 = no QSA anywhere) */
+    uint32_t q4_ratio[MAX_LAYERS]; /* attention.compress_ratios per layer */
+    int q4_n_ratio;             /* entries parsed */
+    int tok_ignore_merges;      /* tokenizer.ggml.pre == "qwen4": a whole pretoken that is a vocab entry skips BPE merges */
+    float q4_moe_scale;         /* expert_weights_scale (0 = unset) */
+    /* PLE n-gram hash embedding (single layer) */
+    int q4_ple_layer;           /* layer index, -1 = none */
+    int q4_ple_ngram, q4_ple_per, q4_ple_kconv;
+    int q4_ple_eos, q4_ple_img;
+    int q4_ple_nheads, q4_ple_hdim;
+    uint64_t q4_ple_mult[8];
+    uint64_t q4_ple_off[64];
+    uint64_t q4_ple_vocab[64];
+    int q4_ple_n_mult, q4_ple_n_off, q4_ple_n_vocab;
 } model_config_t;
 
 /* ---- GPU-resident weight handles (compiled in only with PICOLM_GPU) ---- */
@@ -662,6 +686,80 @@ typedef struct {
     float  kq_scale;             /* mscale^2 / sqrt(key_length) */
 } ds2_state_t;
 
+/* ---- Qwen4 per-layer extension weights (NULL array when not qwen4) ---- */
+typedef struct {
+    /* hyper-connection mixers. The down and inject tensors are row-split views of the
+     * merged [HD, lr+hc] "down_inject" tensor when that is what the file has. */
+    const void *hc_attn_norm;  gguf_type_t type_hc_attn_norm;   /* [hc][D] */
+    const void *hc_attn_up;    gguf_type_t type_hc_attn_up;     /* [lr -> HD] */
+    const void *hc_attn_down;  gguf_type_t type_hc_attn_down;   /* [HD -> lr] */
+    const void *hc_attn_inject;gguf_type_t type_hc_attn_inject; /* [HD -> hc] */
+    const void *hc_attn_down_inject; gguf_type_t type_hc_attn_down_inject;
+    const void *hc_ffn_norm;   gguf_type_t type_hc_ffn_norm;
+    const void *hc_ffn_up;     gguf_type_t type_hc_ffn_up;
+    const void *hc_ffn_down;   gguf_type_t type_hc_ffn_down;
+    const void *hc_ffn_inject; gguf_type_t type_hc_ffn_inject;
+    const void *hc_ffn_down_inject; gguf_type_t type_hc_ffn_down_inject;
+    /* QSA indexer */
+    const void *idx_q_proj;    gguf_type_t type_idx_q_proj;     /* [D -> nh*dim] */
+    const void *idx_k_proj;    gguf_type_t type_idx_k_proj;     /* [D -> dim] */
+    const void *idx_q_norm;    gguf_type_t type_idx_q_norm;     /* [dim] */
+    const void *idx_k_norm;    gguf_type_t type_idx_k_norm;     /* [dim] */
+    /* PLE (only on c->q4_ple_layer) */
+    const void *ple_key;       gguf_type_t type_ple_key;        /* [D -> HD] */
+    const void *ple_value;     gguf_type_t type_ple_value;      /* [D -> D] */
+    const void *ple_norm_key;  gguf_type_t type_ple_norm_key;
+    const void *ple_norm_query;gguf_type_t type_ple_norm_query;
+    const void *ple_norm_conv; gguf_type_t type_ple_norm_conv;
+    const void *ple_conv1d;    gguf_type_t type_ple_conv1d;     /* [K][HD] */
+} qwen4_layer_weights_t;
+
+typedef struct {
+    const void *hc_head_norm;  gguf_type_t type_hc_head_norm;
+    const void *hc_head_down;  gguf_type_t type_hc_head_down;
+    const void *hc_head_up;    gguf_type_t type_hc_head_up;
+    const void *ple_table;     gguf_type_t type_ple_table;      /* mmap, never copied */
+    uint64_t    ple_table_rows;
+    float       ple_scale;     /* per_layer_token_embd.scale, 1.0 if absent */
+} qwen4_global_weights_t;
+
+/* ---- Qwen4 runtime state (allocated lazily by qwen4_state_ensure) ---- */
+typedef struct {
+    int    ready;
+    int    skip_logits;  /* set by the per-token prefill loop: skip the LM head */
+    /* decode scratch */
+    float *res;       /* [hc][D] wide residual */
+    float *xn, *g;    /* [HD] */
+    float *lo;        /* [lr + hc] */
+    float *mixed;     /* [D] */
+    float *blk;       /* [D] block output */
+    float *inj;       /* [hc] */
+    float *qfull, *gate, *kk, *vv, *aout; /* attention scratch */
+    float *ffn_a, *ffn_b;  /* dense FFN scratch [n_ffn] */
+    /* dequantised small weights, one malloc each (NULL when absent) */
+    float **w_attn_norm, **w_ffn_norm;  /* [n_layers] -> [hc*D] */
+    float  *w_head_norm;                /* [hc*D] */
+    float **w_idx_qn, **w_idx_kn;       /* [n_layers] -> [idx_dim] */
+    float  *w_ple_nk, *w_ple_nq, *w_ple_nc, *w_ple_conv;
+    /* QSA: raw index keys [n_layers][max_seq][idx_dim], pooled keys
+     * [n_layers][n_pool_max][idx_dim] (only QSA layers get storage) */
+    float **idx_raw, **idx_pool;
+    int    n_pool_max;
+    float *idx_q;     /* [nh*dim] */
+    float *idx_kt;    /* [dim] */
+    float *idx_score; /* [n_pool_max] */
+    int   *idx_order; /* [n_pool_max] */
+    int   *sel_cells; /* [top_k + kpool] */
+    float *att_sc;    /* [top_k + kpool] scores for sparse attention */
+    float *kdeq;      /* [head_dim] */
+    /* PLE */
+    int32_t *tok_log; /* [max_seq] token id per position (positional) */
+    float   *ple_emb, *ple_key_v, *ple_val_v, *ple_nrm, *ple_hist;
+    int      ple_hist_cols;  /* (K-1)*ngram */
+    int      ple_hist_valid; /* columns written so far, capped at ple_hist_cols */
+    uint8_t *ple_scratch;    /* dequant row scratch */
+} qwen4_state_t;
+
 typedef struct {
     const void *token_embd;
     gguf_type_t type_token_embd;
@@ -686,6 +784,9 @@ typedef struct {
     /* GLM-5 per-layer weights, parallel to layers[] (NULL when not glm5) */
     glm5_layer_weights_t *glm5;   /* [MAX_LAYERS] */
     glm5_global_weights_t glm5g;
+    /* Qwen4 per-layer / global extension weights (NULL / zero when not qwen4) */
+    qwen4_layer_weights_t *q4;    /* [MAX_LAYERS] */
+    qwen4_global_weights_t q4g;
 } model_weights_t;
 
 /* KV cache quantization type */
@@ -762,6 +863,8 @@ typedef struct {
     float *mhc_str_b;                  /* [n_embd] second mHC stream */
     float *mhc_packed;                 /* [2*n_embd + 8] router output scratch */
     int mhc_sublayer_only;             /* SenseNova mHC: ssm_forward stops after the SSM out-proj; caller merges + FFNs */
+    int ssm_no_input_norm;             /* Qwen4: input already normalised by the HC mixer; skip attn_norm */
+    int ssm_gate_sigmoid;              /* Qwen4: gated-norm uses sigmoid(z) instead of silu(z) */
     float *ssm_norm_w[MAX_LAYERS];     /* [head_v_dim] F32 */
     float *ssm_dt_w[MAX_LAYERS];       /* [dt_rank] F32 */
     float *ssm_a_w[MAX_LAYERS];        /* [dt_rank] F32 */
@@ -894,6 +997,8 @@ typedef struct {
     glm5_state_t glm5;
     /* DeepSeek V3 MLA latent cache + scratch */
     ds2_state_t ds2;
+    /* Qwen4 (hyper-connections / QSA / PLE) */
+    qwen4_state_t q4;
 } run_state_t;
 
 /* ---- Split GGUF mmap entries ---- */
@@ -1094,6 +1199,19 @@ float *model_forward_gpu(model_t *m, int token, int pos);
 float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, int start_pos, volatile int *interrupt);
 void picolm_ssm_state_sync_to_device(model_t *m, int device);
 void picolm_ssm_state_sync_to_host(model_t *m, int device);
+
+/* ---- Qwen4 (qwen4exp) ---- */
+float *model_forward_qwen4(model_t *m, int token, int pos);
+int    qwen4_validate_config(const model_config_t *c, char *err, size_t errlen);
+void   qwen4_state_free(model_t *m);
+/* Positional token log used by PLE hashing (rewind-safe). Call after loading a
+ * KV cache that carries tokens so predecessors of the next token are known. */
+void   qwen4_set_token_log(model_t *m, const int *tokens, int n);
+/* PLE conv history: extra recurrent state beyond the GDN state. */
+size_t qwen4_extra_state_size(const model_t *m);
+size_t qwen4_extra_state_save(const model_t *m, uint8_t *buf, size_t buf_size);
+size_t qwen4_extra_state_restore(model_t *m, const uint8_t *buf, size_t buf_size);
+void   qwen4_extra_state_reset(model_t *m);
 
 /* Free all resources. */
 void model_free(model_t *m);

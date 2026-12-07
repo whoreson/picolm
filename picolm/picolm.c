@@ -7,6 +7,7 @@
 #include "gbnf.h"
 #include "qwen_tokenize.h"
 #include "picolm_server.h"
+#include "qprobe.h"
 #ifdef PICOLM_VIZ
 #include "viz.h"
 #endif
@@ -2635,6 +2636,15 @@ int main(int argc, char **argv) {
     for (int i = 0; i < n_prompt; i++) fprintf(stderr, " %d", prompt_tokens[i]);
     fprintf(stderr, "\n");
     fflush(stderr);
+
+    /* qprobe: hand the prompt ids to the dumper. This is what lets the
+     * "-1 means the last prompt token" default resolve IN THIS PROCESS: the
+     * reference implementation always reports its last prompt token, and a
+     * separate subprocess guessing the position for us produced diffs of
+     * pos-0 against pos-N. Also emits @meta tokens so the comparator can
+     * refuse dumps whose tokenization differs. */
+    qprobe_prompt_tokens(prompt_tokens, n_prompt);
+    qprobe_set_last_pos(n_prompt - 1);
 
     /* Exit here for tokenization benchmarking */
     if (getenv("PICOLM_EXIT_AFTER_TOKENIZE")) {

@@ -243,6 +243,9 @@ void moe_forward(model_t *m, run_state_t *s, const float *x, float *residual,
         for (int i = 0; i < n_used; i++) wsum += weights[i];
         float inv_wsum = (wsum > 0.0f) ? 1.0f / wsum : 0.0f;
         for (int i = 0; i < n_used; i++) weights[i] *= inv_wsum;
+        /* Qwen4: routed-expert weight scale (applied after renormalisation) */
+        if (c->is_qwen4 && c->q4_moe_scale != 0.0f && c->q4_moe_scale != 1.0f)
+            for (int i = 0; i < n_used; i++) weights[i] *= c->q4_moe_scale;
     }
 
     /* 5. Pre-quantize input x to Q8_0 ONCE (Phase A + D).

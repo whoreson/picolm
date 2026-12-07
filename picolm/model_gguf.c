@@ -112,7 +112,7 @@ static int key_has_suffix(gguf_str_t s, const char *suffix) {
  * full_attention_interval) are matched separately on the raw key.
  * Returns a pointer to a static buffer when rewriting, else original. */
 static char arch_keybuf[256];
-static gguf_str_t arch_normalize_key(gguf_str_t key, int is_glm5, int is_sensenova) {
+static gguf_str_t arch_normalize_key(gguf_str_t key, int is_glm5, int is_sensenova, int is_qwen4) {
     if (is_glm5 && key.len >= 10 && memcmp(key.str, "glm5-next.", 10) == 0) {
         size_t rest = key.len - 9; /* "glm5-next." -> "glm5next." loses 1 char */
         if (rest < sizeof(arch_keybuf) - 1) {
@@ -133,7 +133,45 @@ static gguf_str_t arch_normalize_key(gguf_str_t key, int is_glm5, int is_senseno
             return out;
         }
     }
+    /* Qwen4 ("qwen4exp."): shares the Qwen3.5 hybrid key set. expert_* keys
+     * map to the "qwen35moe." spelling the MoE matchers already use; every
+     * other key maps to "qwen35.". Qwen4-only keys (hyper_connection.low_rank,
+     * attention.indexer.*, attention.compress_ratios, ple.*) are matched on
+     * the rewritten "qwen35." spelling further down. */
+    if (is_qwen4 && key.len >= 9 && memcmp(key.str, "qwen4exp.", 9) == 0) {
+        size_t rest = key.len - 9;
+        int moe = rest >= 7 && memcmp(key.str + 9, "expert_", 7) == 0;
+        const char *pfx = moe ? "qwen35moe." : "qwen35.";
+        size_t pl = moe ? 10 : 7;
+        if (rest < sizeof(arch_keybuf) - 16) {
+            memcpy(arch_keybuf, pfx, pl);
+            memcpy(arch_keybuf + pl, key.str + 9, rest);
+            arch_keybuf[pl + rest] = 0;
+            gguf_str_t out; out.str = arch_keybuf; out.len = pl + rest;
+            return out;
+        }
+    }
     return key;
+}
+static uint64_t skip_meta_value(reader_t *r, uint32_t vtype, int *is_numeric);
+/* Read a numeric GGUF array into out[0..max) (u64). *n_total gets the real
+ * element count. Used for the Qwen4 PLE / compress_ratios arrays. */
+static void q4_read_u64_array(reader_t *r, uint32_t vtype, uint64_t *out, int max,
+                              int *n_total) {
+    int dummy;
+    if (vtype != GGUF_META_ARRAY) {
+        uint64_t v = skip_meta_value(r, vtype, &dummy);
+        if (max > 0) out[0] = v;
+        *n_total = 1;
+        return;
+    }
+    uint32_t et = read_u32(r);
+    uint64_t n = read_u64(r);
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t v = skip_meta_value(r, et, &dummy);
+        if (i < (uint64_t)max) out[i] = v;
+    }
+    *n_total = (int)n;
 }
 /* Forward declarations */
 static uint64_t skip_meta_value(reader_t *r, uint32_t vtype, int *is_numeric);
@@ -1342,6 +1380,7 @@ int parse_gguf(model_t *m, int max_seq_len) {
     cfg->n_layer_kv_from_start = -1;
     cfg->f_final_logit_softcapping = 0.0f;
     cfg->laurel_rank = 0;
+    cfg->q4_ple_layer = -1;
     m->tok_bos_id = 1;
     m->tok_eos_id = 2;
     m->tok_add_bos = 1;
@@ -1354,7 +1393,7 @@ int parse_gguf(model_t *m, int max_seq_len) {
         /* Canonicalise "glm5-next." prefix to "glm5next." so the str_eq
          * chains below only need one spelling. No-op for other arches and
          * for the already-canonical "glm5next." spelling. */
-        key = arch_normalize_key(key, cfg->is_glm5, cfg->is_sensenova_loop);
+        key = arch_normalize_key(key, cfg->is_glm5, cfg->is_sensenova_loop, cfg->is_qwen4);
 
         if (str_eq(key, "general.architecture")) {
             int dummy;
@@ -1413,6 +1452,16 @@ int parse_gguf(model_t *m, int max_seq_len) {
                     /* Same post-norm, fused Q|gate, GDN hybrid family as
                      * qwen35: qwen35 BPE tokenizer, NEOX half-split rope,
                      * GDN linear-attention layers. */
+                    cfg->is_qwen = 1;
+                    cfg->has_ssm = 1;
+                }
+                /* Qwen4 (llama.cpp LLM_ARCH_QWEN4EXP): GDN/attention hybrid with
+                 * hyper-connections, QSA sparse attention and PLE. Same BPE
+                 * family, NEOX-style rope and fused Q|gate attention as qwen35. */
+                if ((arch.len == 8 && memcmp(arch.str, "qwen4exp", 8) == 0) ||
+                    (arch.len == 5 && memcmp(arch.str, "qwen4", 5) == 0) ||
+                    (arch.len == 8 && memcmp(arch.str, "qwen4moe", 8) == 0)) {
+                    cfg->is_qwen4 = 1;
                     cfg->is_qwen = 1;
                     cfg->has_ssm = 1;
                 }
@@ -1753,6 +1802,57 @@ int parse_gguf(model_t *m, int max_seq_len) {
             /* Fallback GDN/attention period when recurrent_layers is absent:
              * layer i is GDN iff (i+1) % interval != 0. */
             int dummy; cfg->full_attention_interval = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_qwen4 && str_eq(key, "qwen35.hyper_connection.low_rank")) {
+            int dummy; cfg->q4_hc_lr = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_qwen4 && str_eq(key, "qwen35.attention.indexer.head_count")) {
+            int dummy; cfg->q4_idx_nh = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_qwen4 && str_eq(key, "qwen35.attention.indexer.key_length")) {
+            int dummy; cfg->q4_idx_dim = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_qwen4 && str_eq(key, "qwen35.attention.indexer.top_k")) {
+            int dummy; cfg->q4_idx_topk = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_qwen4 && str_eq(key, "qwen35.attention.compress_ratios")) {
+            uint64_t tmp[MAX_LAYERS]; int n = 0;
+            q4_read_u64_array(&r, vtype, tmp, MAX_LAYERS, &n);
+            cfg->q4_n_ratio = n > MAX_LAYERS ? MAX_LAYERS : n;
+            for (int i = 0; i < cfg->q4_n_ratio; i++) cfg->q4_ratio[i] = (uint32_t)tmp[i];
+        } else if (cfg->is_qwen4 && str_eq(key, "qwen35.ple.layers")) {
+            uint64_t tmp[8]; int n = 0;
+            q4_read_u64_array(&r, vtype, tmp, 8, &n);
+            if (n > 1) cfg->q4_ple_layer = -2;      /* unsupported: validated later */
+            else if (n == 1) cfg->q4_ple_layer = (int)tmp[0];
+        } else if (cfg->is_qwen4 && str_eq(key, "qwen35.ple.ngram_size")) {
+            int dummy; cfg->q4_ple_ngram = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_qwen4 && str_eq(key, "qwen35.ple.heads_per_ngram")) {
+            int dummy; cfg->q4_ple_per = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_qwen4 && str_eq(key, "qwen35.ple.conv_kernel")) {
+            int dummy; cfg->q4_ple_kconv = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_qwen4 && str_eq(key, "qwen35.ple.eos_token_id")) {
+            int dummy; cfg->q4_ple_eos = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_qwen4 && str_eq(key, "qwen35.ple.image_token_id")) {
+            int dummy; cfg->q4_ple_img = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_qwen4 && str_eq(key, "qwen35.embedding_length_per_layer_input")) {
+            int dummy; cfg->q4_ple_hdim = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_qwen4 && str_eq(key, "qwen35.ple.layer_multipliers")) {
+            q4_read_u64_array(&r, vtype, cfg->q4_ple_mult, 8, &cfg->q4_ple_n_mult);
+        } else if (cfg->is_qwen4 && str_eq(key, "qwen35.ple.head_offsets")) {
+            q4_read_u64_array(&r, vtype, cfg->q4_ple_off, 64, &cfg->q4_ple_n_off);
+        } else if (cfg->is_qwen4 && str_eq(key, "qwen35.ple.head_vocab_sizes")) {
+            q4_read_u64_array(&r, vtype, cfg->q4_ple_vocab, 64, &cfg->q4_ple_n_vocab);
+        } else if (cfg->is_qwen4 && str_eq(key, "qwen35moe.expert_weights_scale")) {
+            cfg->q4_moe_scale = read_f32(&r);
+        } else if (cfg->is_qwen4 && vtype == GGUF_META_ARRAY &&
+                   str_eq(key, "qwen35moe.expert_feed_forward_length")) {
+            /* per-layer array: PicoLM keeps one value; require all equal */
+            uint64_t tmp[MAX_LAYERS]; int n = 0;
+            q4_read_u64_array(&r, vtype, tmp, MAX_LAYERS, &n);
+            int lim = n > MAX_LAYERS ? MAX_LAYERS : n;
+            for (int i = 0; i < lim; i++) if (tmp[i] > 0) { cfg->n_ff_exp = (int)tmp[i]; break; }
+            for (int i = 0; i < lim; i++)
+                if (tmp[i] > 0 && (int)tmp[i] != cfg->n_ff_exp)
+                    fprintf(stderr, "WARN: qwen4: per-layer expert_feed_forward_length differs "
+                            "(layer %d: %d vs %d); only a uniform value is supported\n",
+                            i, (int)tmp[i], cfg->n_ff_exp);
+            cfg->n_ffn = cfg->n_ff_exp;
         } else if (str_eq(key, "qwen35.mhc.streams")) {
             int dummy; cfg->n_mhc_streams = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "qwen35.hyper_connection.count")) {
@@ -2070,6 +2170,12 @@ int parse_gguf(model_t *m, int max_seq_len) {
                 if (pre.len >= 6 && strncmp(pre.str, "smollm", 6) == 0) {
                     m->tok_space_marker = 1; /* U+0100 */
                     m->tok_unknown_model = 0; /* smollm pre-tokenizer works with SPM */
+                } else if (pre.len == 5 && strncmp(pre.str, "qwen4", 5) == 0) {
+                    /* Qwen4: Qwen3.5 pretokenizer + ignore_merges (llama.cpp
+                     * llama-vocab.cpp: LLAMA_VOCAB_PRE_TYPE_QWEN35, ignore_merges=true). */
+                    m->tok_space_marker = 3;
+                    m->tok_unknown_model = 0;
+                    cfg->tok_ignore_merges = 1;
                 } else if (pre.len >= 6 && strncmp(pre.str, "qwen35", 6) == 0) {
                     m->tok_space_marker = 3; /* qwen35: U+0100, no prefix on first token */
                     m->tok_unknown_model = 0;
@@ -2512,6 +2618,12 @@ int parse_gguf(model_t *m, int max_seq_len) {
         if (!w->glm5) { fprintf(stderr, "OOM: glm5 layer weights\n"); return -1; }
     }
 
+    if (cfg->is_qwen4) {
+        w->q4 = (qwen4_layer_weights_t *)calloc(MAX_LAYERS, sizeof(qwen4_layer_weights_t));
+        if (!w->q4) { fprintf(stderr, "OOM: qwen4 layer weights\n"); return -1; }
+        w->q4g.ple_scale = 1.0f;
+    }
+
     for (uint64_t i = 0; i < total_tensor_count; i++) {
         /* Resolve tensor pointer from the correct split's mmap region */
         int si = tinfos[i].split_idx;
@@ -2718,6 +2830,31 @@ int parse_gguf(model_t *m, int max_seq_len) {
                 } else if (!cfg->is_glm5 && strcmp(suffix, "ssm_out.weight") == 0) {
                     lw->ssm_out = ptr; lw->type_ssm_out = qtype;
                 }
+                /* ---- Qwen4 hyper-connection / QSA indexer / PLE tensors ---- */
+#define Q4W(sfx, field) \
+                else if (cfg->is_qwen4 && w->q4 && strcmp(suffix, sfx) == 0) { \
+                    w->q4[layer].field = ptr; w->q4[layer].type_##field = qtype; }
+                Q4W("hc_attn_norm.weight", hc_attn_norm)
+                Q4W("hc_attn_up.weight", hc_attn_up)
+                Q4W("hc_attn_down.weight", hc_attn_down)
+                Q4W("hc_attn_inject.weight", hc_attn_inject)
+                Q4W("hc_attn_down_inject.weight", hc_attn_down_inject)
+                Q4W("hc_ffn_norm.weight", hc_ffn_norm)
+                Q4W("hc_ffn_up.weight", hc_ffn_up)
+                Q4W("hc_ffn_down.weight", hc_ffn_down)
+                Q4W("hc_ffn_inject.weight", hc_ffn_inject)
+                Q4W("hc_ffn_down_inject.weight", hc_ffn_down_inject)
+                Q4W("indexer.q_proj.weight", idx_q_proj)
+                Q4W("indexer.k_proj.weight", idx_k_proj)
+                Q4W("indexer.q_norm.weight", idx_q_norm)
+                Q4W("indexer.k_norm.weight", idx_k_norm)
+                Q4W("ple_key.weight", ple_key)
+                Q4W("ple_value.weight", ple_value)
+                Q4W("ple_norm_key.weight", ple_norm_key)
+                Q4W("ple_norm_query.weight", ple_norm_query)
+                Q4W("ple_norm_conv.weight", ple_norm_conv)
+                Q4W("ple_conv1d.weight", ple_conv1d)
+#undef Q4W
                 /* ---- SenseNova-Loop mHC routers (F32, [2*n_embd, 8]) ----
                  * Present on every mHC block (layer_kinds != 0); absent on
                  * plain blocks (kind 0). Always F32 and tiny (8192x8), so
@@ -2904,6 +3041,22 @@ int parse_gguf(model_t *m, int max_seq_len) {
                     if (layer == 0 && _SSM_DBG) fprintf(stderr, "DBG laurel_r type=%d\n", qtype);
                 } else if (strcmp(suffix, "laurel_post_norm.weight") == 0) {
                     lw->laurel_post_norm = ptr;
+                }
+            } else if (cfg->is_qwen4) {
+                /* Qwen4 global tensors (not under blk.) */
+                if (str_eq(tinfos[i].name, "output_hc_norm.weight")) {
+                    w->q4g.hc_head_norm = ptr; w->q4g.type_hc_head_norm = qtype;
+                } else if (str_eq(tinfos[i].name, "output_hc_down.weight")) {
+                    w->q4g.hc_head_down = ptr; w->q4g.type_hc_head_down = qtype;
+                } else if (str_eq(tinfos[i].name, "output_hc_up.weight")) {
+                    w->q4g.hc_head_up = ptr; w->q4g.type_hc_head_up = qtype;
+                } else if (str_eq(tinfos[i].name, "per_layer_token_embd.weight")) {
+                    w->q4g.ple_table = ptr; w->q4g.type_ple_table = qtype;
+                    w->q4g.ple_table_rows = tinfos[i].n_dims >= 2 ? tinfos[i].dims[1] : 0;
+                    if (tinfos[i].n_dims >= 1 && cfg->q4_ple_hdim <= 0)
+                        cfg->q4_ple_hdim = (int)tinfos[i].dims[0];
+                } else if (str_eq(tinfos[i].name, "per_layer_token_embd.scale")) {
+                    w->q4g.ple_scale = ((const float *)ptr)[0];
                 }
             } else if (cfg->is_gemma3n) {
                 /* Gemma-3n global tensors (not under blk.) */
@@ -3348,6 +3501,70 @@ int parse_gguf(model_t *m, int max_seq_len) {
         }
     }
 
+    /* ---- Qwen4: derive + validate config, synthesise output_norm ---- */
+    if (cfg->is_qwen4) {
+        cfg->q4_hc = cfg->n_mhc_streams;
+        /* QSA pooling ratio: one value across all layers that use it. */
+        cfg->q4_kpool = 0;
+        for (int i = 0; i < cfg->q4_n_ratio; i++) {
+            if (cfg->q4_ratio[i] > 0) {
+                if (cfg->q4_kpool == 0) cfg->q4_kpool = (int)cfg->q4_ratio[i];
+                else if (cfg->q4_kpool != (int)cfg->q4_ratio[i]) cfg->q4_kpool = -1;
+            }
+        }
+        if (cfg->q4_ple_layer >= 0) {
+            cfg->q4_ple_nheads = (cfg->q4_ple_ngram - 1) * cfg->q4_ple_per;
+            cfg->q4_ple_hdim = cfg->q4_ple_hdim > 0 ? cfg->q4_ple_hdim : 0;
+        }
+        char qerr[256];
+        if (qwen4_validate_config(cfg, qerr, sizeof(qerr)) != 0) {
+            fprintf(stderr, "ERROR: qwen4: %s\n", qerr);
+            return -1;
+        }
+        /* The HC head replaces output_norm; give the generic loader code a
+         * harmless all-ones weight so nothing dereferences NULL. */
+        if (!w->output_norm) {
+            w->output_norm = calloc(cfg->n_embd, sizeof(float));
+            if (!w->output_norm) { fprintf(stderr, "OOM: qwen4 output_norm\n"); return -1; }
+            for (int i = 0; i < cfg->n_embd; i++) ((float *)w->output_norm)[i] = 1.0f;
+            w->type_output_norm = GGUF_TYPE_F32;
+        }
+        /* Per-layer tensor presence checks (fail at load, not mid-generation). */
+        const int n_trunk = cfg->n_layers - cfg->n_mtp_layers;
+        for (int l = 0; l < n_trunk && l < MAX_LAYERS; l++) {
+            qwen4_layer_weights_t *q = &w->q4[l];
+            layer_weights_t *lw = &w->layers[l];
+            int has_a = (q->hc_attn_down_inject || (q->hc_attn_down && q->hc_attn_inject));
+            int has_f = (q->hc_ffn_down_inject || (q->hc_ffn_down && q->hc_ffn_inject));
+            if (!q->hc_attn_norm || !q->hc_attn_up || !has_a ||
+                !q->hc_ffn_norm || !q->hc_ffn_up || !has_f) {
+                fprintf(stderr, "ERROR: qwen4: layer %d is missing hyper-connection tensors\n", l);
+                return -1;
+            }
+            if (lw->is_attn_layer && cfg->q4_ratio[l] > 0 &&
+                (!q->idx_q_proj || !q->idx_k_proj || !q->idx_q_norm || !q->idx_k_norm)) {
+                fprintf(stderr, "ERROR: qwen4: QSA layer %d is missing indexer tensors\n", l);
+                return -1;
+            }
+        }
+        if (!w->q4g.hc_head_norm || !w->q4g.hc_head_down || !w->q4g.hc_head_up) {
+            fprintf(stderr, "ERROR: qwen4: output_hc_{norm,down,up} tensors missing\n");
+            return -1;
+        }
+        if (cfg->q4_ple_layer >= 0 &&
+            (!w->q4g.ple_table || !w->q4[cfg->q4_ple_layer].ple_key ||
+             !w->q4[cfg->q4_ple_layer].ple_value || !w->q4[cfg->q4_ple_layer].ple_conv1d ||
+             !w->q4[cfg->q4_ple_layer].ple_norm_key || !w->q4[cfg->q4_ple_layer].ple_norm_query ||
+             !w->q4[cfg->q4_ple_layer].ple_norm_conv)) {
+            fprintf(stderr, "ERROR: qwen4: PLE layer %d is missing tensors\n", cfg->q4_ple_layer);
+            return -1;
+        }
+        fprintf(stderr, "qwen4: hc=%d lr=%d, QSA kpool=%d top_k=%d idx=%dx%d, PLE layer=%d%s\n",
+                cfg->q4_hc, cfg->q4_hc_lr, cfg->q4_kpool, cfg->q4_idx_topk,
+                cfg->q4_idx_nh, cfg->q4_idx_dim, cfg->q4_ple_layer,
+                cfg->n_mtp_layers ? " (MTP block present, ignored)" : "");
+    }
+
     fprintf(stderr, "Model config:\n");
     fprintf(stderr, "  n_embd=%d, n_ffn=%d, n_heads=%d, n_kv_heads=%d\n",
             cfg->n_embd, cfg->n_ffn, cfg->n_heads, cfg->n_kv_heads);
@@ -3651,7 +3868,7 @@ int parse_gguf(model_t *m, int max_seq_len) {
      * ssm_beta_alpha: ne0=n_embd, ne1=2*dt_rank (64)
      *   rows [0, dt_rank)        -> ssm_beta
      *   rows [dt_rank, 2*dt_rank) -> ssm_alpha */
-    if (cfg->is_sensenova_loop) {
+    if (cfg->is_sensenova_loop || cfg->is_qwen4) {
         for (int l = 0; l < cfg->n_layers && l < MAX_LAYERS; l++) {
             layer_weights_t *lw = &w->layers[l];
 
@@ -3674,6 +3891,29 @@ int parse_gguf(model_t *m, int max_seq_len) {
                 lw->type_ssm_beta = qt;
                 lw->ssm_alpha = (const uint8_t *)lw->ssm_beta_alpha + (size_t)cfg->ssm_dt_rank * row_bytes;
                 lw->type_ssm_alpha = qt;
+            }
+        }
+    }
+
+    /* Qwen4: split merged hc_*_down_inject [HD -> lr+hc] into down + inject by
+     * row offset (rows are independently quantised; same trick as above). */
+    if (cfg->is_qwen4 && w->q4) {
+        const int HDm = cfg->q4_hc * cfg->n_embd;
+        for (int l = 0; l < cfg->n_layers && l < MAX_LAYERS; l++) {
+            qwen4_layer_weights_t *q = &w->q4[l];
+            if (q->hc_attn_down_inject && !q->hc_attn_down) {
+                gguf_type_t qt = q->type_hc_attn_down_inject;
+                size_t rb = gguf_type_row_size(qt, HDm);
+                q->hc_attn_down = q->hc_attn_down_inject; q->type_hc_attn_down = qt;
+                q->hc_attn_inject = (const uint8_t *)q->hc_attn_down_inject + (size_t)cfg->q4_hc_lr * rb;
+                q->type_hc_attn_inject = qt;
+            }
+            if (q->hc_ffn_down_inject && !q->hc_ffn_down) {
+                gguf_type_t qt = q->type_hc_ffn_down_inject;
+                size_t rb = gguf_type_row_size(qt, HDm);
+                q->hc_ffn_down = q->hc_ffn_down_inject; q->type_hc_ffn_down = qt;
+                q->hc_ffn_inject = (const uint8_t *)q->hc_ffn_down_inject + (size_t)cfg->q4_hc_lr * rb;
+                q->type_hc_ffn_inject = qt;
             }
         }
     }
