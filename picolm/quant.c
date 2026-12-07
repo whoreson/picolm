@@ -7690,6 +7690,14 @@ float vec_dot_row(const void *base, const float *x, int n, gguf_type_t type, int
         free(tmp);
         return r;
     }
+    case GGUF_TYPE_Q8_0_R8: {
+        float *tmp = (float *)malloc((size_t)n * sizeof(float));
+        if (!tmp) return 0.0f;
+        dequantize_row_q8_0_r8_single(blk, tmp, n, rin);
+        float r = vec_dot_f32_f32(tmp, x, n);
+        free(tmp);
+        return r;
+    }
     default:
         /* Only IQ4_NL_R4 has a single-row dequantizer wired up so far. For the
          * other interleaved types the previous "dequantize the group base and

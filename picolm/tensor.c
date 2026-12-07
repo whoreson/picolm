@@ -2039,6 +2039,30 @@ static void qgemm_q4x8_dual_task(int idx, void *ctxp) {
 #endif
 #endif
 
+/* matmul_q8_float: single-token matmul where the activation is already F32.
+ * Used by matmul_q8 / matmul_q8_seq / matmul_q8_batch as the non-Q8_0
+ * weight fallback.  For interleaved (R4/R8) types this uses vec_dot_row
+ * per row, since fn_gemv expects Q8_0 activations (block_q8_0), not float*.
+ * Passing float* to fn_gemv produced garbage output (e.g. "!!!!!!!!" on
+ * Qwen4-35B-A3B-Q8_0_R8). */
+static void matmul_q8_float(float *out, const float *xf, const void *W,
+                             int n, int d, gguf_type_t qtype)
+{
+    size_t row_bytes = gguf_type_row_size(qtype, n);
+    const char *wptr = (const char *)W;
+    const type_info_t *ti = typeinfo(qtype);
+    if (ti && ti->rows_per_block > 1) {
+        /* Interleaved: each row must be dequantized individually.
+         * fn_gemv is NOT usable here because it expects Q8_0 activations,
+         * not the float* we have. */
+        for (int i = 0; i < d; i++)
+            out[i] = vec_dot_row(wptr, xf, n, qtype, i);
+    } else {
+        for (int i = 0; i < d; i++)
+            out[i] = vec_dot(wptr + (size_t)i * row_bytes, xf, n, qtype);
+    }
+}
+
 /* matmul_q8: matmul with pre-quantized Q8_0 activation.
  * qx: pre-quantized input as block_q8_0[], same layout as quantize_row_q8_0 output.
  * qx_d: pre-converted delta values (fp32) for each Q8_0 block of x.
@@ -2081,15 +2105,12 @@ void matmul_q8(float *out, const void *qx, const float *qx_d,
         }
         return;
     }
-    /* For non-Q8_0 types, dequantize Q8_0 activation to float, then use vec_dot.
-     * Threaded dispatch is not supported for non-Q8_0 weights (matmul_worker_f
-     * has no non-batched float-activation fallback); always use single-threaded. */
+    /* Non-Q8_0 weights: dequantize to float then dispatch. */
     {
         float *xf = (float *)malloc((size_t)n * sizeof(float));
+        if (!xf) return;
         dequantize_row_q8_0(qx, xf, n);
-        for (int i = 0; i < d; i++) {
-            out[i] = vec_dot(wptr + (size_t)i * row_bytes, xf, n, qtype);
-        }
+        matmul_q8_float(out, xf, W, n, d, qtype);
         free(xf);
     }
 }
@@ -2106,13 +2127,12 @@ void matmul_q8_seq(float *out, const void *qx, const float *qx_d,
         }
         return;
     }
-    /* Non-Q8_0 weights: dequantize Q8_0 activation to float, then use vec_dot */
+    /* Non-Q8_0 weights: dequantize to float then dispatch. */
     {
         float *xf = (float *)malloc((size_t)n * sizeof(float));
+        if (!xf) return;
         dequantize_row_q8_0(qx, xf, n);
-        for (int i = 0; i < d; i++) {
-            out[i] = vec_dot(wptr + (size_t)i * row_bytes, xf, n, qtype);
-        }
+        matmul_q8_float(out, xf, W, n, d, qtype);
         free(xf);
     }
 }
@@ -2135,21 +2155,16 @@ void matmul_q8_batch(float *out, const float *qx_all, int qx_d_off,
     if (n <= 0 || d <= 0 || n_batch <= 0) return;
 
     if (qtype != GGUF_TYPE_Q8_0) {
-        /* Non-Q8_0 weights: dequantize Q8_0 activation to float, then use vec_dot.
-         * This is slower than Q8xQ8 but handles all weight types (Q4_K, Q6_K, etc.) */
-        {
-            size_t row_bytes = gguf_type_row_size(qtype, n);
-            const char *wptr = (const char *)W;
-            float *xf = (float *)malloc((size_t)n * sizeof(float));
-            for (int b = 0; b < n_batch; b++) {
-                const float *tbuf = qx_all + b * q8_buf_per_token;
-                dequantize_row_q8_0(tbuf, xf, n);
-                for (int i = 0; i < d; i++) {
-                    out[b * d + i] = vec_dot(wptr + (size_t)i * row_bytes, xf, n, qtype);
-                }
-            }
-            free(xf);
+        /* Non-Q8_0 weights: dequantize Q8_0 activation to float, then dispatch
+         * (handles interleaved R4/R8 types via matmul_q8_float). */
+        float *xf = (float *)malloc((size_t)n * sizeof(float));
+        if (!xf) return;
+        for (int b = 0; b < n_batch; b++) {
+            const float *tbuf = qx_all + b * q8_buf_per_token;
+            dequantize_row_q8_0(tbuf, xf, n);
+            matmul_q8_float(out + b * d, xf, W, n, d, qtype);
         }
+        free(xf);
         return;
     }
 
