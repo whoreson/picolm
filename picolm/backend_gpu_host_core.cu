@@ -78,17 +78,6 @@ static int picolm_gpu_no_gemv(void) {
     return cached;
 }
 
-/* PICOLM_IQ_GEMV: opt-in gate for the unified IQ GEMV (picolm_iq_gemv_launch,
- * the ten Q8_K-activation IQ types) and the IQ4_NL GEMV (Q8_0 activations).
- * Default OFF: those types keep the per-element picolm_quant_matmul fallback
- * until the new kernels are validated on hardware. Set PICOLM_IQ_GEMV=1 to
- * route decode (S==1) IQ matmuls through the DP4A GEMVs. */
-static int picolm_gpu_iq_gemv(void) {
-    static int cached = -1;
-    if (cached < 0) cached = picolm_gpu_env_flag("PICOLM_IQ_GEMV");
-    return cached;
-}
-
 /* K-quant (and IQ6_K) decode GEMV for this type, 0 if none. These kernels
  * are plain CUDA (DP4A), no IMMA needed. */
 static int kquant_which(gguf_type_t qt) {
@@ -1689,12 +1678,7 @@ static int
 kquant_gemv_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
                 const float *x_dev, int I, int O, int ys, int x_stride,
                 int which /* 2..6, 141, or the IQ ids 16..23 */) {
-    /* PICOLM_IQ_GEMV gate: the ten unified-IQ types and IQ4_NL are opt-in
-     * (PICOLM_IQ_GEMV=1). Until validated on hardware, the default declines
-     * here -- BEFORE the Q8_K/Q8_0 activation quantize -- and the caller
-     * falls back to the per-element picolm_quant_matmul path (which has all
-     * of these types). The K-quants (2..6, 141) are always on. */
-    if (which >= 16 && !picolm_gpu_iq_gemv()) return 0;
+
     /* IQ4_NL (20): activations are Q8_0 (32-value blocks), not Q8_K --
      * quantize with picolm_quantize_q8_0 and run the dedicated GEMV.
      * Everything else below quantizes Q8_K (256-value super-blocks). */
