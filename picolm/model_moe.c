@@ -119,11 +119,11 @@ static void moe_expert_worker(int i, void *vctx) {
     {
         __m512 bw = _mm512_set1_ps(w_i);
         int di = 0;
-        for (; di + 23 < dim; di += 16) {
-            __m512 v0 = _mm512_loadu_ps(out + di);
-            __m512 v1 = _mm512_loadu_ps(out + di + 8);
-            _mm512_storeu_ps(out + di, _mm512_mul_ps(bw, v0));
-            _mm512_storeu_ps(out + di + 8, _mm512_mul_ps(bw, v1));
+        /* One vector per step. The previous unrolled loop stepped 16 floats but spanned 24/20, so the
+           overlapped tail was processed twice (scale: w^2; accumulate: added twice). */
+        for (; di + 15 < dim; di += 16) {
+            __m512 v = _mm512_loadu_ps(out + di);
+            _mm512_storeu_ps(out + di, _mm512_mul_ps(bw, v));
         }
         for (; di + 15 < dim; di += 16) {
             __m512 v = _mm512_loadu_ps(out + di);
@@ -135,15 +135,11 @@ static void moe_expert_worker(int i, void *vctx) {
     {
         __m256 bw = _mm256_set1_ps(w_i);
         int di = 0;
-        for (; di + 19 < dim; di += 16) {
-            __m256 v0 = _mm256_loadu_ps(out + di);
-            __m256 v1 = _mm256_loadu_ps(out + di + 4);
-            __m256 v2 = _mm256_loadu_ps(out + di + 8);
-            __m256 v3 = _mm256_loadu_ps(out + di + 12);
-            _mm256_storeu_ps(out + di, _mm256_mul_ps(bw, v0));
-            _mm256_storeu_ps(out + di + 4, _mm256_mul_ps(bw, v1));
-            _mm256_storeu_ps(out + di + 8, _mm256_mul_ps(bw, v2));
-            _mm256_storeu_ps(out + di + 12, _mm256_mul_ps(bw, v3));
+        /* One vector per step. The previous unrolled loop stepped 16 floats but spanned 24/20, so the
+           overlapped tail was processed twice (scale: w^2; accumulate: added twice). */
+        for (; di + 7 < dim; di += 8) {
+            __m256 v = _mm256_loadu_ps(out + di);
+            _mm256_storeu_ps(out + di, _mm256_mul_ps(bw, v));
         }
         for (; di < dim; di++) out[di] *= w_i;
     }
@@ -297,32 +293,24 @@ void moe_forward(model_t *m, run_state_t *s, const float *x, float *residual,
 #ifdef PICOLM_AVX512
             {
                 int di = 0;
-                for (; di + 23 < dim; di += 16) {
-                    __m512 v0 = _mm512_loadu_ps(moe_out + di);
-                    __m512 v1 = _mm512_loadu_ps(eo + di);
-                    __m512 v2 = _mm512_loadu_ps(moe_out + di + 8);
-                    __m512 v3 = _mm512_loadu_ps(eo + di + 8);
-                    _mm512_storeu_ps(moe_out + di, _mm512_add_ps(v0, v1));
-                    _mm512_storeu_ps(moe_out + di + 8, _mm512_add_ps(v2, v3));
+                /* One vector per step. The previous unrolled loop stepped 16 floats but spanned 24/20, so the
+                   overlapped tail was processed twice (scale: w^2; accumulate: added twice). */
+                for (; di + 15 < dim; di += 16) {
+                    __m512 va = _mm512_loadu_ps(moe_out + di);
+                    __m512 vb = _mm512_loadu_ps(eo + di);
+                    _mm512_storeu_ps(moe_out + di, _mm512_add_ps(va, vb));
                 }
                 for (; di < dim; di++) moe_out[di] += eo[di];
             }
 #elif defined(PICOLM_AVX2)
             {
                 int di = 0;
-                for (; di + 20 < dim; di += 16) {
-                    __m256 v0 = _mm256_loadu_ps(moe_out + di);
-                    __m256 v1 = _mm256_loadu_ps(eo + di);
-                    __m256 v2 = _mm256_loadu_ps(moe_out + di + 4);
-                    __m256 v3 = _mm256_loadu_ps(eo + di + 4);
-                    __m256 v4 = _mm256_loadu_ps(moe_out + di + 8);
-                    __m256 v5 = _mm256_loadu_ps(eo + di + 8);
-                    __m256 v6 = _mm256_loadu_ps(moe_out + di + 12);
-                    __m256 v7 = _mm256_loadu_ps(eo + di + 12);
-                    _mm256_storeu_ps(moe_out + di, _mm256_add_ps(v0, v1));
-                    _mm256_storeu_ps(moe_out + di + 4, _mm256_add_ps(v2, v3));
-                    _mm256_storeu_ps(moe_out + di + 8, _mm256_add_ps(v4, v5));
-                    _mm256_storeu_ps(moe_out + di + 12, _mm256_add_ps(v6, v7));
+                /* One vector per step. The previous unrolled loop stepped 16 floats but spanned 24/20, so the
+                   overlapped tail was processed twice (scale: w^2; accumulate: added twice). */
+                for (; di + 7 < dim; di += 8) {
+                    __m256 va = _mm256_loadu_ps(moe_out + di);
+                    __m256 vb = _mm256_loadu_ps(eo + di);
+                    _mm256_storeu_ps(moe_out + di, _mm256_add_ps(va, vb));
                 }
                 for (; di < dim; di++) moe_out[di] += eo[di];
             }
@@ -624,15 +612,12 @@ void moe_forward_batch(model_t *m, run_state_t *s,
                 {
                     __m512 bw = _mm512_set1_ps(w_i);
                     int di = 0;
-                    for (; di + 23 < dim; di += 16) {
-                        __m512 v0 = _mm512_loadu_ps(out + di);
-                        __m512 v1 = _mm512_loadu_ps(expert_out + di);
-                        __m512 v2 = _mm512_loadu_ps(out + di + 8);
-                        __m512 v3 = _mm512_loadu_ps(expert_out + di + 8);
-                        _mm512_storeu_ps(out + di,
-                            _mm512_add_ps(v0, _mm512_mul_ps(bw, v1)));
-                        _mm512_storeu_ps(out + di + 8,
-                            _mm512_add_ps(v2, _mm512_mul_ps(bw, v3)));
+                    /* One vector per step. The previous unrolled loop stepped 16 floats but spanned 24/20, so the
+                       overlapped tail was processed twice (scale: w^2; accumulate: added twice). */
+                    for (; di + 15 < dim; di += 16) {
+                        __m512 va = _mm512_loadu_ps(out + di);
+                        __m512 vb = _mm512_loadu_ps(expert_out + di);
+                        _mm512_storeu_ps(out + di, _mm512_add_ps(va, _mm512_mul_ps(bw, vb)));
                     }
                     for (; di < dim; di++)
                         out[di] += w_i * expert_out[di];
@@ -641,23 +626,12 @@ void moe_forward_batch(model_t *m, run_state_t *s,
                 {
                     __m256 bw = _mm256_set1_ps(w_i);
                     int di = 0;
-                    for (; di + 20 < dim; di += 16) {
-                        __m256 v0 = _mm256_loadu_ps(out + di);
-                        __m256 v1 = _mm256_loadu_ps(expert_out + di);
-                        __m256 v2 = _mm256_loadu_ps(out + di + 4);
-                        __m256 v3 = _mm256_loadu_ps(expert_out + di + 4);
-                        __m256 v4 = _mm256_loadu_ps(out + di + 8);
-                        __m256 v5 = _mm256_loadu_ps(expert_out + di + 8);
-                        __m256 v6 = _mm256_loadu_ps(out + di + 12);
-                        __m256 v7 = _mm256_loadu_ps(expert_out + di + 12);
-                        _mm256_storeu_ps(out + di,
-                            _mm256_add_ps(v0, _mm256_mul_ps(bw, v1)));
-                        _mm256_storeu_ps(out + di + 4,
-                            _mm256_add_ps(v2, _mm256_mul_ps(bw, v3)));
-                        _mm256_storeu_ps(out + di + 8,
-                            _mm256_add_ps(v4, _mm256_mul_ps(bw, v5)));
-                        _mm256_storeu_ps(out + di + 12,
-                            _mm256_add_ps(v6, _mm256_mul_ps(bw, v7)));
+                    /* One vector per step. The previous unrolled loop stepped 16 floats but spanned 24/20, so the
+                       overlapped tail was processed twice (scale: w^2; accumulate: added twice). */
+                    for (; di + 7 < dim; di += 8) {
+                        __m256 va = _mm256_loadu_ps(out + di);
+                        __m256 vb = _mm256_loadu_ps(expert_out + di);
+                        _mm256_storeu_ps(out + di, _mm256_add_ps(va, _mm256_mul_ps(bw, vb)));
                     }
                     for (; di < dim; di++)
                         out[di] += w_i * expert_out[di];
