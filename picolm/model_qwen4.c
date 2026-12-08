@@ -790,15 +790,25 @@ static void q4_hc_mix_batch(const model_t *m, int n_tokens,
     int saved_threads = tensor_get_n_threads();
     int nth = tensor_get_n_threads();
 
+    /* Loop index declared here, not in the for-init: MSVC's OpenMP 2.0
+     * (/openmp) rejects a declaration in the init clause with
+     * "C3015: initialization in OpenMP 'for' statement has improper form".
+     * Same reason the pragmas are #ifdef _OPENMP -- MSVC without /openmp
+     * warns on an orphaned pragma. Every other OpenMP loop in the tree is
+     * written this way; see gbnf.c or the DOTPROD fallback in quant.c. */
+    int ts, i, t;
+
     /* Step 1: RMSNorm per stream, per token */
     {
         int total_streams = n_tokens * hc;
+#ifdef _OPENMP
 #pragma omp parallel for num_threads(nth)
-        for (int ts = 0; ts < total_streams; ts++) {
-            int t = ts / hc, s = ts % hc;
-            rmsnorm(hc_xn_b + (size_t)t * HD + (size_t)s * D,
-                    res + (size_t)t * HD + (size_t)s * D,
-                    wnorm + (size_t)s * D, D, c->rms_norm_eps);
+#endif
+        for (ts = 0; ts < total_streams; ts++) {
+            int tt = ts / hc, ss = ts % hc;
+            rmsnorm(hc_xn_b + (size_t)tt * HD + (size_t)ss * D,
+                    res + (size_t)tt * HD + (size_t)ss * D,
+                    wnorm + (size_t)ss * D, D, c->rms_norm_eps);
         }
     }
 
@@ -806,23 +816,29 @@ static void q4_hc_mix_batch(const model_t *m, int n_tokens,
     matmul_batch(hc_lo_b, hc_xn_b, n_tokens, down, HD, lr, t_down);
     {
         int total = n_tokens * lr;
+#ifdef _OPENMP
 #pragma omp parallel for num_threads(nth)
-        for (int i = 0; i < total; i++) hc_lo_b[i] *= inv_hc;
+#endif
+        for (i = 0; i < total; i++) hc_lo_b[i] *= inv_hc;
     }
 
     /* Step 3: Inject logits [N][HD] x [HD][hc] -> [N][hc] */
     if (inject_w && inj_out) {
         matmul_batch(inj_out, hc_xn_b, n_tokens, inject_w, HD, hc, t_inject);
         int total = n_tokens * hc;
+#ifdef _OPENMP
 #pragma omp parallel for num_threads(nth)
-        for (int i = 0; i < total; i++) inj_out[i] *= inv_hc;
+#endif
+        for (i = 0; i < total; i++) inj_out[i] *= inv_hc;
     }
 
     /* Step 4: SiLU on lo [N][lr] */
     {
         int total = n_tokens * lr;
+#ifdef _OPENMP
 #pragma omp parallel for num_threads(nth)
-        for (int i = 0; i < total; i++)
+#endif
+        for (i = 0; i < total; i++)
             hc_lo_b[i] /= (1.0f + expf(-hc_lo_b[i]));
     }
 
@@ -830,8 +846,10 @@ static void q4_hc_mix_batch(const model_t *m, int n_tokens,
     matmul_batch(hc_g_b, hc_lo_b, n_tokens, up, lr, HD, t_up);
 
     /* Step 6: Gated mean per token */
+#ifdef _OPENMP
 #pragma omp parallel for num_threads(nth)
-    for (int t = 0; t < n_tokens; t++) {
+#endif
+    for (t = 0; t < n_tokens; t++) {
         const float *t_xn = hc_xn_b + t * HD;
         const float *t_g  = hc_g_b  + t * HD;
         float *t_out = mixed + t * D;
@@ -855,8 +873,11 @@ static void q4_hc_combine_batch(const model_t *m, int n_tokens,
                                 const float *inj)    /* [N][hc] */
 {
     const int D = m->config.n_embd, hc = m->config.q4_hc, HD = D * hc;
+    int t;   /* declared outside the for-init: MSVC OpenMP 2.0 (C3015) */
+#ifdef _OPENMP
 #pragma omp parallel for
-    for (int t = 0; t < n_tokens; t++) {
+#endif
+    for (t = 0; t < n_tokens; t++) {
         float *t_res = res + (size_t)t * (size_t)HD;
         const float *t_y   = y   + (size_t)t * D;
         const float *t_inj = inj + (size_t)t * hc;
@@ -873,17 +894,16 @@ static void q4_hc_combine_batch(const model_t *m, int n_tokens,
 /* ------------------------------------------------------------- */
 /* Batched Qwen4 prefill. Follows the GLM5 pattern:              */
 /*   - n_tokens==1 delegates to model_forward() for identity     */
-/*   - Small batches use per-token loop (ssm_forward is          */
-/*     inherently sequential; batched matmul is slower than      */
-/*     gemv for small N)                                         */
-/*   - Large batches (>256 tokens, or forced) use batched      */
-/*     HC mix + batched matmul for projections                   */
+/*   - n_tokens>=2 uses the batched path (HC mix/combine,        */
+/*     ssm_prefill_layer's chunked recurrence, batched MoE,      */
+/*     batched attention projections)                            */
 /*   - PICOLM_Q4_NO_BATCH forces per-token path                  */
-/*   - PICOLM_Q4_FORCE_BATCH forces batched path                 */
+/*   - PICOLM_Q4_FORCE_BATCH forces batched path (redundant now, */
+/*     kept so existing scripts keep working)                    */
 /* ------------------------------------------------------------- */
 
 #ifndef Q4_PREFILL_BATCH_THRESH
-#define Q4_PREFILL_BATCH_THRESH 256
+#define Q4_PREFILL_BATCH_THRESH 2
 #endif
 
 float *model_forward_prefill_qwen4(model_t *m, const int *tokens, int n_tokens,
@@ -891,6 +911,10 @@ float *model_forward_prefill_qwen4(model_t *m, const int *tokens, int n_tokens,
 {
     model_config_t *c = &m->config;
     run_state_t *s = &m->state;
+    /* Shared loop index for the OpenMP loops below: MSVC's OpenMP 2.0
+     * (/openmp) rejects a variable declared in the for-init clause with
+     * C3015, so it has to live outside -- see the note in q4_hc_mix_batch. */
+    int i;
 
     if (!kv_mirror_ensure(m)) return s->logits;
     if (!qwen4_state_ensure(m)) return s->logits;
@@ -910,13 +934,14 @@ float *model_forward_prefill_qwen4(model_t *m, const int *tokens, int n_tokens,
     if (q4_no_batch < 0) q4_no_batch = (getenv("PICOLM_Q4_NO_BATCH") != NULL);
     if (q4_force_batch < 0) q4_force_batch = (getenv("PICOLM_Q4_FORCE_BATCH") != NULL);
 
-    int use_batched = !q4_no_batch && (q4_force_batch || n_tokens > Q4_PREFILL_BATCH_THRESH);
+    int use_batched = !q4_no_batch && (q4_force_batch || n_tokens >= Q4_PREFILL_BATCH_THRESH);
 
     if (!use_batched) {
-        /* Per-token loop: fastest for small batches because ssm_forward()
-         * has per-token recurrence state and batched matmul has overhead.
-         * Each model_forward() call handles its own qprobe begin/end. */
-        for (int i = 0; i < n_tokens; i++) {
+        /* Per-token loop. Only reachable when PICOLM_Q4_NO_BATCH is set: the
+         * batched path is faster at every batch size we measured (see the
+         * crossover table above), so this is kept as a reference/fallback and
+         * as the bitwise-identity check for the batched path. */
+        for (i = 0; i < n_tokens; i++) {
             if (interrupt && *interrupt) break;
             qst->skip_logits = (i + 1 < n_tokens);
             (void)model_forward(m, tokens[i], start_pos + i);
@@ -952,7 +977,7 @@ float *model_forward_prefill_qwen4(model_t *m, const int *tokens, int n_tokens,
 
         if (total / NT != floats_per_tok || total > SIZE_MAX / sizeof(float)) {
             /* Overflow: fall back to per-token */
-            for (int i = 0; i < n_tokens; i++) {
+            for (i = 0; i < n_tokens; i++) {
                 if (interrupt && *interrupt) break;
                 qst->skip_logits = (i + 1 < n_tokens);
                 (void)model_forward(m, tokens[i], start_pos + i);
@@ -963,7 +988,7 @@ float *model_forward_prefill_qwen4(model_t *m, const int *tokens, int n_tokens,
 
         float *buf = (float *)malloc(total * sizeof(float));
         if (!buf) {
-            for (int i = 0; i < n_tokens; i++) {
+            for (i = 0; i < n_tokens; i++) {
                 if (interrupt && *interrupt) break;
                 qst->skip_logits = (i + 1 < n_tokens);
                 (void)model_forward(m, tokens[i], start_pos + i);
@@ -992,18 +1017,41 @@ float *model_forward_prefill_qwen4(model_t *m, const int *tokens, int n_tokens,
         /* ---- Embedding lookup (batched) ---- */
         {
             size_t rb = gguf_type_row_size(w->type_token_embd, D);
+#ifdef _OPENMP
 #pragma omp parallel for
-            for (int t = 0; t < n_tokens; t++) {
-                dequantize_row((const uint8_t *)w->token_embd + (size_t)tokens[t] * rb,
-                               embd_b + (size_t)t * D, D, w->type_token_embd);
+#endif
+            for (i = 0; i < n_tokens; i++) {
+                dequantize_row((const uint8_t *)w->token_embd + (size_t)tokens[i] * rb,
+                               embd_b + (size_t)i * D, D, w->type_token_embd);
             }
         }
 
+        /* ---- Token log (PLE n-gram context) ----
+         * q4_ple_apply() selects its hashed embedding rows from
+         * st->tok_log[pos - sft], i.e. the previous `ngram` TOKENS. The
+         * per-token path (model_forward) writes st->tok_log[pos] = token as its
+         * very first statement; this batched path used to skip that entirely,
+         * so PLE ran against whatever the KV-cache layer had left there -- stale
+         * or zero rows for every position of the prompt. That is the whole
+         * batched-vs-per-token divergence: everything up to l1_res_in is
+         * bit-identical, then l1_mix (the PLE layer's mixer output) collapses to
+         * cosim 0.48 while PLE is the only stage reading this log. Fill the
+         * whole batch up front; positions past the batch are already correct
+         * from earlier calls. */
+        {
+            const int last = start_pos + n_tokens;
+            const int lim = last > seq_len ? seq_len : last;
+            for (int i = start_pos; i < lim; i++)
+                qst->tok_log[i] = tokens[i - start_pos];
+        }
+
         /* Broadcast embedding to all HC streams */
+#ifdef _OPENMP
 #pragma omp parallel for
-        for (int t = 0; t < n_tokens; t++) {
-            const float *emb = embd_b + (size_t)t * D;
-            float *tres = hc_res_b + (size_t)t * HD;
+#endif
+        for (i = 0; i < n_tokens; i++) {
+            const float *emb = embd_b + (size_t)i * D;
+            float *tres = hc_res_b + (size_t)i * HD;
             for (int si = 0; si < hc; si++)
                 memcpy(tres + (size_t)si * D, emb, (size_t)D * sizeof(float));
         }
@@ -1014,6 +1062,29 @@ float *model_forward_prefill_qwen4(model_t *m, const int *tokens, int n_tokens,
 
             const qwen4_layer_weights_t *ql = &w->q4[l];
             layer_weights_t *lw = &w->layers[l];
+
+            /* qprobe: same captures as the per-token path (model_forward), so a
+             * qprobe run can localise a batched-path divergence to a layer
+             * instead of only comparing final logits. l%d_res_in is the
+             * stream-mean of the hc residual BEFORE PLE and BEFORE hc_mix --
+             * the quantity llama.cpp's t_layer_inp[il] holds (qwen4exp.cpp:509).
+             * All captures are for the probe target token only. */
+            const int qp_tok = qprobe_on() ? (qprobe_target_pos() - start_pos) : -1;
+            const int qp_here = (qp_tok >= 0 && qp_tok < n_tokens) ? 1 : 0;
+
+            if (qp_here) {
+                float *qp_buf = (float *)malloc((size_t)D * sizeof(float));
+                if (qp_buf) {
+                    const float *tres = hc_res_b + (size_t)qp_tok * HD;
+                    for (int i = 0; i < D; i++) {
+                        float sm = 0.0f;
+                        for (int sidx = 0; sidx < hc; sidx++) sm += tres[(size_t)sidx * D + i];
+                        qp_buf[i] = sm / (float)hc;
+                    }
+                    qprobe_layer(l, "in", qp_buf, D, qprobe_target_pos());
+                    free(qp_buf);
+                }
+            }
 
             /* --- PLE (position-dependent, per-token) --- */
             if (l == c->q4_ple_layer) {
@@ -1035,6 +1106,8 @@ float *model_forward_prefill_qwen4(model_t *m, const int *tokens, int n_tokens,
                                 ql->hc_attn_inject, ql->type_hc_attn_inject,
                                 ql->hc_attn_up, ql->type_hc_attn_up,
                                 mixed_b, inj_b, hc_xn_b, hc_g_b, hc_lo_b);
+                if (qp_here) qprobe_layer(l, "mix", mixed_b + (size_t)qp_tok * D,
+                                          D, qprobe_target_pos());
 
                 if (!lw->is_attn_layer) {
                     /* GDN SSM: use batched ssm_prefill_layer with chunked recurrence.
@@ -1157,6 +1230,8 @@ float *model_forward_prefill_qwen4(model_t *m, const int *tokens, int n_tokens,
                                  lw->attn_output, q_dim, D, lw->type_attn_output);
                 }
 
+                if (qp_here) qprobe_layer(l, "attn", blk_b + (size_t)qp_tok * D,
+                                          D, qprobe_target_pos());
                 /* HC combine */
                 q4_hc_combine_batch(m, n_tokens, hc_res_b, blk_b, inj_b);
             }
@@ -1193,10 +1268,12 @@ float *model_forward_prefill_qwen4(model_t *m, const int *tokens, int n_tokens,
                     }
                     matmul_batch(f_gate, mixed_b, n_tokens, lw->ffn_gate, D, nf, lw->type_ffn_gate);
                     matmul_batch(f_up, mixed_b, n_tokens, lw->ffn_up, D, nf, lw->type_ffn_up);
+#ifdef _OPENMP
 #pragma omp parallel for
-                    for (int t = 0; t < n_tokens; t++) {
-                        float *tg = f_gate + (size_t)t * nf;
-                        float *tu = f_up   + (size_t)t * nf;
+#endif
+                    for (i = 0; i < n_tokens; i++) {
+                        float *tg = f_gate + (size_t)i * nf;
+                        float *tu = f_up   + (size_t)i * nf;
                         silu(tg, nf);
                         for (int i = 0; i < nf; i++) tg[i] *= tu[i];
                     }
@@ -1204,6 +1281,8 @@ float *model_forward_prefill_qwen4(model_t *m, const int *tokens, int n_tokens,
                     free(f_gate); free(f_up);
                 }
 
+                if (qp_here) qprobe_layer(l, "ffn", blk_b + (size_t)qp_tok * D,
+                                          D, qprobe_target_pos());
                 q4_hc_combine_batch(m, n_tokens, hc_res_b, blk_b, inj_b);
             }
         }
@@ -1215,6 +1294,11 @@ float *model_forward_prefill_qwen4(model_t *m, const int *tokens, int n_tokens,
                             NULL, GGUF_TYPE_F32,
                             w->q4g.hc_head_up, w->q4g.type_hc_head_up,
                             mixed_b, NULL, hc_xn_b, hc_g_b, hc_lo_b);
+            /* Final pre-logits capture: last token is the one whose logits we
+             * return, and qprobe_set_last_pos() makes it the target. */
+            if (qprobe_on() && qprobe_target_pos() == start_pos + n_tokens - 1)
+                qprobe_final(mixed_b + (size_t)(n_tokens - 1) * D, D,
+                             start_pos + n_tokens - 1);
             matmul(s->logits, mixed_b + (size_t)(n_tokens - 1) * D,
                    w->output, D, c->vocab_size, w->type_output);
         }
