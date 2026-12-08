@@ -294,10 +294,14 @@ static uint64_t skip_meta_value(reader_t *r, uint32_t vtype, int *is_numeric) {
         case GGUF_META_INT32:   return (uint64_t)(int64_t)read_i32(r);
         case GGUF_META_UINT64:  return read_u64(r);
         case GGUF_META_INT64:   return read_u64(r);
-        case GGUF_META_FLOAT32: { read_f32(r); *is_numeric = 0; return 0; }
-        case GGUF_META_FLOAT64: { r->pos += 8; *is_numeric = 0; return 0; }
+        /* is_numeric is optional: --list-kv's array formatter and every
+         * array-element read pass NULL. Writing through it unconditionally
+         * was a guaranteed SIGSEGV on the first FLOAT32/64/STRING element of
+         * any ARRAY metadata value (e.g. tokenizer.ggml.scores). */
+        case GGUF_META_FLOAT32: { read_f32(r); if (is_numeric) *is_numeric = 0; return 0; }
+        case GGUF_META_FLOAT64: { r->pos += 8; if (is_numeric) *is_numeric = 0; return 0; }
         case GGUF_META_BOOL:    return read_u8(r);
-        case GGUF_META_STRING:  { read_gguf_string(r); *is_numeric = 0; return 0; }
+        case GGUF_META_STRING:  { read_gguf_string(r); if (is_numeric) *is_numeric = 0; return 0; }
         case GGUF_META_ARRAY: {
             if (is_numeric) *is_numeric = 0;
             uint32_t arr_type = read_u32(r);
@@ -803,11 +807,21 @@ int model_list_tensors(const char *path) {
     uint64_t n_tensors = read_u64(&r);
     uint64_t n_metadata = read_u64(&r);
 
-    /* Skip metadata */
+    /* Skip metadata, but remember where the table starts (the split-GGUF note
+     * below needs a second pass over the same key/value stream). */
+    uint64_t split_count = 0, split_tensors = 0;
     for (uint64_t i = 0; i < n_metadata; i++) {
-        (void)read_gguf_string(&r);
+        gguf_str_t key = read_gguf_string(&r);
         uint32_t vtype = read_u32(&r);
         int dummy;
+        if (key.len == 11 && memcmp(key.str, "split.count", 11) == 0) {
+            split_count = skip_meta_value(&r, vtype, &dummy);
+            continue;
+        }
+        if (key.len == 19 && memcmp(key.str, "split.tensors.count", 19) == 0) {
+            split_tensors = skip_meta_value(&r, vtype, &dummy);
+            continue;
+        }
         skip_meta_value(&r, vtype, &dummy);
     }
 
@@ -839,6 +853,33 @@ int model_list_tensors(const char *path) {
           if (_r > 0) pos += (size_t)_r < (buf_size - pos) ? (size_t)_r : 0; \
       } while (0)
 
+      /* Split GGUFs: shard 0 of a 5-way split typically holds ONLY metadata
+       * (split.count / split.tensors.count) and has n_tensors == 0, so listing
+       * the first shard alone prints an empty table -- which is how the
+       * DeepSeek-V4.1 inventory was lost once already. Say so explicitly
+       * instead of printing "0 tensors" as if the file were empty.
+       * (split.count is usually U16, so read it during the main pass above
+       * rather than through a second, type-fragile scan.) */
+      {
+          uint64_t sc = split_count, stc = split_tensors;
+          if (sc == 0 && stc == 0) {
+              /* Fall back to the filename convention "<base>-NNNNN-of-MMMMM.gguf". */
+              const char *dash_of = strstr(path, "-of-");
+              if (dash_of) {
+                  const char *q = dash_of;
+                  while (q > path && q[-1] >= '0' && q[-1] <= '9') q--;
+                  if (dash_of - q == 5) sc = (uint64_t)atoi(dash_of + 4);
+              }
+          }
+          if (sc > 1) {
+              APPEND("# split GGUF: shard 1 of %" PRIu64 ", %" PRIu64
+                     " tensors across all shards, %" PRIu64 " in this one.\n",
+                     sc, stc, n_tensors);
+              APPEND("%s", "# Sibling-shard tensor names are NOT listed here. To inventory a\n");
+              APPEND("%s", "# split model, load it with PicoLM (it maps every shard) or list a\n");
+              APPEND("%s", "# shard that actually holds tensors.\n\n");
+          }
+      }
       APPEND("GGUF v%u: %" PRIu64 " metadata entries, %" PRIu64 " tensors\n\n",
              version, n_metadata, n_tensors);
       APPEND("%-52s %-20s %-16s %-12s %s\n",

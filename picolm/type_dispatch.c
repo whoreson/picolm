@@ -220,8 +220,7 @@ static void gemv_iq3_xxs(const void *w, const void *a, int n, float *out, int nr
 /* Standard GGUF IQ grid quants (ids 16/17/19/21/22/29). Dequantise-then-dot
  * against Q8_K: exact, and slow (no fused MAC, 256-float staging buffer per
  * block). Correctness reference first; a fused/tiled GEMM is a separate
- * measurable change. IQ1_M = 29 is currently shadowed by the internal
- * GGUF_TYPE_Q8_K marker -- see the TODO in quant.h before relying on it. */
+ * measurable change. */
 static void gemv_iq2_xxs(const void *w, const void *a, int n, float *out, int nrows) {
     (void)nrows; *out = vec_dot_iq2_xxs_q8_k(w, a, n);
 }
@@ -237,9 +236,9 @@ static void gemv_iq3_s(const void *w, const void *a, int n, float *out, int nrow
 static void gemv_iq2_s(const void *w, const void *a, int n, float *out, int nrows) {
     (void)nrows; *out = vec_dot_iq2_s_q8_k(w, a, n);
 }
-/* gemv_iq1_m is intentionally absent: IQ1_M == 29 collides with the internal
- * GGUF_TYPE_Q8_K marker, so it cannot have a table entry yet. Add it back here
- * (and in the table) once that marker moves -- see the TODO in quant.h. */
+static void gemv_iq1_m(const void *w, const void *a, int n, float *out, int nrows) {
+    (void)nrows; *out = vec_dot_iq1_m_q8_k(w, a, n);
+}
 
 static void gemv_q4_k_r4(const void *w, const void *a, int n, float *out, int nrows) {
     (void)nrows;
@@ -759,7 +758,9 @@ PICOLM_ALIGNED8 const type_info_t type_info_table[] = {
     },
     [GGUF_TYPE_IQ1_S] = {
         .act_fmt = ACT_FMT_Q8_K, .rows_per_block = 1, .fn_gemv = gemv_iq1_s,
-        .fn_gemm = NULL, .has_qgemm_d = 0, .fn_dequant_single = NULL,
+        /* Fused multi-column GEMM (decode-once across <=4 activation columns);
+         * bit-identical to the per-row GEMV, which it replaces for prefill. */
+        .fn_gemm = sgemm_iq1_s_q8_k_best, .has_qgemm_d = 0, .fn_dequant_single = NULL,
         .needs_qx = 1, .use_repacked = 0, .has_dual_scalar_path = 0,
     },
     [GGUF_TYPE_IQ3_S] = {
@@ -775,9 +776,18 @@ PICOLM_ALIGNED8 const type_info_t type_info_table[] = {
         .fn_gemm = sgemm_iq2_s_q8_k_best, .has_qgemm_d = 0, .fn_dequant_single = NULL,
         .needs_qx = 1, .use_repacked = 0, .has_dual_scalar_path = 0,
     },
-    /* IQ1_M = 29 collides with the internal GGUF_TYPE_Q8_K marker, which is a
-     * duplicate case label in this table -- see the TODO in quant.h. Left out
-     * until that is resolved so the build stays valid. */
+    /* IQ1_M: 8 three-bit sub-scales per 256-value block, no fused MAC yet.
+     * Dequantise-then-dot is exact; a VNNI/AVX2 vec_dot and a decode-once GEMM
+     * are the obvious next steps (bench before optimising: at 1.6 bit/value
+     * this is bandwidth territory, not compute). */
+    [GGUF_TYPE_IQ1_M] = {
+        .act_fmt = ACT_FMT_Q8_K, .rows_per_block = 1, .fn_gemv = gemv_iq1_m,
+        /* Same fused GEMM as IQ1_S. Hoisting the IQ1_M scale unpack + the
+         * per-8 delta masks out of the column loop is what makes this worth
+         * having: they are much more expensive than the grid gather. */
+        .fn_gemm = sgemm_iq1_m_q8_k_best, .has_qgemm_d = 0, .fn_dequant_single = NULL,
+        .needs_qx = 1, .use_repacked = 0, .has_dual_scalar_path = 0,
+    },
     /* IQ3_XXS_R4 / IQ4_XS_R8: row-interleaved variants of IQ3_XXS / IQ4_XS.
      * GEMV decodes the row and dots against Q8_K (one decode path, verified
      * against the F16 source). fn_gemm is the per-column GEMV in
@@ -937,7 +947,7 @@ PICOLM_ALIGNED8 const type_info_t type_info_table[] = {
         .has_dual_scalar_path = 0,
     },
     /* Q8_K: plain, Q8_K activations (generic fallback in matmul) */
-    [GGUF_TYPE_Q8_K] = {
+    [PICOLM_ACT_Q8_K] = {
         .act_fmt = ACT_FMT_Q8_K,
         .rows_per_block = 1,
         .fn_gemv = NULL, /* no dedicated GEMV wrapper in tensor.c */

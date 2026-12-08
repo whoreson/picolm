@@ -109,6 +109,10 @@ int main(void) {
              vec_dot_iq2_xs_q8_k_scalar, nb);
         CASE("iq1_s", sizeof(block_iq1_s), vec_dot_iq1_s_q8_k,
              vec_dot_iq1_s_q8_k_scalar, nb);
+        /* IQ1_M: 56-byte block with 8 three-bit sub-scales. Same oracle: the
+         * fused dot must equal dequantize_row_iq1_m + F32 dot. */
+        CASE("iq1_m", sizeof(block_iq1_m), vec_dot_iq1_m_q8_k,
+             vec_dot_iq1_m_q8_k_scalar, nb);
         CASE("iq3_s", sizeof(block_iq3_s), vec_dot_iq3_s_q8_k,
              vec_dot_iq3_s_q8_k_scalar, nb);
         CASE("iq2_s", sizeof(block_iq2_s), vec_dot_iq2_s_q8_k,

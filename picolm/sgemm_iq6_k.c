@@ -2029,6 +2029,58 @@ int sgemm_iq2_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const voi
                                                           (const char *)vy + (size_t)c * nb * sizeof(block_q8_K), k);
     return 1;
 }
+/* ================================================================
+ * IQ1_S / IQ1_M table fn_gemm.
+ *
+ * Neither type has a decode-once R8 engine, so without this the MoE expert
+ * prefill fell back to matmul_batch's threaded_worker per-row GEMV: one full
+ * grid gather + scale unpack per (row, token). These use the fused
+ * multi-column dot (vec_dot_iq1*_q8_k_cols), which decodes each weight block
+ * once and dots it against up to 4 activation columns, and is bit-identical to
+ * looping the single-column kernel.
+ *
+ * The gate mirrors IQ2_XXS/IQ2_S. PICOLM_IQ1M_GEMM=0 / PICOLM_IQ1S_GEMM=0
+ * disable it, for A/B timing against the per-row GEMV path.
+ * ================================================================ */
+static int sgemm_iq1_r8_noop(int nrows, int ncols, int k, const void *vx, const void *vy,
+                             float *out, size_t bs, int ith, int nth) {
+    (void)nrows;(void)ncols;(void)k;(void)vx;(void)vy;(void)out;(void)bs;(void)ith;(void)nth;
+    return 0;
+}
+int sgemm_iq1_m_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth) {
+    static int en = -1;
+    if (en < 0) { const char *e = getenv("PICOLM_IQ1M_GEMM"); en = !(e && e[0] == '0'); }
+    if (en) {
+        int r = kq_best("sgemm_iq1_m_q8_k", sgemm_iq1_r8_noop, sgemm_iq1_r8_noop,
+                        vec_dot_iq1_m_q8_k, sizeof(block_iq1_m), nrows, ncols, k, vx, vy, out, bs, ith, nth,
+                        vec_dot_iq1_m_q8_k_cols);
+        if (r) return r;
+    }
+    const int nb = k / QK_K, gpt = (nrows + nth - 1) / nth;
+    const int r0 = ith * gpt, r1 = (ith + 1) * gpt < nrows ? (ith + 1) * gpt : nrows;
+    for (int i = r0; i < r1; ++i)
+        for (int c = 0; c < ncols; ++c)
+            out[(size_t)c * bs + i] = vec_dot_iq1_m_q8_k((const char *)vx + (size_t)i * nb * sizeof(block_iq1_m),
+                                                          (const char *)vy + (size_t)c * nb * sizeof(block_q8_K), k);
+    return 1;
+}
+int sgemm_iq1_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth) {
+    static int en = -1;
+    if (en < 0) { const char *e = getenv("PICOLM_IQ1S_GEMM"); en = !(e && e[0] == '0'); }
+    if (en) {
+        int r = kq_best("sgemm_iq1_s_q8_k", sgemm_iq1_r8_noop, sgemm_iq1_r8_noop,
+                        vec_dot_iq1_s_q8_k, sizeof(block_iq1_s), nrows, ncols, k, vx, vy, out, bs, ith, nth,
+                        vec_dot_iq1_s_q8_k_cols);
+        if (r) return r;
+    }
+    const int nb = k / QK_K, gpt = (nrows + nth - 1) / nth;
+    const int r0 = ith * gpt, r1 = (ith + 1) * gpt < nrows ? (ith + 1) * gpt : nrows;
+    for (int i = r0; i < r1; ++i)
+        for (int c = 0; c < ncols; ++c)
+            out[(size_t)c * bs + i] = vec_dot_iq1_s_q8_k((const char *)vx + (size_t)i * nb * sizeof(block_iq1_s),
+                                                          (const char *)vy + (size_t)c * nb * sizeof(block_q8_K), k);
+    return 1;
+}
 int sgemm_q6_k_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth) {
     return kq_best("sgemm_q6_k_q8_k", sgemm_q6_k_q8_k_r8v, sgemm_q6_k_q8_k_r8t, vec_dot_q6_K_q8_K, sizeof(block_q6_K), nrows, ncols, k, vx, vy, out, bs, ith, nth, NULL);
 }

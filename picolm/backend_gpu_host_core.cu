@@ -2372,7 +2372,7 @@ static int matmul_dev_prof_slot(const picolm_gpu_tensor_t *t, int S) {
     case GGUF_TYPE_Q5_K: return picolm_gpu_prof_slot("pf_matmul_q5_K");
     case GGUF_TYPE_Q4_K: return picolm_gpu_prof_slot("pf_matmul_q4_K");
     case GGUF_TYPE_Q4_0: return picolm_gpu_prof_slot("pf_matmul_q4_0");
-    case GGUF_TYPE_Q8_K: return picolm_gpu_prof_slot("pf_matmul_q8_K");
+    case PICOLM_ACT_Q8_K: return picolm_gpu_prof_slot("pf_matmul_q8_K");
     case GGUF_TYPE_F16:  return picolm_gpu_prof_slot("pf_matmul_f16");
     case GGUF_TYPE_BF16: return picolm_gpu_prof_slot("pf_matmul_bf16");
     case GGUF_TYPE_F32:  return picolm_gpu_prof_slot("pf_matmul_f32");

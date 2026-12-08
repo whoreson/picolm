@@ -60,6 +60,15 @@ static int tok_hash_lookup(const tokenizer_t *t, const char *s, int len) {
 /* ---- Public API ---- */
 
 int tokenizer_load(tokenizer_t *t, const model_t *m) {
+    /* Callers declare `tokenizer_t tokenizer;` and pass it by address, so an
+     * early NULL return here used to crash on `t->bos_id` before anything was
+     * even parsed. Reset the handle first: tokenizer_free() and the many
+     * error paths then see a clean, freeable object. */
+    memset(t, 0, sizeof(*t));
+    if (!m) {
+        fprintf(stderr, "ERROR: tokenizer_load called with no model\n");
+        return -1;
+    }
     int vs = m->config.vocab_size;
     t->vocab_size = vs;
     t->bos_id = m->tok_bos_id;

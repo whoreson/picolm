@@ -737,6 +737,22 @@ static inline __m256 picolm_expf8_avx2(__m256 x)
 }
 #endif
 
+/* PicoLM-internal ACTIVATION tags.
+ *
+ * These used to live in the same enum as the on-disk GGUF tensor type ids,
+ * which was a landmine: the internal Q8_K activation tag was given the value
+ * 29, and 29 is GGML_TYPE_IQ1_M. Any GGUF holding genuine IQ1_M weights
+ * therefore read Q8_K-shaped data through an IQ1_M tensor (silent garbage),
+ * and IQ1_M could not even be given a dispatch entry (duplicate case label).
+ *
+ * The internal tags now sit ABOVE the real GGUF id range (real ids stop at
+ * 399, GGUF_TYPE_Q8_K_R8). They are only ever produced by PicoLM itself when
+ * it quantizes activations, never read from a file, so moving them is safe.
+ * do NOT add file-readable types here -- see the static assert below. */
+#define PICOLM_ACT_Q8_0       400  /* block_q8_0 (32 values)     */
+#define PICOLM_ACT_Q8_2       401  /* block_q8_2 (32 values)     */
+#define PICOLM_ACT_Q8_K       402  /* block_q8_K (256 values)    */
+
 /* GGUF tensor data types */
 typedef enum {
     GGUF_TYPE_F32   = 0,
@@ -751,33 +767,6 @@ typedef enum {
     GGUF_TYPE_Q2_K  = 10,
     GGUF_TYPE_Q3_K  = 11,
     GGUF_TYPE_Q4_K  = 12,
-    /* TODO(type-ids): GGUF_TYPE_Q8_K = 29 is a PicoLM-internal ACTIVATION tag,
-     * not a real on-disk GGUF/GGML tensor type id. It works, and nothing reads
-     * a file and dispatches on it, so it is left alone deliberately -- but it
-     * is wrong in two ways that will bite anyone extending the type table:
-     *
-     *   1. The real id for on-disk Q8_K is GGML_TYPE_Q8_K = 15 (see
-     *      ggml/include/ggml.h in ik_llama.cpp / llama.cpp). 29 is
-     *      GGML_TYPE_IQ1_M. So a GGUF whose tensors are genuinely IQ1_M puts
-     *      29 in tinfos[i].type, which lands on THIS table entry instead of an
-     *      IQ1_M one. Nothing in-tree produces such a file, but the failure
-     *      would be silent (Q8_K-shaped reads of IQ1_M data), not an error.
-     *
-     *   2. Even using 15 here would not be a fix: llama.cpp's block_q8_K is
-     *      596 bytes (float d; float sum; int8 qs[256]; int16 bsums[16]),
-     *      while PicoLM's block_q8_K below is 292 bytes -- it drops `sum`. The
-     *      two layouts are not interchangeable, so PicoLM cannot read real
-     *      Q8_K tensor data until `sum` is added (which shifts every qs/bsums
-     *      offset and touches all Q8_K kernels).
-     *
-     * If that ever needs fixing, the clean form is to move internal tags OUT of
-     * the GGUF id space entirely (e.g. rename to PICOLM_ACT_Q8_K with a value
-     * above 399, the highest id in ik_llama's ggml_type), free 29 for IQ1_M,
-     * and add a static assert that keeps future internal tags above the real
-     * range. Note also the adjacent trap documented on GGUF_TYPE_IQ4_NL_R4
-     * below: `general.file_type` (LLAMA_FTYPE_MOSTLY_*) is a THIRD, unrelated
-     * enum, and it is the usual source of confusion here. */
-    GGUF_TYPE_Q8_K = 29,  /* internal: Q8_K intermediate quantization (see TODO above) */
     GGUF_TYPE_Q6_K       = 14,
     GGUF_TYPE_Q4_0_4_4   = 31,  /* 4-row interleaved Q4_0, blocklen=4 (pre-repacked) */
     GGUF_TYPE_Q4_0_4_8   = 32,  /* 4-row interleaved Q4_0, blocklen=8 (pre-repacked, I8MM target) */
@@ -833,9 +822,9 @@ typedef enum {
     GGUF_TYPE_IQ1_S      = 19,  /* 1-bit sign grid + delta */
     GGUF_TYPE_IQ3_S      = 21,  /* 3-bit grid + signs */
     GGUF_TYPE_IQ2_S      = 22,  /* 2-bit grid + signs */
-    GGUF_TYPE_IQ1_M      = 29,  /* 1-bit, multi-block scale (see TODO on
-                                 * GGUF_TYPE_Q8_K above: that internal marker
-                                 * currently occupies this id) */
+    GGUF_TYPE_IQ1_M      = 29,  /* 1-bit, multi-block (8) scale; 56-byte block.
+                                 * Was unusable until the internal activation tags
+                                 * moved to PICOLM_ACT_* (>= 400). */
 } gguf_type_t;
 
 /* One past the highest type ID, for table sizing */
@@ -2114,6 +2103,8 @@ int sgemm_iq6_k_q8_k_best(int nrows, int ncols, int k, const void *vx, const voi
 int sgemm_iq3_xxs_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq2_xxs_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq2_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
+int sgemm_iq1_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
+int sgemm_iq1_m_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq3_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq3_s_q8_k_r8t(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq3_s_q8_k_r8v(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
@@ -2161,6 +2152,11 @@ void dequantize_row_iq2_xs(const void *src, float *dst, int n);
 void dequantize_row_iq1_s(const void *src, float *dst, int n);
 void dequantize_row_iq3_s(const void *src, float *dst, int n);
 void dequantize_row_iq2_s(const void *src, float *dst, int n);
+/* IQ1 grid delta (ggml's IQ1S_DELTA). Shared by quant.c's IQ1_S/IQ1_M
+ * dequantizers and by tests/check_iq1_m.c, so the constant lives here rather
+ * than being duplicated in the test. */
+#define PICOLM_IQ1S_DELTA 0.125f
+
 void dequantize_row_iq1_m(const void *src, float *dst, int n);
 float vec_dot_iq2_xxs_q8_k(const void *vx, const void *vy, int n);
 /* NC columns at once for one IQ2_XXS weight row: decode shared across columns,
@@ -2174,6 +2170,8 @@ float vec_dot_iq2_s_q8_k(const void *vx, const void *vy, int n);
 /* NC columns at once for one IQ2_S weight row: decode shared across columns,
  * bit-identical to NC calls of vec_dot_iq2_s_q8_k(). */
 void vec_dot_iq2_s_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res);
+void vec_dot_iq1_s_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res);
+void vec_dot_iq1_m_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res);
 float vec_dot_iq1_m_q8_k(const void *vx, const void *vy, int n);
 /* Scalar reference for each of the above: dequantize-then-dot, transcribed
  * from ggml-quants.c. Exposed so tests/check_iq_gemv.c can use it as the

@@ -34,7 +34,7 @@ int sgemm_q6_k_r4_q8_k(int nrows, int ncols, int k,
      * * (k/256), since sizeof(block_q6_K_R4) == 4*sizeof(block_q6_K)). */
     const size_t row_bytes = gguf_type_row_size(GGUF_TYPE_Q6_K_R4, k);
     const size_t group_bytes = row_bytes * 4;
-    const size_t q8k_row_bytes = gguf_type_row_size(GGUF_TYPE_Q8_K, k);
+    const size_t q8k_row_bytes = gguf_type_row_size(PICOLM_ACT_Q8_K, k);
 
     int start_col = (ncols * ith) / nth;
     int end_col = (ncols * (ith + 1)) / nth;

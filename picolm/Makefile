@@ -823,10 +823,28 @@ check_r4_gemv: tests/check_r4_gemv.c quant.c $(SGEMM_SRCS)
 	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ tests/check_r4_gemv.c quant.c $(SGEMM_SRCS) \
 	    -lm -lpthread -fopenmp
 
+# IQ1 multi-column (decode-once) dots must equal the single-column kernels
+# exactly, for every (nb, ncols) shape. guards the MoE prefill GEMM.
+check_iq1_cols: tests/check_iq1_cols.c quant.c $(SGEMM_SRCS)
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ tests/check_iq1_cols.c quant.c $(SGEMM_SRCS) \
+	    -lm -lpthread -fopenmp
+
+.PHONY: check-iq1
+check-iq1: check_iq1_m check_iq1_cols
+	./check_iq1_m
+	./check_iq1_cols
+
 # Differential test for the IQ grid-quant GEMV kernels (IQ2_XXS/2_XS/1_S/3_S/2_S):
 # synthetic blocks vs the scalar vec_dot_iq*_q8_k_scalar() oracle. No model file.
 check_iq_gemv: tests/check_iq_gemv.c quant.c $(SGEMM_SRCS)
 	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ tests/check_iq_gemv.c quant.c $(SGEMM_SRCS) \
+	    -lm -lpthread -fopenmp
+
+# IQ1_M / IQ1_S: block-stride assert + dequant vs an independent reference +
+# the IQ1_M x Q8_K dot that every decode GEMV uses. IQ1_M (GGUF type 29) only
+# became loadable once the internal activation tags moved to PICOLM_ACT_*.
+check_iq1_m: tests/check_iq1_m.c quant.c $(SGEMM_SRCS)
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ tests/check_iq1_m.c quant.c $(SGEMM_SRCS) \
 	    -lm -lpthread -fopenmp
 
 # Dequantizer round-trip check for the newest row-interleaved formats: builds a
