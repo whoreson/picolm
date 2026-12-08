@@ -5,22 +5,24 @@
 #include "quant.h"
 #include "steer.h"
 
-/* qprobe helpers (defined in qprobe_picolm.c, compiled under PICOLM_QPROBE) */
-#ifdef PICOLM_QPROBE
+/* qprobe helpers (qprobe_picolm.c, always linked -- see MODEL_SRCS).
+ *
+ * These used to sit behind `#ifdef PICOLM_QPROBE`, but nothing ever defines
+ * that symbol: the Makefile does not, and qprobe_picolm.c is compiled into
+ * every build unconditionally, no-opping at runtime when PICOLM_QPROBE is
+ * unset. So the #ifdef silently replaced every hook in this file with a no-op
+ * macro and ONLY model_qwen4.c (which declares them without a guard) could
+ * dump anything. That is why a qprobe run on a non-Qwen4 model produced a dump
+ * with no arch/n_vocab/pos and failed the comparability gate. Declare them
+ * unconditionally; the runtime gate in qp_on() is the only gate needed. */
 extern void qprobe_begin(const char*, const char*, const char*, int, int);
 extern void qprobe_layer(int, const char*, const float*, int, int);
+extern void qprobe_final(const float*, int, int);
 extern void qprobe_logits(const float*, int, int);
 extern void qprobe_end(void);
 extern int  qprobe_enabled(void);
 extern int  qprobe_target_pos(void);
 static int qp_at(int pos) { return pos == qprobe_target_pos(); }
-#else
-#define qprobe_begin(...) do {} while(0)
-#define qprobe_layer(...) do {} while(0)
-#define qprobe_logits(...) do {} while(0)
-#define qprobe_end() do {} while(0)
-#define qp_at(p) (0)
-#endif
 
 /* qprobe model/prompt helpers (used by both qprobe and non-qprobe builds) */
 static const char *qprobe_model(model_t *m) { return "?"; }
@@ -4057,11 +4059,13 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
 
     /* qprobe: emit metadata once per forward pass */
     if (qp_at(pos)) {
-        const char *arch = "qwen35";
-        if (c->is_gpt2) arch = "gpt2";
-        else if (c->is_gptneox) arch = "gptneox";
-        else if (c->is_deepseek2) arch = "deepseek2";
-        else if (c->is_spark25) arch = "spark2_5";
+        const char *arch = c->arch_name[0] ? c->arch_name : "qwen35";
+        if (!c->arch_name[0]) {
+            if (c->is_gpt2) arch = "gpt2";
+            else if (c->is_gptneox) arch = "gptneox";
+            else if (c->is_deepseek2) arch = "deepseek2";
+            else if (c->is_spark25) arch = "spark2_5";
+        }
         qprobe_begin(arch, qprobe_model(m), qprobe_prompt(m), c->vocab_size, pos);
     }
 
@@ -6312,6 +6316,32 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
     run_state_t *s = &m->state;
     int dim = c->n_embd, n_ffn = c->n_ffn;
     int bi;
+    /* qprobe: this batched prefill is a separate code path from
+     * model_forward_range() and used to emit NO captures at all, so a qprobe
+     * run against it failed the comparability gate (arch/n_vocab/pos missing)
+     * and produced nothing to diff. Emit the same capture points here:
+     *   l%d_res_in - the residual entering layer l (an x_batch row), which is
+     *                what llama.cpp's llama_get_embeddings_layer_inp(il) holds;
+     *   final      - the normed last-token hidden state before the LM head.
+     * Only the probe target token is captured, same as the per-token path. */
+    const int qp_pos = qprobe_target_pos();
+    const int qp_tok = (qp_pos >= start_pos && qp_pos < start_pos + n_tokens)
+                     ? qp_pos - start_pos : -1;
+    if (qp_tok >= 0) {
+        /* Prefer the GGUF's own spelling: the reference reports
+         * "qwen35moe" where this used to say "qwen35", which alone was enough
+         * to block the comparator. Fall back to the flag-derived name when the
+         * arch string was not captured. */
+        const char *arch = c->arch_name[0] ? c->arch_name : "qwen35";
+        if (!c->arch_name[0]) {
+            if (c->is_gpt2) arch = "gpt2";
+            else if (c->is_gptneox) arch = "gptneox";
+            else if (c->is_deepseek2) arch = "deepseek2";
+            else if (c->is_spark25) arch = "spark2_5";
+        }
+        qprobe_begin(arch, qprobe_model(m), qprobe_prompt(m), c->vocab_size, qp_pos);
+    }
+
     int n_heads = c->n_heads, n_kv_heads = c->n_kv_heads, head_dim = c->head_dim;
     int kv_dim = n_kv_heads * head_dim;
     int q_dim = n_heads * head_dim, seq_len = c->max_seq_len;
@@ -6528,6 +6558,11 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
 #endif
         layer_weights_t *lw = &w->layers[l];
         BENCH_LAYER_START();
+
+        /* qprobe l%d_res_in: residual entering this layer. x_batch is
+         * dim-strided; see the stride notes above the prefill arena. */
+        if (qp_tok >= 0)
+            qprobe_layer(l, "in", x_batch + (size_t)qp_tok * dim, dim, qp_pos);
 
 #ifdef PICOLM_VIZ
         /* Layer skip: toggled by VNC mouse click, zero overhead when unused */
@@ -7287,8 +7322,13 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
 #ifdef PICOLM_GPU
     if (gpu_ok) tensor_set_gpu_tensor((picolm_gpu_tensor_t *)m->gpu.output, gpu_dev); else tensor_set_gpu_tensor(NULL, 0);
 #endif
+    if (qp_tok >= 0) qprobe_final(s->x, dim, qp_pos);
     matmul(s->logits, s->x, w->output, dim, c->vocab_size, w->type_output);
     tensor_set_repacked(NULL);
+    if (qp_tok >= 0) {
+        qprobe_logits(s->logits, c->vocab_size, qp_pos);
+        qprobe_end();
+    }
 
     /* DEBUG: dump top-5 logits for last prefill token */
     if (getenv("PICOLM_DBG_PREFILL")) {

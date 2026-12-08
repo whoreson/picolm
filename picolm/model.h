@@ -74,6 +74,12 @@ typedef struct {
     int is_granite;     /* 1 if model architecture is granite (IBM Granite 4.x) */
     int is_mistral3;    /* 1 if model architecture is mistral3 (Mistral/Ministral 3) */
     int is_ergo;        /* 1 if model architecture is ergo (Amazon Ergo) */
+    /* general.architecture exactly as spelled in the GGUF ("" if unknown).
+     * Only used for reporting: --list-kv already shows it, and the qprobe
+     * dumps must name the same arch as the llama.cpp reference or the
+     * comparator refuses to diff them ("qwen35" vs "qwen35moe" was enough
+     * to block every non-Qwen4 qprobe run). */
+    char arch_name[32];
     /* Model-specified scaling factors (Granite 4.x stores these explicitly).
      * 0.0 / 1.0f = default (no scaling). Applied in model_forward_range(). */
     float attn_score_scale; /* attention-logit scale; 0 = 1/sqrt(head_dim) */

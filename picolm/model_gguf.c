@@ -1400,6 +1400,13 @@ int parse_gguf(model_t *m, int max_seq_len) {
             gguf_str_t arch;
             if (vtype == GGUF_META_STRING) {
                 arch = read_gguf_string(&r);
+                /* Keep the spelling for reporting (qprobe arch field). */
+                {
+                    size_t _an = arch.len < sizeof(cfg->arch_name) - 1
+                               ? (size_t)arch.len : sizeof(cfg->arch_name) - 1;
+                    memcpy(cfg->arch_name, arch.str, _an);
+                    cfg->arch_name[_an] = '\0';
+                }
                 /* Check if architecture value contains "qwen3" (qwen3 or qwen35) */
                 for (uint64_t k = 0; k + 5 <= arch.len; k++) {
                     if (arch.str[k] == 'q' && arch.str[k+1] == 'w' && arch.str[k+2] == 'e' &&

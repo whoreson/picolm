@@ -52,7 +52,10 @@ static int qprobe_on(void) { return qprobe_enabled(); }
 static int qprobe_at(int pos) { return pos == qprobe_target_pos(); }
 static const char *qprobe_arch(model_t *m) {
     static char b[64];
-    snprintf(b, sizeof b, "%s", m->config.is_qwen4 ? "qwen4exp" : "?");
+    if (m->config.arch_name[0])
+        snprintf(b, sizeof b, "%s", m->config.arch_name);
+    else
+        snprintf(b, sizeof b, "%s", m->config.is_qwen4 ? "qwen4exp" : "?");
     return b;
 }
 static const char *qprobe_model(model_t *m) { (void)m; return "?"; }
