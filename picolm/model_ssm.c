@@ -4024,6 +4024,7 @@ typedef struct {
     int n_v_heads;
     int head_v_dim;
     float eps;
+    int use_sigmoid;     /* Qwen4: sigmoid(z) instead of silu(z) */
 } gatednorm_ctx_t;
 
 static void ssm_gatednorm_task(int task, void *ctxp) {
@@ -4048,9 +4049,11 @@ static void ssm_gatednorm_task(int task, void *ctxp) {
     for (int d = 0; d < hd; d++) nrm += out_head[d] * out_head[d];
     nrm = 1.0f / sqrtf(nrm / (float)hd + c->eps);
 
-    /* out = out * nrm * norm_w * silu(z), fused.
+    /* out = out * nrm * norm_w * gate(z), fused.
+     * gate(z) = silu(z) = z/(1+exp(-z)) for Qwen3.x, sigmoid(z) = 1/(1+exp(-z)) for Qwen4.
      * Same operations in the same order as the previous loop body, so the
-     * result stays bit-identical. */
+     * result stays bit-identical within each mode. */
+    const int use_sigmoid = c->use_sigmoid;
 #ifdef PICOLM_HAVE_EXP256
     { const __m256 one = _mm256_set1_ps(1.0f);
       const __m256 nrmv = _mm256_set1_ps(nrm);
@@ -4058,22 +4061,25 @@ static void ssm_gatednorm_task(int task, void *ctxp) {
       for (; d + 7 < hd; d += 8) {
           __m256 zv = _mm256_loadu_ps(z_head + d);
           __m256 e = picolm_exp256_ps(_mm256_sub_ps(_mm256_setzero_ps(), zv));
-          __m256 silu_z = _mm256_div_ps(zv, _mm256_add_ps(one, e));
+          __m256 denom = _mm256_add_ps(one, e);
+          __m256 gate_z = use_sigmoid ? _mm256_div_ps(one, denom) : _mm256_div_ps(zv, denom);
           __m256 v = _mm256_loadu_ps(out_head + d);
           __m256 w = _mm256_loadu_ps(nw + d);
           _mm256_storeu_ps(out_head + d,
               _mm256_mul_ps(_mm256_mul_ps(v, nrmv),
-                            _mm256_mul_ps(w, silu_z)));
+                            _mm256_mul_ps(w, gate_z)));
       }
       for (; d < hd; d++) {
           float zv = z_head[d];
-          out_head[d] = out_head[d] * nrm * nw[d] * zv * (1.0f / (1.0f + expf(-zv)));
+          float eg = 1.0f / (1.0f + expf(-zv));
+          out_head[d] = out_head[d] * nrm * nw[d] * (use_sigmoid ? eg : zv * eg);
       }
     }
 #else
     for (int d = 0; d < hd; d++) {
         float zv = z_head[d];
-        out_head[d] = out_head[d] * nrm * nw[d] * zv * (1.0f / (1.0f + expf(-zv)));
+        float eg = 1.0f / (1.0f + expf(-zv));
+        out_head[d] = out_head[d] * nrm * nw[d] * (use_sigmoid ? eg : zv * eg);
     }
 #endif
 }
@@ -4241,9 +4247,15 @@ void ssm_prefill_layer(model_t *m, run_state_t *s,
 #define _SSM_SKIP(idx) ssm_step_skipped(idx)
 #define _SSM_STEP_GUARD(idx) if (!_SSM_SKIP(idx))
 /* 1. Batched RMSNorm (write to local ssm_xb with stride dim) */
+    /* Qwen4: the HC mixer already normalised the input; skip when ssm_no_input_norm. */
     if (!_SSM_SKIP(1)) {
-    for (bi = 0; bi < n_tokens; bi++)
-        rmsnorm(ssm_xb + bi * dim, x_batch + bi * dim, s->attn_norm_w[l], dim, eps);
+    if (s->ssm_no_input_norm) {
+        for (bi = 0; bi < n_tokens; bi++)
+            memcpy(ssm_xb + bi * dim, x_batch + bi * dim, (size_t)dim * sizeof(float));
+    } else {
+        for (bi = 0; bi < n_tokens; bi++)
+            rmsnorm(ssm_xb + bi * dim, x_batch + bi * dim, s->attn_norm_w[l], dim, eps);
+    }
     }
     _SSM_STEP_TMR(0);
 
@@ -4826,6 +4838,7 @@ void ssm_prefill_layer(model_t *m, run_state_t *s,
         gnc.n_v_heads = n_v_heads;
         gnc.head_v_dim = head_v_dim;
         gnc.eps = eps;
+        gnc.use_sigmoid = s->ssm_gate_sigmoid;
         tensor_parallel_for(n_tokens * n_v_heads, ssm_gatednorm_task, &gnc);
     }
     if (l == 0 && _SSM_DBG) {
@@ -4995,7 +5008,8 @@ void ssm_prefill_layer(model_t *m, run_state_t *s,
     _SSM_STEP_TMR(9);
 
     /* 10. Residual add (batched) */
-    if (!_SSM_SKIP(10))
+    /* Qwen4: ssm_skip_residual means the caller (HC combine) handles the residual. */
+    if (!s->ssm_skip_residual && !_SSM_SKIP(10))
     for (bi = 0; bi < n_tokens; bi++) {
         float *a = x_batch + bi * dim, *b = xb2_batch + bi * xb2_stride;
         for (int d = 0; d < dim; d++) a[d] += b[d];
@@ -5008,6 +5022,8 @@ void ssm_prefill_layer(model_t *m, run_state_t *s,
     _SSM_STEP_TMR(10);
 
     /* 11. Batched FFN (if present) */
+    /* Qwen4: ssm_skip_residual means caller handles FFN via HC mix/MoE/combine. */
+    if (!s->ssm_skip_residual) {
     if (c->has_moe) {
         for (bi = 0; bi < n_tokens; bi++) {
             rmsnorm(ssm_xb + bi * dim, x_batch + bi * dim, s->post_attn_norm_w[l], dim, eps);
@@ -5085,6 +5101,7 @@ void ssm_prefill_layer(model_t *m, run_state_t *s,
             for (int d = 0; d < dim; d++) a[d] += b[d];
         }
     }
+    } /* end: if (!s->ssm_skip_residual) */
 #ifdef PICOLM_SSM_VERIFY
     if (l <= 4 && _SSM_DBG) {
         int lt = n_tokens - 1;

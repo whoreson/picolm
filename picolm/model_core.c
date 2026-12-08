@@ -5,6 +5,31 @@
 #include "quant.h"
 #include "steer.h"
 
+/* qprobe helpers (defined in qprobe_picolm.c, compiled under PICOLM_QPROBE) */
+#ifdef PICOLM_QPROBE
+extern void qprobe_begin(const char*, const char*, const char*, int, int);
+extern void qprobe_layer(int, const char*, const float*, int, int);
+extern void qprobe_logits(const float*, int, int);
+extern void qprobe_end(void);
+extern int  qprobe_enabled(void);
+extern int  qprobe_target_pos(void);
+static int qp_at(int pos) { return pos == qprobe_target_pos(); }
+#else
+#define qprobe_begin(...) do {} while(0)
+#define qprobe_layer(...) do {} while(0)
+#define qprobe_logits(...) do {} while(0)
+#define qprobe_end() do {} while(0)
+#define qp_at(p) (0)
+#endif
+
+/* qprobe model/prompt helpers (used by both qprobe and non-qprobe builds) */
+static const char *qprobe_model(model_t *m) { return "?"; }
+static const char *qprobe_prompt(model_t *m) {
+    (void)m;
+    const char *p = getenv("PICOLM_QPROBE_PROMPT");
+    return p ? p : "";
+}
+
 /* SSM verification debug: guarded by compile-time PICOLM_SSM_VERIFY define.
  * When undefined, the macro expands to 0, eliminating all debug code at compile time.
  * When defined, falls back to _SSM_DBG for runtime toggle. */
@@ -3028,6 +3053,7 @@ float *model_forward_glm5(model_t *m, int token, int pos);
 float *model_forward_deepseek2(model_t *m, int token, int pos);
 float *model_forward_prefill_deepseek2(model_t *m, const int *tokens, int n_tokens, int start_pos, volatile int *interrupt);
 float *model_forward_prefill_glm5(model_t *m, const int *tokens, int n_tokens, int start_pos, volatile int *interrupt);
+float *model_forward_prefill_qwen4(model_t *m, const int *tokens, int n_tokens, int start_pos, volatile int *interrupt);
 /* ---- SenseNova-Loop forward pass (mHC 2-stream routing + looped blocks) ----
  * model_forward_sensenova is declared in model_internal.h along with the
  * shared mHC router-finish / merge primitives. */
@@ -4029,6 +4055,16 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
                 pos, s->x[0],s->x[1],s->x[2],s->x[3],s->x[4],s->x[5],s->x[6],s->x[7]);
     }
 
+    /* qprobe: emit metadata once per forward pass */
+    if (qp_at(pos)) {
+        const char *arch = "qwen35";
+        if (c->is_gpt2) arch = "gpt2";
+        else if (c->is_gptneox) arch = "gptneox";
+        else if (c->is_deepseek2) arch = "deepseek2";
+        else if (c->is_spark25) arch = "spark2_5";
+        qprobe_begin(arch, qprobe_model(m), qprobe_prompt(m), c->vocab_size, pos);
+    }
+
     /* 2. Transformer layers
      * Skip MTP (Multi-Token Prediction) layers at the end.
      * MTP layers have "nextn." tensors and are used for speculative
@@ -4064,6 +4100,11 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
         gpu_layer_weights_t *gl = &m->gpu.layers[l];
 #endif
         int ri = 2 + l * 9;
+
+        /* qprobe: emit l%d_res_in (residual entering this layer) */
+        if (qp_at(pos)) {
+            qprobe_layer(l, "in", s->x, dim, pos);
+        }
 
 #ifdef PICOLM_VIZ
         /* Layer skip: toggled by VNC mouse click, zero overhead when unused */
@@ -4601,6 +4642,12 @@ ffn_done:
         fprintf(stderr, "\n");
     }
     }   /* end if (do_output) */
+
+    /* qprobe: emit logits and close */
+    if (qp_at(pos)) {
+        qprobe_logits(s->logits, c->vocab_size, pos);
+        qprobe_end();
+    }
 
     return s->logits;
 }
@@ -6195,23 +6242,13 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
         return model_forward(m, tokens[0], start_pos);
     }
 
-    /* Qwen4: per-token prefill (HC residual is hc-wide; batched path not
-     * implemented). The LM head is skipped for every token but the last. */
+    /* Qwen4: batched prefill with HC streams, QSA attention, PLE, MoE.
+     * Falls back to per-token for n_tokens==1 (bitwise identity). */
     if (m->config.is_qwen4) {
         g_is_prefill = 1;
-        /* Tell the dumper where "the last prompt token" is. Without this the
-         * sentinel in qprobe_picolm.c stays unresolved and the first forward
-         * call (pos start_pos) is captured instead -- which is pos 0, not the
-         * last prompt token the reference reports. */
-        if (n_tokens > 0) qprobe_set_last_pos(start_pos + n_tokens - 1);
-        for (int i = 0; i < n_tokens; i++) {
-            if (interrupt && *interrupt) break;
-            m->state.q4.skip_logits = (i + 1 < n_tokens);
-            (void)model_forward(m, tokens[i], start_pos + i);
-        }
-        m->state.q4.skip_logits = 0;
+        float *ret = model_forward_prefill_qwen4(m, tokens, n_tokens, start_pos, interrupt);
         g_is_prefill = 0;
-        return m->state.logits;
+        return ret;
     }
     /* TODO: Gemma-3n batched prefill not yet implemented -- falls back to per-token forward */
     if (m->config.is_gemma3n) {
@@ -6266,6 +6303,9 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
         g_is_prefill = 0;
         return ret;
     }
+
+    /* Tell the dumper where "the last prompt token" is (for standard arches). */
+    if (n_tokens > 0) qprobe_set_last_pos(start_pos + n_tokens - 1);
 
     model_config_t *c = &m->config;
     model_weights_t *w = &m->weights;

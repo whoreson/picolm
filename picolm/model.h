@@ -865,6 +865,7 @@ typedef struct {
     int mhc_sublayer_only;             /* SenseNova mHC: ssm_forward stops after the SSM out-proj; caller merges + FFNs */
     int ssm_no_input_norm;             /* Qwen4: input already normalised by the HC mixer; skip attn_norm */
     int ssm_gate_sigmoid;              /* Qwen4: gated-norm uses sigmoid(z) instead of silu(z) */
+    int ssm_skip_residual;             /* Qwen4: caller handles residual (HC combine); skip steps 10-11 */
     float *ssm_norm_w[MAX_LAYERS];     /* [head_v_dim] F32 */
     float *ssm_dt_w[MAX_LAYERS];       /* [dt_rank] F32 */
     float *ssm_a_w[MAX_LAYERS];        /* [dt_rank] F32 */

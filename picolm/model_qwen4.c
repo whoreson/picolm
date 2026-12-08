@@ -65,6 +65,7 @@ static const char *qprobe_prompt(model_t *m) {
 #include "tensor.h"
 #include "quant.h"
 
+
 /* GGUF tensor type id for FP8 E4M3 (ggml GGML_TYPE_F8_E4M3). PicoLM has no
  * general support for it; it is decoded locally for the PLE table only. */
 #define Q4_TYPE_F8_E4M3 43
@@ -762,4 +763,465 @@ float *model_forward_qwen4(model_t *m, int token, int pos) {
     matmul(s->logits, st->mixed, w->output, D, c->vocab_size, w->type_output);
     if (qprobe_at(pos)) qprobe_logits(s->logits, c->vocab_size, pos);
     return s->logits;
+}
+/* ------------------------------------------------------------- */
+/* Batched HC helpers                                                       */
+/* ------------------------------------------------------------- */
+
+/* Batched HC mix for n_tokens simultaneously.
+ * Layout: res [N][hc][D], xn [N][hc][D], g [N][hc][D],
+ *         lo [N][lr], mixed [N][D], inj [N][hc].
+ * The down/inject/up weights are shared across all tokens. */
+static void q4_hc_mix_batch(const model_t *m, int n_tokens,
+                            const float *res,       /* [N][hc][D] */
+                            const float *wnorm,      /* [hc][D] shared */
+                            const void *down, gguf_type_t t_down,
+                            const void *inject_w, gguf_type_t t_inject,
+                            const void *up, gguf_type_t t_up,
+                            float *mixed,            /* [N][D] out */
+                            float *inj_out,          /* [N][hc] out, NULL for final */
+                            float *hc_xn_b,          /* [N][hc][D] scratch */
+                            float *hc_g_b,           /* [N][hc][D] scratch */
+                            float *hc_lo_b)          /* [N][lr] scratch */
+{
+    const model_config_t *c = &m->config;
+    const int D = c->n_embd, hc = c->q4_hc, HD = D * hc, lr = c->q4_hc_lr;
+    const float inv_hc = 1.0f / (float)hc;
+    int saved_threads = tensor_get_n_threads();
+    int nth = tensor_get_n_threads();
+
+    /* Step 1: RMSNorm per stream, per token */
+    {
+        int total_streams = n_tokens * hc;
+#pragma omp parallel for num_threads(nth)
+        for (int ts = 0; ts < total_streams; ts++) {
+            int t = ts / hc, s = ts % hc;
+            rmsnorm(hc_xn_b + (size_t)t * HD + (size_t)s * D,
+                    res + (size_t)t * HD + (size_t)s * D,
+                    wnorm + (size_t)s * D, D, c->rms_norm_eps);
+        }
+    }
+
+    /* Step 2: Low-rank down [N][HD] x [HD][lr] -> [N][lr] */
+    matmul_batch(hc_lo_b, hc_xn_b, n_tokens, down, HD, lr, t_down);
+    {
+        int total = n_tokens * lr;
+#pragma omp parallel for num_threads(nth)
+        for (int i = 0; i < total; i++) hc_lo_b[i] *= inv_hc;
+    }
+
+    /* Step 3: Inject logits [N][HD] x [HD][hc] -> [N][hc] */
+    if (inject_w && inj_out) {
+        matmul_batch(inj_out, hc_xn_b, n_tokens, inject_w, HD, hc, t_inject);
+        int total = n_tokens * hc;
+#pragma omp parallel for num_threads(nth)
+        for (int i = 0; i < total; i++) inj_out[i] *= inv_hc;
+    }
+
+    /* Step 4: SiLU on lo [N][lr] */
+    {
+        int total = n_tokens * lr;
+#pragma omp parallel for num_threads(nth)
+        for (int i = 0; i < total; i++)
+            hc_lo_b[i] /= (1.0f + expf(-hc_lo_b[i]));
+    }
+
+    /* Step 5: Up projection [N][lr] x [lr][HD] -> [N][HD] */
+    matmul_batch(hc_g_b, hc_lo_b, n_tokens, up, lr, HD, t_up);
+
+    /* Step 6: Gated mean per token */
+#pragma omp parallel for num_threads(nth)
+    for (int t = 0; t < n_tokens; t++) {
+        const float *t_xn = hc_xn_b + t * HD;
+        const float *t_g  = hc_g_b  + t * HD;
+        float *t_out = mixed + t * D;
+        memset(t_out, 0, (size_t)D * sizeof(float));
+        for (int s = 0; s < hc; s++) {
+            const float *xs = t_xn + (size_t)s * D;
+            const float *gs = t_g  + (size_t)s * D;
+            for (int d = 0; d < D; d++)
+                t_out[d] += xs[d] / (1.0f + expf(-gs[d]));
+        }
+        for (int d = 0; d < D; d++) t_out[d] *= inv_hc;
+    }
+
+    tensor_set_n_threads(saved_threads);
+}
+
+/* Batched HC combine: res[t][s][d] += y[t][d] * 2*sigmoid(inj[t][s]) */
+static void q4_hc_combine_batch(const model_t *m, int n_tokens,
+                                float *res,          /* [N][hc][D] */
+                                const float *y,      /* [N][D] */
+                                const float *inj)    /* [N][hc] */
+{
+    const int D = m->config.n_embd, hc = m->config.q4_hc, HD = D * hc;
+#pragma omp parallel for
+    for (int t = 0; t < n_tokens; t++) {
+        float *t_res = res + (size_t)t * (size_t)HD;
+        const float *t_y   = y   + (size_t)t * D;
+        const float *t_inj = inj + (size_t)t * hc;
+        for (int s = 0; s < hc; s++) {
+            float w = 2.0f / (1.0f + expf(-t_inj[s]));
+            float *r = t_res + (size_t)s * D;
+            for (int d = 0; d < D; d++) r[d] += t_y[d] * w;
+        }
+    }
+}
+
+/* ------------------------------------------------------------- */
+/* Batched prefill                                                    */
+/* ------------------------------------------------------------- */
+/* Batched Qwen4 prefill. Follows the GLM5 pattern:              */
+/*   - n_tokens==1 delegates to model_forward() for identity     */
+/*   - Small batches use per-token loop (ssm_forward is          */
+/*     inherently sequential; batched matmul is slower than      */
+/*     gemv for small N)                                         */
+/*   - Large batches (>256 tokens, or forced) use batched      */
+/*     HC mix + batched matmul for projections                   */
+/*   - PICOLM_Q4_NO_BATCH forces per-token path                  */
+/*   - PICOLM_Q4_FORCE_BATCH forces batched path                 */
+/* ------------------------------------------------------------- */
+
+#ifndef Q4_PREFILL_BATCH_THRESH
+#define Q4_PREFILL_BATCH_THRESH 256
+#endif
+
+float *model_forward_prefill_qwen4(model_t *m, const int *tokens, int n_tokens,
+                                   int start_pos, volatile int *interrupt)
+{
+    model_config_t *c = &m->config;
+    run_state_t *s = &m->state;
+
+    if (!kv_mirror_ensure(m)) return s->logits;
+    if (!qwen4_state_ensure(m)) return s->logits;
+    qwen4_state_t *qst = &s->q4;
+
+    /* n_tokens==1: delegate to single-token path for bitwise identity */
+    if (n_tokens == 1) {
+        qst->skip_logits = 0;
+        return model_forward(m, tokens[0], start_pos);
+    }
+
+    if (n_tokens > 0) qprobe_set_last_pos(start_pos + n_tokens - 1);
+
+    /* Decide batched vs per-token */
+    static int q4_no_batch = -1;
+    static int q4_force_batch = -1;
+    if (q4_no_batch < 0) q4_no_batch = (getenv("PICOLM_Q4_NO_BATCH") != NULL);
+    if (q4_force_batch < 0) q4_force_batch = (getenv("PICOLM_Q4_FORCE_BATCH") != NULL);
+
+    int use_batched = !q4_no_batch && (q4_force_batch || n_tokens > Q4_PREFILL_BATCH_THRESH);
+
+    if (!use_batched) {
+        /* Per-token loop: fastest for small batches because ssm_forward()
+         * has per-token recurrence state and batched matmul has overhead.
+         * Each model_forward() call handles its own qprobe begin/end. */
+        for (int i = 0; i < n_tokens; i++) {
+            if (interrupt && *interrupt) break;
+            qst->skip_logits = (i + 1 < n_tokens);
+            (void)model_forward(m, tokens[i], start_pos + i);
+        }
+        qst->skip_logits = 0;
+        return s->logits;
+    }
+
+    /* qprobe: the batched path needs its own begin/end since it doesn't
+     * call model_forward() which would handle it. */
+    qprobe_begin(qprobe_arch(m), qprobe_model(m), qprobe_prompt(m),
+                 c->vocab_size, start_pos + n_tokens - 1);
+
+    /* ---- Batched path (n_tokens > Q4_PREFILL_BATCH_THRESH) ---- */
+    const int D = c->n_embd, hc = c->q4_hc, HD = D * hc, lr = c->q4_hc_lr;
+    const int n_trunk = c->n_layers - c->n_mtp_layers;
+    const int nh = c->n_heads, nkv = c->n_kv_heads, hd = c->head_dim;
+    const int q_dim = nh * hd, kv_dim = nkv * hd;
+    const int rope_half = (c->rope_dim > 0 ? c->rope_dim : hd) / 2;
+    const int seq_len = c->max_seq_len;
+    const size_t NT = (size_t)n_tokens;
+    model_weights_t *w = &m->weights;
+
+    /* ---- Allocate batch arena ----
+     * Layout: embd[N][D], hc_res[N][HD], hc_xn[N][HD], hc_g[N][HD],
+     *         hc_lo[N][lr], mixed[N][D], blk[N][D], inj[N][hc],
+     *         qfull[N][2*q_dim], kk[N][kv_dim], vv[N][kv_dim],
+     *         aout[N][q_dim], gate[N][q_dim] */
+    {
+        size_t floats_per_tok = D + 3 * HD + lr + 2 * D + hc +
+                                2 * q_dim + 2 * kv_dim + 2 * q_dim;
+        size_t total = NT * floats_per_tok;
+
+        if (total / NT != floats_per_tok || total > SIZE_MAX / sizeof(float)) {
+            /* Overflow: fall back to per-token */
+            for (int i = 0; i < n_tokens; i++) {
+                if (interrupt && *interrupt) break;
+                qst->skip_logits = (i + 1 < n_tokens);
+                (void)model_forward(m, tokens[i], start_pos + i);
+            }
+            qst->skip_logits = 0;
+            return s->logits;
+        }
+
+        float *buf = (float *)malloc(total * sizeof(float));
+        if (!buf) {
+            for (int i = 0; i < n_tokens; i++) {
+                if (interrupt && *interrupt) break;
+                qst->skip_logits = (i + 1 < n_tokens);
+                (void)model_forward(m, tokens[i], start_pos + i);
+            }
+            qst->skip_logits = 0;
+            return s->logits;
+        }
+
+        /* Carve up the arena */
+        float *p = buf;
+        float *embd_b     = p; p += NT * D;
+        float *hc_res_b   = p; p += NT * HD;
+        float *hc_xn_b    = p; p += NT * HD;
+        float *hc_g_b     = p; p += NT * HD;
+        float *hc_lo_b    = p; p += NT * lr;
+        float *mixed_b    = p; p += NT * D;
+        float *blk_b      = p; p += NT * D;
+        float *inj_b      = p; p += NT * hc;
+        float *qfull_b    = p; p += NT * 2 * q_dim;
+        float *kk_b       = p; p += NT * kv_dim;
+        float *vv_b       = p; p += NT * kv_dim;
+        float *aout_b     = p; p += NT * q_dim;
+        float *gate_b     = p; p += NT * q_dim;
+        (void)p;
+
+        /* ---- Embedding lookup (batched) ---- */
+        {
+            size_t rb = gguf_type_row_size(w->type_token_embd, D);
+#pragma omp parallel for
+            for (int t = 0; t < n_tokens; t++) {
+                dequantize_row((const uint8_t *)w->token_embd + (size_t)tokens[t] * rb,
+                               embd_b + (size_t)t * D, D, w->type_token_embd);
+            }
+        }
+
+        /* Broadcast embedding to all HC streams */
+#pragma omp parallel for
+        for (int t = 0; t < n_tokens; t++) {
+            const float *emb = embd_b + (size_t)t * D;
+            float *tres = hc_res_b + (size_t)t * HD;
+            for (int si = 0; si < hc; si++)
+                memcpy(tres + (size_t)si * D, emb, (size_t)D * sizeof(float));
+        }
+
+        /* ---- Layer loop ---- */
+        for (int l = 0; l < n_trunk; l++) {
+            if (interrupt && *interrupt) break;
+
+            const qwen4_layer_weights_t *ql = &w->q4[l];
+            layer_weights_t *lw = &w->layers[l];
+
+            /* --- PLE (position-dependent, per-token) --- */
+            if (l == c->q4_ple_layer) {
+                for (int t = 0; t < n_tokens; t++) {
+                    float *saved_res = qst->res;
+                    qst->res = hc_res_b + (size_t)t * HD;
+                    q4_ple_apply(m, start_pos + t, tokens[t]);
+                    qst->res = saved_res;
+                }
+            }
+
+            /* ============================================================ */
+            /* ATTN sublayer                                                */
+            /* ============================================================ */
+            {
+                /* HC mix (batched) */
+                q4_hc_mix_batch(m, n_tokens, hc_res_b, qst->w_attn_norm[l],
+                                ql->hc_attn_down, ql->type_hc_attn_down,
+                                ql->hc_attn_inject, ql->type_hc_attn_inject,
+                                ql->hc_attn_up, ql->type_hc_attn_up,
+                                mixed_b, inj_b, hc_xn_b, hc_g_b, hc_lo_b);
+
+                if (!lw->is_attn_layer) {
+                    /* GDN SSM: use batched ssm_prefill_layer with chunked recurrence.
+                     * ssm_no_input_norm: HC mixer already normalised.
+                     * ssm_gate_sigmoid: Qwen4 uses sigmoid(z) not silu(z).
+                     * ssm_skip_residual: caller (HC combine) handles the residual.
+                     * xb2_stride must be >= D (n_embd). blk_b has stride D. */
+                    s->ssm_no_input_norm = 1;
+                    s->ssm_gate_sigmoid = 1;
+                    s->ssm_skip_residual = 1;
+                    ssm_prefill_layer(m, s, mixed_b, mixed_b, blk_b,
+                                      NULL, NULL, lw, l,
+                                      n_tokens, start_pos, D, NULL);
+                    s->ssm_no_input_norm = 0;
+                    s->ssm_gate_sigmoid = 0;
+                    s->ssm_skip_residual = 0;
+                } else {
+                    /* Full attention: batched projections, per-token attn */
+                    matmul_batch(qfull_b, mixed_b, n_tokens,
+                                 lw->attn_q, D, 2 * q_dim, lw->type_attn_q);
+                    matmul_batch(kk_b, mixed_b, n_tokens,
+                                 lw->attn_k, D, kv_dim, lw->type_attn_k);
+                    matmul_batch(vv_b, mixed_b, n_tokens,
+                                 lw->attn_v, D, kv_dim, lw->type_attn_v);
+
+                    for (int t = 0; t < n_tokens; t++) {
+                        int pos = start_pos + t;
+                        float *t_qfull = qfull_b + (size_t)t * 2 * q_dim;
+                        float *t_kk    = kk_b    + (size_t)t * kv_dim;
+                        float *t_vv    = vv_b    + (size_t)t * kv_dim;
+                        float *t_q     = t_qfull;
+                        float *t_gate  = gate_b  + (size_t)t * q_dim;
+                        float *t_aout  = aout_b  + (size_t)t * q_dim;
+
+                        /* De-interleave Q from fused Q|gate */
+                        for (int h = 0; h < nh; h++) {
+                            memcpy(t_gate + (size_t)h * hd,
+                                   t_qfull + (size_t)h * 2 * hd + hd,
+                                   (size_t)hd * sizeof(float));
+                            if (h > 0)
+                                memmove(t_q + (size_t)h * hd,
+                                        t_qfull + (size_t)h * 2 * hd,
+                                        (size_t)hd * sizeof(float));
+                        }
+
+                        /* Q and K norm */
+                        if (lw->attn_q_norm) {
+                            for (int h = 0; h < nh; h++)
+                                rmsnorm(t_q + (size_t)h * hd, t_q + (size_t)h * hd,
+                                        s->attn_q_norm_w[l], hd, c->rms_norm_eps);
+                            for (int h = 0; h < nkv; h++)
+                                rmsnorm(t_kk + (size_t)h * hd, t_kk + (size_t)h * hd,
+                                        s->attn_k_norm_w[l], hd, c->rms_norm_eps);
+                        }
+
+                        /* RoPE */
+                        rope(t_q, t_kk, hd, nh, nkv,
+                             s->rope_cos + (size_t)pos * rope_half,
+                             s->rope_sin + (size_t)pos * rope_half,
+                             c->rope_type, rope_half);
+
+                        /* KV store */
+                        {
+                            int kv_ord = s->kv_layer_ordinal[l];
+                            uint8_t *kc = s->key_cache + (size_t)kv_ord * seq_len * s->kv_row_size_k;
+                            uint8_t *vc = s->val_cache + (size_t)kv_ord * seq_len * s->kv_row_size_v;
+                            q4_kv_store(s, kc + (size_t)pos * s->kv_row_size_k, t_kk, kv_dim, 1);
+                            q4_kv_store(s, vc + (size_t)pos * s->kv_row_size_v, t_vv, kv_dim, 0);
+                        }
+
+                        /* Attention scoring */
+                        {
+                            int kv_ord = s->kv_layer_ordinal[l];
+                            uint8_t *kc = s->key_cache + (size_t)kv_ord * seq_len * s->kv_row_size_k;
+                            uint8_t *vc = s->val_cache + (size_t)kv_ord * seq_len * s->kv_row_size_v;
+                            int n_sel = -1;
+                            if (q4_layer_is_qsa(m, l))
+                                n_sel = q4_qsa_select(m, l, pos, mixed_b + (size_t)t * D);
+
+                            memset(t_aout, 0, (size_t)q_dim * sizeof(float));
+
+                            if (n_sel < 0) {
+                                attn_group_ctx_t gctx;
+                                memset(&gctx, 0, sizeof(gctx));
+                                gctx.kv_mul = nh / nkv;
+                                gctx.head_dim = hd;
+                                gctx.pos = pos;
+                                gctx.kv_type_k = s->kv_type_k;
+                                gctx.kv_type_v = s->kv_type_v;
+                                gctx.kv_row_size_k = s->kv_row_size_k;
+                                gctx.kv_row_size_v = s->kv_row_size_v;
+                                gctx.kv_head_stride_k = s->kv_head_stride_k;
+                                gctx.kv_head_stride_v = s->kv_head_stride_v;
+                                gctx.kcache = kc;
+                                gctx.vcache = vc;
+                                gctx.q = t_q;
+                                gctx.xb = t_aout;
+                                gctx.n_kv_heads = nkv;
+                                gctx.kv_hadamard_k = 0;
+                                gctx.kv_hadamard_v = 0;
+                                gctx.kv_hadamard_size = 0;
+                                gctx.attn_scale = 1.0f / sqrtf((float)hd);
+                                gctx.n_swa = 0;
+                                int saved = tensor_get_n_threads();
+                                tensor_set_n_threads(1);
+                                tensor_parallel_for(nkv, attention_group, &gctx);
+                                tensor_set_n_threads(saved);
+                            } else {
+                                q4_attn_sparse(m, l, kc, vc, qst->sel_cells, n_sel, t_q, t_aout);
+                            }
+                        }
+
+                        /* Sigmoid gate */
+                        for (int i = 0; i < q_dim; i++)
+                            t_aout[i] /= (1.0f + expf(-t_gate[i]));
+                    }
+
+                    /* Batched output projection (outside per-token loop) */
+                    matmul_batch(blk_b, aout_b, n_tokens,
+                                 lw->attn_output, q_dim, D, lw->type_attn_output);
+                }
+
+                /* HC combine */
+                q4_hc_combine_batch(m, n_tokens, hc_res_b, blk_b, inj_b);
+            }
+
+            /* ============================================================ */
+            /* FFN / MoE sublayer                                           */
+            /* ============================================================ */
+            {
+                q4_hc_mix_batch(m, n_tokens, hc_res_b, qst->w_ffn_norm[l],
+                                ql->hc_ffn_down, ql->type_hc_ffn_down,
+                                ql->hc_ffn_inject, ql->type_hc_ffn_inject,
+                                ql->hc_ffn_up, ql->type_hc_ffn_up,
+                                mixed_b, inj_b, hc_xn_b, hc_g_b, hc_lo_b);
+
+                if (c->has_moe && lw->ffn_gate_inp) {
+                    moe_forward_batch(m, s, mixed_b, blk_b, n_tokens, lw);
+                } else {
+                    /* Dense SwiGLU FFN (batched) */
+                    const int nf = c->n_ffn;
+                    size_t ffn_buf_sz = NT * nf * sizeof(float);
+                    float *f_gate = (float *)malloc(ffn_buf_sz);
+                    float *f_up   = (float *)malloc(ffn_buf_sz);
+                    if (!f_gate || !f_up) {
+                        free(f_gate); free(f_up);
+                        free(buf);
+                        /* OOM: fall back to per-token */
+                        for (int i = 0; i < n_tokens; i++) {
+                            if (interrupt && *interrupt) break;
+                            qst->skip_logits = (i + 1 < n_tokens);
+                            (void)model_forward(m, tokens[i], start_pos + i);
+                        }
+                        qst->skip_logits = 0;
+                        return s->logits;
+                    }
+                    matmul_batch(f_gate, mixed_b, n_tokens, lw->ffn_gate, D, nf, lw->type_ffn_gate);
+                    matmul_batch(f_up, mixed_b, n_tokens, lw->ffn_up, D, nf, lw->type_ffn_up);
+#pragma omp parallel for
+                    for (int t = 0; t < n_tokens; t++) {
+                        float *tg = f_gate + (size_t)t * nf;
+                        float *tu = f_up   + (size_t)t * nf;
+                        silu(tg, nf);
+                        for (int i = 0; i < nf; i++) tg[i] *= tu[i];
+                    }
+                    matmul_batch(blk_b, f_gate, n_tokens, lw->ffn_down, nf, D, lw->type_ffn_down);
+                    free(f_gate); free(f_up);
+                }
+
+                q4_hc_combine_batch(m, n_tokens, hc_res_b, blk_b, inj_b);
+            }
+        }
+
+        /* ---- Final HC mix + LM head ---- */
+        {
+            q4_hc_mix_batch(m, n_tokens, hc_res_b, qst->w_head_norm,
+                            w->q4g.hc_head_down, w->q4g.type_hc_head_down,
+                            NULL, GGUF_TYPE_F32,
+                            w->q4g.hc_head_up, w->q4g.type_hc_head_up,
+                            mixed_b, NULL, hc_xn_b, hc_g_b, hc_lo_b);
+            matmul(s->logits, mixed_b + (size_t)(n_tokens - 1) * D,
+                   w->output, D, c->vocab_size, w->type_output);
+        }
+
+        qprobe_logits(s->logits, c->vocab_size, start_pos + n_tokens - 1);
+        qprobe_end();
+        free(buf);
+        return s->logits;
+    }
 }
