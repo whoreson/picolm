@@ -3915,8 +3915,19 @@ int parse_gguf(model_t *m, int max_seq_len) {
      *
      * ssm_beta_alpha: ne0=n_embd, ne1=2*dt_rank (64)
      *   rows [0, dt_rank)        -> ssm_beta
-     *   rows [dt_rank, 2*dt_rank) -> ssm_alpha */
-    if (cfg->is_sensenova_loop || cfg->is_qwen4) {
+     *   rows [dt_rank, 2*dt_rank) -> ssm_alpha
+     *
+     * NOT arch-gated. These fused spellings were introduced for SenseNova-Loop
+     * v2, and the split used to run only for is_sensenova_loop/is_qwen4. But
+     * converters also emit them for plain qwen35 SSM checkpoints: Huihui-Qwen3.5-9B
+     * has `blk.N.attn_qkv_gate.weight` [4096, 12288] and
+     * `blk.N.ssm_beta_alpha.weight` [4096, 64] and nothing else, so it failed
+     * validation with "ERROR: SSM model is missing required SSM tensors" even
+     * though every required matrix was present -- just fused. The split is a
+     * pure row-offset into mmap'd data and the row counts are derived from the
+     * config (conv_dim, ssm_dt_rank), so it is correct for any arch that has
+     * these tensors. */
+    {
         for (int l = 0; l < cfg->n_layers && l < MAX_LAYERS; l++) {
             layer_weights_t *lw = &w->layers[l];
 
