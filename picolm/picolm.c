@@ -1049,6 +1049,11 @@ static void benchmark_context_scaling(const char *model_path, const char *base_p
             logits = model_forward_prefill(&model, new_prompt, n_base, start_pos, NULL);
         }
 
+        if (!logits) {
+            fprintf(stderr, "FATAL: prefill returned NULL, cannot generate\n");
+            return 1;
+        }
+
         double t_prefill = get_time_ms();
 #ifdef PICOLM_CUDA
         if (ctx_at_step > 800) { cudaProfilerStop(); }
@@ -2509,14 +2514,20 @@ int main(int argc, char **argv) {
                                 kv_end += file_layers;
                                 int attn_layers = 0;
                                 for (int l = 0; l < file_layers; l++) if (layer_map[l]) attn_layers++;
-                                size_t ps_k = kv_type_k == 0 ? (size_t)file_n_kv_heads * file_head_dim * sizeof(uint16_t)
-                                               : kv_type_k == 1 ? ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_q8_0)
-                                               : kv_type_k == 2 ? ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_q4_0)
-                                               : (size_t)file_n_kv_heads * file_head_dim * sizeof(float);
-                                size_t ps_v = kv_type_v == 0 ? (size_t)file_n_kv_heads * file_head_dim * sizeof(uint16_t)
-                                               : kv_type_v == 1 ? ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_q8_0)
-                                               : kv_type_v == 2 ? ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_q4_0)
-                                               : (size_t)file_n_kv_heads * file_head_dim * sizeof(float);
+                                size_t ps_k;
+                                if (kv_type_k == 0) ps_k = (size_t)file_n_kv_heads * file_head_dim * sizeof(uint16_t);
+                                else if (kv_type_k == 1) ps_k = ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_q8_0);
+                                else if (kv_type_k == 2) ps_k = ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_q4_0);
+                                else if (kv_type_k == 3) ps_k = ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_tq3);
+                                else if (kv_type_k == 4) ps_k = ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_tq4);
+                                else ps_k = (size_t)file_n_kv_heads * file_head_dim * sizeof(float);
+                                size_t ps_v;
+                                if (kv_type_v == 0) ps_v = (size_t)file_n_kv_heads * file_head_dim * sizeof(uint16_t);
+                                else if (kv_type_v == 1) ps_v = ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_q8_0);
+                                else if (kv_type_v == 2) ps_v = ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_q4_0);
+                                else if (kv_type_v == 3) ps_v = ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_tq3);
+                                else if (kv_type_v == 4) ps_v = ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_tq4);
+                                else ps_v = (size_t)file_n_kv_heads * file_head_dim * sizeof(float);
                                 kv_end += (off_t)attn_layers * file_n_pos * (off_t)(ps_k + ps_v);
                             }
                             if (ver >= 4 && ssm_sz > 0) kv_end += (off_t)ssm_sz;
@@ -3186,6 +3197,15 @@ int main(int argc, char **argv) {
         }
         if (!logits) {
             logits = model_forward_prefill(&model, prefill_tokens, n_new, start_pos, NULL);
+        }
+        if (!logits) {
+            fprintf(stderr, "FATAL: prefill returned NULL, cannot generate\n");
+            free(prompt_tokens); free(gen_buf); free(prompt_buf); free(stdin_prompt);
+            if (use_qwen_tok) qwen_tokenize_free(&qwen_enc);
+            else tokenizer_free(&tokenizer);
+            model_free(&model);
+            tensor_threadpool_free();
+            return 1;
         }
         pos = start_pos + n_new - 1;  /* = n_prompt - 1 */
         /* Sync SSM state from host to device after CPU prefill only.
