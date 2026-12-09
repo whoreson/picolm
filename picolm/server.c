@@ -2762,8 +2762,11 @@ static void cb_init(chat_buf_t *b) {
     b->cap = 1024; b->buf = (char *)malloc(b->cap); b->len = 0;
     if (b->buf) b->buf[0] = '\0';
 }
-static char *cb_release(chat_buf_t *b) {
+/* Hand the buffer to the caller. `out_len` (optional) receives the true byte
+ * length, which is NOT strlen() when message content contained a NUL byte. */
+static char *cb_release(chat_buf_t *b, size_t *out_len) {
     if (b->buf) b->buf[b->len] = '\0';
+    if (out_len) *out_len = b->len;
     char *r = b->buf; b->buf = NULL; b->len = b->cap = 0;
     return r;
 }
@@ -2788,6 +2791,44 @@ static int cb_append_n(chat_buf_t *b, const char *s, size_t n) {
     memcpy(b->buf + b->len, s, n); b->buf[b->len + n] = '\0'; b->len += n;
     return 1;
 }
+/* Warn (once per process) when a JSON string carries an interior NUL byte.
+ *
+ * Such a string is legal here and is now handled correctly, but it is worth a
+ * line in the log: before cJSON_GetStringLength() existed, every consumer
+ * silently truncated at that NUL, and a prompt that shrinks without any error
+ * is the exact failure that cost a debugging session. Anyone who sees this is
+ * sending binary data inside a text prompt and should check the response.
+ *
+ * Uses an explicit flag rather than assert() on purpose: this must not be
+ * compiled away by NDEBUG. */
+static void warn_interior_nul(const cJSON *item) {
+    static int warned = 0;
+    if (warned || !item || !cJSON_IsString(item)) return;
+    size_t len = cJSON_GetStringLength(item);
+    if (strlen(item->valuestring) == len) return;   /* no interior NUL */
+    warned = 1;
+    fprintf(stderr,
+            "[server] WARNING: prompt string contains an embedded NUL byte "
+            "(%zu bytes total, strlen sees %zu). Using the full %zu bytes.\n"
+            "         Binary data inside a text prompt is usually a client bug; "
+            "the model will see the raw bytes.\n",
+            len, strlen(item->valuestring), len);
+}
+
+/* Append a cJSON string item's FULL byte content.
+ *
+ * cb_append() measures with strlen, which silently stops at an embedded 0x00.
+ * cJSON preserves such bytes (raw NUL in the source, or a \u0000 escape) and now
+ * reports their true length, so message content must go through here. Using
+ * cb_append() on a content string was the server-side twin of the CLI bug where
+ * qwen_tokenize_encode() truncated the prompt at the first NUL: the model was
+ * handed a truncated conversation and answered the wrong question. */
+static int cb_append_json(chat_buf_t *b, const cJSON *item) {
+    if (!item || !cJSON_IsString(item)) return 1;   /* nothing to append */
+    warn_interior_nul(item);
+    return cb_append_n(b, item->valuestring, cJSON_GetStringLength(item));
+}
+
 /* Append with leading/trailing whitespace stripped (jinja trim). */
 static int cb_append_trimmed(chat_buf_t *b, const char *s) {
     while (*s && (unsigned char)*s <= ' ') s++;
@@ -2796,16 +2837,27 @@ static int cb_append_trimmed(chat_buf_t *b, const char *s) {
     return cb_append_n(b, s, len);
 }
 
+/* cb_append_trimmed() for a cJSON string item, preserving embedded NULs. */
+static int cb_append_json_trimmed(chat_buf_t *b, const cJSON *item) {
+    if (!item || !cJSON_IsString(item)) return 1;
+    const char *s = item->valuestring;
+    size_t len = cJSON_GetStringLength(item);
+    size_t off = 0;
+    while (off < len && (unsigned char)s[off] <= ' ') off++;
+    while (len > off && (unsigned char)s[len - 1] <= ' ') len--;
+    return cb_append_n(b, s + off, len - off);
+}
+
 /* Build a Qwen chatml prompt from chat messages. Matches the CLI's -pf
  * template, which is verified correct for Qwen instruct models: a system
  * block, one block per message (content directly followed by the closing
  * tag), then an assistant generation prompt with a CLOSED think block to
  * request a direct answer. */
-static char *qwen_chatml_build(cJSON *messages, const char *system_template) {
+static char *qwen_chatml_build(cJSON *messages, const char *system_template, size_t *out_len) {
     int n = cJSON_GetArraySize(messages);
 
     /* first pass: find first system content & last role */
-    const char *sys_content = NULL;
+    const cJSON *sys_content = NULL;
     const char *last_role = NULL;
     for (int i = 0; i < n; i++) {
         cJSON *msg = cJSON_GetArrayItem(messages, i);
@@ -2815,17 +2867,18 @@ static char *qwen_chatml_build(cJSON *messages, const char *system_template) {
         const char *rs = cJSON_GetStringValue(role);
         const char *cs = cJSON_GetStringValue(content);
         if (!rs || !cs) continue;
-        if (strcmp(rs, "system") == 0 && !sys_content) sys_content = cs;
+        if (strcmp(rs, "system") == 0 && !sys_content) sys_content = content;
         last_role = rs;
     }
-    if (!sys_content) sys_content = "A chat between a curious user and an assistant.";
 
     chat_buf_t b; cb_init(&b);
     if (!b.buf) return NULL;
 
     /* system block: {tag}system\n{sys}\n{tag}\n */
     cb_append(&b, QW_IM_START); cb_append(&b, "system\n");
-    cb_append(&b, sys_content); cb_append(&b, "\n");
+    if (sys_content) cb_append_json(&b, sys_content);
+    else             cb_append(&b, "A chat between a curious user and an assistant.");
+    cb_append(&b, "\n");
     cb_append(&b, QW_IM_END); cb_append(&b, "\n");
 
     /* each non-system message: {tag}{role}\n{content}{tag}\n */
@@ -2839,7 +2892,7 @@ static char *qwen_chatml_build(cJSON *messages, const char *system_template) {
         if (!rs || !cs) continue;
         if (strcmp(rs, "system") == 0) continue;
         cb_append(&b, QW_IM_START); cb_append(&b, rs); cb_append(&b, "\n");
-        cb_append(&b, cs);
+        cb_append_json(&b, content);
         cb_append(&b, QW_IM_END); cb_append(&b, "\n");
     }
 
@@ -2852,7 +2905,7 @@ static char *qwen_chatml_build(cJSON *messages, const char *system_template) {
         cb_append(&b, QW_THINK_C); cb_append(&b, "\n");
         cb_append(&b, "\n");
     }
-    return cb_release(&b);
+    return cb_release(&b, out_len);
 }
 
 /* Byte-string search helpers for the granite template. */
@@ -2911,12 +2964,12 @@ static char *granite_chatml_build(cJSON *messages, const char *system_template) 
         if (!rs || !cs) { i++; continue; }
         if (strcmp(rs, "system") == 0) {
             cb_append(&b, QW_IM_START); cb_append(&b, "system\n");
-            cb_append(&b, cs);
+            cb_append_json(&b, content);
             cb_append(&b, QW_IM_END); cb_append(&b, "\n");
             i++;
         } else if (strcmp(rs, "user") == 0) {
             cb_append(&b, QW_IM_START); cb_append(&b, "user\n");
-            cb_append(&b, cs);
+            cb_append_json(&b, content);
             cb_append(&b, QW_IM_END); cb_append(&b, "\n");
             i++;
         } else if (strcmp(rs, "assistant") == 0) {
@@ -2991,7 +3044,7 @@ static char *granite_chatml_build(cJSON *messages, const char *system_template) 
             i = j;
         } else {
             cb_append(&b, QW_IM_START); cb_append(&b, rs); cb_append(&b, "\n");
-            cb_append(&b, cs);
+            cb_append_json(&b, content);
             cb_append(&b, QW_IM_END); cb_append(&b, "\n");
             i++;
         }
@@ -3004,7 +3057,7 @@ static char *granite_chatml_build(cJSON *messages, const char *system_template) 
         cb_append(&b, QW_IM_START); cb_append(&b, "assistant\n");
         cb_append(&b, GR_THINK_O); cb_append(&b, "\n");
     }
-    return cb_release(&b);
+    return cb_release(&b, NULL);
 }
 
 /* Mistral 3 / Ministral 3 text chat format (from the model's
@@ -3058,16 +3111,16 @@ static char *mistral3_chat_build(cJSON *messages, const char *system_template) {
         if (!rs || !cs) continue;
         if (strcmp(rs, "system") == 0) continue; /* already emitted */
         if (strcmp(rs, "user") == 0) {
-            cb_append(&b, "[INST]"); cb_append(&b, cs); cb_append(&b, "[/INST]");
+            cb_append(&b, "[INST]"); cb_append_json(&b, content); cb_append(&b, "[/INST]");
         } else if (strcmp(rs, "assistant") == 0) {
-            cb_append(&b, cs); cb_append(&b, "</s>");
+            cb_append_json(&b, content); cb_append(&b, "</s>");
         } else if (strcmp(rs, "tool") == 0) {
-            cb_append(&b, "[TOOL_RESULTS]"); cb_append(&b, cs); cb_append(&b, "[/TOOL_RESULTS]");
+            cb_append(&b, "[TOOL_RESULTS]"); cb_append_json(&b, content); cb_append(&b, "[/TOOL_RESULTS]");
         } else {
-            cb_append(&b, "[SYSTEM_PROMPT]"); cb_append(&b, cs); cb_append(&b, "[/SYSTEM_PROMPT]");
+            cb_append(&b, "[SYSTEM_PROMPT]"); cb_append_json(&b, content); cb_append(&b, "[/SYSTEM_PROMPT]");
         }
     }
-    return cb_release(&b);
+    return cb_release(&b, NULL);
 }
 
 /* DeepSeek V3 (deepseek2) chat builder, from the GGUF tokenizer.chat_template:
@@ -3135,11 +3188,11 @@ static char *deepseek2_chat_build(cJSON *messages, const char *system_template) 
         if (!cs) cs = "";
         if (strcmp(rs, "system") == 0) continue;   /* already emitted */
         if (strcmp(rs, "user") == 0 || strcmp(rs, "tool") == 0) {
-            cb_append(&b, DS2_USER); cb_append(&b, cs); cb_append(&b, DS2_ASST);
+            cb_append(&b, DS2_USER); cb_append_json(&b, content); cb_append(&b, DS2_ASST);
         } else if (strcmp(rs, "assistant") == 0) {
-            cb_append(&b, cs); cb_append(&b, DS2_EOS);
+            cb_append_json(&b, content); cb_append(&b, DS2_EOS);
         } else {
-            cb_append(&b, DS2_USER); cb_append(&b, cs); cb_append(&b, DS2_ASST);
+            cb_append(&b, DS2_USER); cb_append_json(&b, content); cb_append(&b, DS2_ASST);
         }
     }
 
@@ -3147,7 +3200,7 @@ static char *deepseek2_chat_build(cJSON *messages, const char *system_template) 
      * (a user turn already carries the trailing <｜Assistant｜>). */
     if (!(last_role && (strcmp(last_role, "user") == 0 || strcmp(last_role, "tool") == 0)))
         cb_append(&b, DS2_ASST);
-    return cb_release(&b);
+    return cb_release(&b, NULL);
 }
 
 /* Convert chat messages to a prompt string.
@@ -3157,9 +3210,10 @@ static char *deepseek2_chat_build(cJSON *messages, const char *system_template) 
  * Returns a malloc'd string. */
 static char *chat_to_prompt(cJSON *messages, const char *system_template,
                             int is_qwen, int is_granite, int is_mistral3,
-                            int is_deepseek2) {
+                            int is_deepseek2, size_t *out_len) {
+    if (out_len) *out_len = 0;
     if (is_qwen)
-        return qwen_chatml_build(messages, system_template);
+        return qwen_chatml_build(messages, system_template, out_len);
     if (is_granite)
         return granite_chatml_build(messages, system_template);
     if (is_mistral3)
@@ -3384,6 +3438,10 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
     const char *prompt = NULL;
     char *chat_prompt = NULL;
     char *raw_prompt_copy = NULL;
+    /* True byte length of `prompt`. NOT strlen(): prompt text may contain
+     * embedded NUL bytes (cJSON preserves raw 0x00 and \u0000 escapes), and any
+     * strlen() would silently truncate the prompt at the first one. */
+    size_t prompt_len = 0;
     int max_tokens = 256;
     /* One struct for every sampling parameter (sampler.h). Loose locals are
      * what let min_p be unsettable while /props advertised it, and let this
@@ -3413,13 +3471,15 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
         chat_prompt = chat_to_prompt(messages, sys_template,
                                      model->config.is_qwen, model->config.is_granite,
                                      model->config.is_mistral3,
-                                     model->config.is_deepseek2);
-        fprintf(stderr, "[server] %.1fms: chat template built (%d chars)\n", get_time_ms() - t0, (int)strlen(chat_prompt));
+                                     model->config.is_deepseek2, &prompt_len);
         if (!chat_prompt) {
             http_send(sock, 400, "application/json", "{\"error\":{\"message\":\"Failed to build prompt\"}}");
             cJSON_Delete(req);
             return;
         }
+        /* prompt_len comes from the builder: NOT strlen() when a message
+         * contained an embedded NUL byte. */
+        fprintf(stderr, "[server] %.1fms: chat template built (%d chars)\n", get_time_ms() - t0, (int)prompt_len);
         prompt = chat_prompt;
     } else {
         cJSON *p = cJSON_GetObjectItem(req, "prompt");
@@ -3428,8 +3488,18 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
             cJSON_Delete(req);
             return;
         }
-        raw_prompt_copy = (char *)malloc(strlen(cJSON_GetStringValue(p)) + 1);
-        strcpy(raw_prompt_copy, cJSON_GetStringValue(p));
+        raw_prompt_copy = (char *)malloc(cJSON_GetStringLength(p) + 1);
+        if (!raw_prompt_copy) {
+            http_send(sock, 500, "application/json", "{\"error\":{\"message\":\"OOM\"}}");
+            cJSON_Delete(req);
+            return;
+        }
+        /* Copy the FULL byte content: cJSON reports the real length, strlen()
+         * would stop at the first embedded NUL and drop the rest of the prompt. */
+        prompt_len = cJSON_GetStringLength(p);
+        warn_interior_nul(p);
+        memcpy(raw_prompt_copy, cJSON_GetStringValue(p), prompt_len);
+        raw_prompt_copy[prompt_len] = '\0';
         prompt = raw_prompt_copy;
     }
 
@@ -3488,8 +3558,10 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
     cJSON_Delete(req);
     fprintf(stderr, "[server] %.1fms: params parsed (stream=%d, max_tok=%d, n=%d)\n", get_time_ms() - t0, do_stream, max_tokens, n_choices);
 
-    /* Encode prompt + reserve space for generated tokens */
-    int max_pt = (int)strlen(prompt) + 3 + max_tokens + 1;
+    /* Encode prompt + reserve space for generated tokens.
+     * Size the buffer from prompt_len, not strlen(prompt): with an embedded NUL
+     * a strlen-sized buffer would be far too small for the full text. */
+    int max_pt = (int)prompt_len + 3 + max_tokens + 1;
     int *ptokens = (int *)malloc((size_t)max_pt * sizeof(int));
     int n_prompt;
     double t_tok = get_time_ms();
@@ -3499,11 +3571,11 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
          * the exact /tokenize count, and the jinja template has no BOS). */
         if (srv.model.tok_add_bos && srv.qwen_enc.bos_id != 11 &&
             !model->config.is_granite && !model->config.is_deepseek2) {
-            n_prompt = qwen_tokenize_encode(&srv.qwen_enc, prompt, ptokens + 1, max_pt - 1);
+            n_prompt = qwen_tokenize_encode_n(&srv.qwen_enc, prompt, (int)prompt_len, ptokens + 1, max_pt - 1);
             ptokens[0] = srv.qwen_enc.bos_id;
             n_prompt++;
         } else {
-            n_prompt = qwen_tokenize_encode(&srv.qwen_enc, prompt, ptokens, max_pt);
+            n_prompt = qwen_tokenize_encode_n(&srv.qwen_enc, prompt, (int)prompt_len, ptokens, max_pt);
         }
     } else {
         n_prompt = tokenizer_encode(tokenizer, prompt, ptokens, max_pt, srv.model.tok_add_bos);
@@ -4132,6 +4204,8 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
 
     /* Extract prompt - supports string or array of tokens */
     const char *prompt = NULL;
+    /* True byte length of `prompt`; NOT strlen(), which stops at an embedded NUL. */
+    size_t prompt_len = 0;
     int *token_prompt = NULL;
     int n_token_prompt = 0;
     int prompt_is_tokens = 0;
@@ -4145,6 +4219,10 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
 
     if (cJSON_IsString(p)) {
         prompt = cJSON_GetStringValue(p);
+        /* Real byte length: the prompt may contain embedded NUL bytes, and
+         * strlen() would silently truncate it there. */
+        prompt_len = cJSON_GetStringLength(p);
+        warn_interior_nul(p);
     } else if (cJSON_IsArray(p)) {
         /* Token array prompt */
         n_token_prompt = cJSON_GetArraySize(p);
@@ -4260,18 +4338,18 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
         n_prompt = n_token_prompt;
         token_prompt = NULL; /* transferred ownership */
     } else {
-        int max_pt = (int)strlen(prompt) + 3 + 1;
+        int max_pt = (int)prompt_len + 3 + 1;
         ptokens = (int *)malloc((size_t)max_pt * sizeof(int));
         if (srv.use_qwen_tok) {
             /* raw llama-style completion: no BOS for granite (see
              * handle_completion), type-4 tags BPE-split as in llama.cpp */
             if (srv.model.tok_add_bos && srv.qwen_enc.bos_id != 11 &&
                 !srv.model.config.is_granite) {
-                n_prompt = qwen_tokenize_encode(&srv.qwen_enc, prompt, ptokens + 1, max_pt - 1);
+                n_prompt = qwen_tokenize_encode_n(&srv.qwen_enc, prompt, (int)prompt_len, ptokens + 1, max_pt - 1);
                 ptokens[0] = srv.qwen_enc.bos_id;
                 n_prompt++;
             } else {
-                n_prompt = qwen_tokenize_encode(&srv.qwen_enc, prompt, ptokens, max_pt);
+                n_prompt = qwen_tokenize_encode_n(&srv.qwen_enc, prompt, (int)prompt_len, ptokens, max_pt);
             }
         } else {
             n_prompt = tokenizer_encode(tokenizer, prompt, ptokens, max_pt, srv.model.tok_add_bos);
@@ -4880,6 +4958,11 @@ static void handle_tokenize(SOCKET sock, const char *request_body) {
         return;
     }
     const char *content = content_obj->valuestring;
+    /* Real byte length: content may contain embedded NUL bytes (cJSON preserves
+     * a raw 0x00 and \u0000 escapes). strlen() would truncate there, and a
+     * strlen-sized buffer would also be too small for the full text. */
+    size_t content_len = cJSON_GetStringLength(content_obj);
+    warn_interior_nul(content_obj);
 
     int add_special = 0;
     cJSON *add_special_obj = cJSON_GetObjectItem(root, "add_special");
@@ -4898,12 +4981,12 @@ static void handle_tokenize(SOCKET sock, const char *request_body) {
 
     (void)parse_special; /* BPE tokenizer doesn't need special token parsing */
 
-    int max_tokens = (int)(strlen(content) + 1); /* 1 char >= 1 token */
+    int max_tokens = (int)(content_len + 2); /* 1 byte >= 1 token, +1 for BOS */
     int *tokens = (int *)malloc((size_t)max_tokens * sizeof(int));
     int n_tokens = 0;
 
     if (srv.use_qwen_tok) {
-        n_tokens = qwen_tokenize_encode(&srv.qwen_enc, content, tokens, max_tokens);
+        n_tokens = qwen_tokenize_encode_n(&srv.qwen_enc, content, (int)content_len, tokens, max_tokens);
         if (add_special && n_tokens < max_tokens) {
             /* Shift tokens right and prepend BOS */
             for (int i = n_tokens; i > 0; i--) tokens[i] = tokens[i - 1];

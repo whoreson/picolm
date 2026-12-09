@@ -113,6 +113,18 @@ typedef struct cJSON
 
     /* The item's string, if type==cJSON_String  and type == cJSON_Raw */
     char *valuestring;
+    /* Byte length of valuestring, EXCLUDING the terminating NUL.
+     *
+     * cJSON used to expose only a NUL-terminated char*, which is lossy: a raw
+     * 0x00 byte in the JSON source, or a \u0000 escape, lands in valuestring as
+     * a real 0x00, and every downstream strlen() then truncates the string
+     * there -- silently. PicoLM's server sized its token buffers with strlen
+     * and tokenized with strlen, so a prompt containing a NUL evaluated as a
+     * single token and the model answered a truncated context. Keeping the
+     * length makes the real bytes recoverable (see cJSON_GetStringLength).
+     *
+     * 0 when valuestring is NULL. */
+    size_t valuestring_length;
     /* writing to valueint is DEPRECATED, use cJSON_SetNumberValue instead */
     int valueint;
     /* The item's number, if type==cJSON_Number */
@@ -183,6 +195,12 @@ CJSON_PUBLIC(const char *) cJSON_GetErrorPtr(void);
 
 /* Check item type and return its value */
 CJSON_PUBLIC(char *) cJSON_GetStringValue(const cJSON * const item);
+
+/* Byte length of the item's valuestring, excluding the terminating NUL.
+ * Returns 0 if the item is not a string. Unlike strlen(valuestring), this is
+ * correct when the string contains embedded 0x00 bytes (raw NUL in the source,
+ * or a \u0000 escape), which cJSON preserves byte-for-byte. */
+CJSON_PUBLIC(size_t) cJSON_GetStringLength(const cJSON * const item);
 CJSON_PUBLIC(double) cJSON_GetNumberValue(const cJSON * const item);
 
 /* These functions check the type of an item */

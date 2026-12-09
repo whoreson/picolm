@@ -106,6 +106,15 @@ CJSON_PUBLIC(char *) cJSON_GetStringValue(const cJSON * const item)
     return item->valuestring;
 }
 
+CJSON_PUBLIC(size_t) cJSON_GetStringLength(const cJSON * const item)
+{
+    if (!cJSON_IsString(item))
+    {
+        return 0;
+    }
+
+    return item->valuestring_length;
+}
 CJSON_PUBLIC(double) cJSON_GetNumberValue(const cJSON * const item)
 {
     if (!cJSON_IsNumber(item))
@@ -206,6 +215,28 @@ static unsigned char* cJSON_strdup(const unsigned char* string, const internal_h
     return copy;
 }
 
+/* Length-aware copy, for valuestrings that may contain embedded 0x00 bytes and
+ * therefore cannot be measured with strlen(). length EXCLUDES the NUL. */
+static unsigned char* cJSON_strndup(const unsigned char* string, size_t length, const internal_hooks * const hooks)
+{
+    unsigned char *copy = NULL;
+
+    if (string == NULL)
+    {
+        return NULL;
+    }
+
+    copy = (unsigned char*)hooks->allocate(length + sizeof(""));
+    if (copy == NULL)
+    {
+        return NULL;
+    }
+    memcpy(copy, string, length);
+    copy[length] = '\0';
+
+    return copy;
+}
+
 CJSON_PUBLIC(void) cJSON_InitHooks(cJSON_Hooks* hooks)
 {
     if (hooks == NULL)
@@ -265,6 +296,7 @@ CJSON_PUBLIC(void) cJSON_Delete(cJSON *item)
             global_hooks.deallocate(item->valuestring);
             item->valuestring = NULL;
         }
+        item->valuestring_length = 0;
         if (!(item->type & cJSON_StringIsConst) && (item->string != NULL))
         {
             global_hooks.deallocate(item->string);
@@ -459,6 +491,7 @@ CJSON_PUBLIC(char*) cJSON_SetValuestring(cJSON *object, const char *valuestring)
             return NULL;
         }
         strcpy(object->valuestring, valuestring);
+        object->valuestring_length = v1_len;
         return object->valuestring;
     }
     copy = (char*) cJSON_strdup((const unsigned char*)valuestring, &global_hooks);
@@ -471,6 +504,7 @@ CJSON_PUBLIC(char*) cJSON_SetValuestring(cJSON *object, const char *valuestring)
         cJSON_free(object->valuestring);
     }
     object->valuestring = copy;
+    object->valuestring_length = v1_len;
 
     return copy;
 }
@@ -929,6 +963,11 @@ static cJSON_bool parse_string(cJSON * const item, parse_buffer * const input_bu
 
     item->type = cJSON_String;
     item->valuestring = (char*)output;
+    /* EXACT decoded byte count. Not strlen(): the decoded text may contain
+     * embedded 0x00 bytes (raw NUL in the source, or a \u0000 escape), and
+     * strlen() would then under-report the length and let every caller silently
+     * truncate the string at the first one. */
+    item->valuestring_length = (size_t)(output_pointer - output);
 
     input_buffer->offset = (size_t) (input_end - input_buffer->content);
     input_buffer->offset++;
@@ -1732,6 +1771,7 @@ static cJSON_bool parse_object(cJSON * const item, parse_buffer * const input_bu
         /* swap valuestring and string, because we parsed the name */
         current_item->string = current_item->valuestring;
         current_item->valuestring = NULL;
+        current_item->valuestring_length = 0;
 
         if (cannot_access_at_index(input_buffer, 0) || (buffer_at_offset(input_buffer)[0] != ':'))
         {
@@ -2540,6 +2580,7 @@ CJSON_PUBLIC(cJSON *) cJSON_CreateString(const char *string)
             cJSON_Delete(item);
             return NULL;
         }
+        item->valuestring_length = strlen(item->valuestring);
     }
 
     return item;
@@ -2552,6 +2593,7 @@ CJSON_PUBLIC(cJSON *) cJSON_CreateStringReference(const char *string)
     {
         item->type = cJSON_String | cJSON_IsReference;
         item->valuestring = (char*)cast_away_const(string);
+        item->valuestring_length = string ? strlen(string) : 0;
     }
 
     return item;
@@ -2590,6 +2632,7 @@ CJSON_PUBLIC(cJSON *) cJSON_CreateRaw(const char *raw)
             cJSON_Delete(item);
             return NULL;
         }
+        item->valuestring_length = strlen(item->valuestring);
     }
 
     return item;
@@ -2810,11 +2853,12 @@ cJSON * cJSON_Duplicate_rec(const cJSON *item, size_t depth, cJSON_bool recurse)
     newitem->valuedouble = item->valuedouble;
     if (item->valuestring)
     {
-        newitem->valuestring = (char*)cJSON_strdup((unsigned char*)item->valuestring, &global_hooks);
+        newitem->valuestring = (char*)cJSON_strndup((unsigned char*)item->valuestring, item->valuestring_length, &global_hooks);
         if (!newitem->valuestring)
         {
             goto fail;
         }
+        newitem->valuestring_length = item->valuestring_length;
     }
     if (item->string)
     {

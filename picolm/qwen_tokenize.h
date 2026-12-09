@@ -45,8 +45,18 @@ int qwen_tokenize_should_use(const model_t *m);
 int qwen_tokenize_init(qwen_enc_t *enc, const model_t *m);
 void qwen_tokenize_free(qwen_enc_t *enc);
 
-/* Encode text to token IDs. Returns number of tokens produced. */
+/* Encode text to token IDs. Returns number of tokens produced.
+ *
+ * NOTE: this form takes the length from strlen(), so it silently stops at the
+ * first NUL byte. Tool/agent output routinely embeds NULs, which made prefill
+ * stop early and drop the trailing </tool_response><|im_end|><|im_start|>
+ * assistant turn, leaving the model with no turn to answer: flat logits and an
+ * immediate EOS. Use the _n() form whenever the caller knows the real length. */
 int qwen_tokenize_encode(qwen_enc_t *enc, const char *text, int *out, int cap);
+
+/* Same, but for a buffer that may contain NUL bytes (text need not be
+ * NUL-terminated, and embedded NULs are tokenized as ordinary bytes). */
+int qwen_tokenize_encode_n(qwen_enc_t *enc, const char *text, int text_len, int *out, int cap);
 
 /* Decode one token ID to UTF-8 text. Returns bytes written.
  * add_special=0: hide BOS/EOS (default behavior).

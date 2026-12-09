@@ -1561,6 +1561,10 @@ int main(int argc, char **argv) {
     const char *model_path = NULL;
     char *prompt_buf = NULL;   /* malloc'd buffer for -p prompt (may be modified by unescape) */
     const char *prompt = NULL;
+    /* Byte length of `prompt`. Negative means "not known; use strlen".
+     * A prompt read from --prompt-file may contain NUL bytes (tool output in a
+     * dumped agent session), so its length is NOT strlen(prompt). */
+    int prompt_len = -1;
     char *raw_tokens_spec = NULL; /* --tokens: comma/space-separated raw IDs */
     int prompt_flag_f = 0;     /* -pf: apply chat template */
     int    max_tokens = 256;
@@ -1681,6 +1685,7 @@ int main(int argc, char **argv) {
             buf[len] = '\0';
             prompt_buf = buf;
             prompt = prompt_buf;
+            prompt_len = (int)len;   /* NOT strlen(): the file may contain NULs */
         } else if (strcmp(argv[i], "-pf") == 0 && i + 1 < argc) {
             prompt_flag_f = 1;
 #ifdef PICOLM_DOS
@@ -2584,6 +2589,7 @@ int main(int argc, char **argv) {
             if (prompt_buf) free(prompt_buf);
             prompt_buf = templated;
             prompt = prompt_buf;
+            prompt_len = (int)strlen(templated);   /* template output is NUL-free */
         } else {
             fprintf(stderr, "WARN: failed to apply chat template, using raw prompt\n");
         }
@@ -2619,11 +2625,16 @@ int main(int argc, char **argv) {
         if (model.tok_add_bos && tokenizer.bos_id != 11 && !model.config.is_gpt2
             && !model.config.is_granite && !model.config.is_deepseek2
             && !model.config.is_ergo) {
-            n_prompt = qwen_tokenize_encode(&qwen_enc, prompt, prompt_tokens + 1, max_prompt_tokens - 1);
+            int qlen = prompt_len >= 0 ? prompt_len : (int)strlen(prompt);
+            n_prompt = qwen_tokenize_encode_n(&qwen_enc, prompt, qlen, prompt_tokens + 1, max_prompt_tokens - 1);
             prompt_tokens[0] = (int)tokenizer.bos_id;
             n_prompt++;
         } else {
-            n_prompt = qwen_tokenize_encode(&qwen_enc, prompt, prompt_tokens, max_prompt_tokens);
+            /* Use the KNOWN length when the prompt came from a file: it may hold
+             * embedded NUL bytes, and strlen() would silently cut the prompt
+             * there, dropping the trailing assistant turn. */
+            int qlen = prompt_len >= 0 ? prompt_len : (int)strlen(prompt);
+            n_prompt = qwen_tokenize_encode_n(&qwen_enc, prompt, qlen, prompt_tokens, max_prompt_tokens);
         }
     } else {
         n_prompt = tokenizer_encode(&tokenizer, prompt, prompt_tokens, max_prompt_tokens, model.tok_add_bos);

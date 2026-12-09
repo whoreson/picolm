@@ -952,10 +952,25 @@ void qwen_tokenize_free(qwen_enc_t *enc) {
 
 /* Encode text to token IDs. Returns number of tokens produced.
  * Type-3/4 special tokens are matched as whole tokens at any position
- * (longest match wins), mirroring llama.cpp's tokenizer. */
-int qwen_tokenize_encode(qwen_enc_t *enc, const char *text, int *out, int cap) {
-    int n = (int)strlen(text);
+ * (longest match wins), mirroring llama.cpp's tokenizer.
+ *
+ * text_len is EXPLICIT. It used to be strlen(text), which silently truncated
+ * the prompt at the first NUL byte. Agentic/tool sessions emit NULs (a dumped
+ * `suffix[16] = '\0'` line is enough), and truncating there dropped the rest of
+ * the text -- including the trailing </tool_response><|im_end|><|im_start|>
+ * assistant turn -- so the model was handed a context with no turn to answer.
+ * The symptom was not an error but a flat, low-confidence logits distribution
+ * and an immediate EOS after one or two junk tokens. */
+int qwen_tokenize_encode_n(qwen_enc_t *enc, const char *text, int text_len, int *out, int cap) {
+    int n = text_len;
     int pos = 0, m2 = 0;
+
+    /* A negative length means the caller derived it from something broken
+     * (e.g. an int overflow on a >2GB prompt). Never tokenize a prefix silently. */
+    if (n < 0) {
+        fprintf(stderr, "qwen_tokenize_encode_n: negative text_len=%d; refusing to encode\n", text_len);
+        return 0;
+    }
 
     while (pos < n && m2 < cap) {
         /* Longest special-token match at pos */
@@ -1003,7 +1018,32 @@ int qwen_tokenize_encode(qwen_enc_t *enc, const char *text, int *out, int cap) {
         }
         pos = end;
     }
+
+    /* The loop above exits early when the output cap is reached, which silently
+     * returns a TOKEN PREFIX of the prompt instead of all of it. That is the
+     * same class of bug as strlen()-truncation at a NUL: the model is handed a
+     * shortened context and answers it without complaint. Callers size buffers
+     * from the text length (1 byte >= 1 token), so running out means a caller
+     * bug -- make it loud rather than producing a quietly wrong prompt. */
+    if (pos < n && m2 >= cap) {
+        fprintf(stderr,
+                "qwen_tokenize_encode_n: OUTPUT CAP TOO SMALL -- produced %d tokens for "
+                "%d bytes of text (cap=%d). Returned value is a TOKEN PREFIX of the input; "
+                "the prompt is INCOMPLETE. Size the buffer from the text length.\n",
+                m2, n, cap);
+    }
     return m2;
+}
+
+/* NUL-terminated convenience wrapper. Prefer qwen_tokenize_encode_n() for
+ * anything that can carry embedded NUL bytes (i.e. real prompt text).
+ *
+ * A NUL inside `text` cannot be detected here -- that is exactly the problem,
+ * which is why the _n() form exists. The one thing this wrapper CAN check is
+ * that text_len was not silently shortened: callers that hand us a buffer they
+ * measured themselves should use _n(). */
+int qwen_tokenize_encode(qwen_enc_t *enc, const char *text, int *out, int cap) {
+    return qwen_tokenize_encode_n(enc, text, (int)strlen(text), out, cap);
 }
 
 /* Decode one token ID to UTF-8 text. Returns bytes written.
