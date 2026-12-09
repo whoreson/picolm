@@ -3348,7 +3348,7 @@ int main(int argc, char **argv) {
         total_gen++;
 
         /* Generation checkpoint: every checkpoint_interval_gen tokens */
-        if (checkpoint_max > 0 && model_has_recurrent_state(&model) && cli_checkpoint_snapshot_size > 0
+        if (checkpoint_max > 0 && checkpoint_interval_gen > 0 && model_has_recurrent_state(&model) && cli_checkpoint_snapshot_size > 0
             && total_gen % checkpoint_interval_gen == 0) {
             cli_checkpoint_save(&model, checkpoint_max, start_pos + n_prompt + total_gen);
         }
