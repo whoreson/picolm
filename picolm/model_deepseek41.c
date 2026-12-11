@@ -270,7 +270,7 @@ typedef struct {
     float *rope_cos;        /* [(rdim/2)*256]                                */
     float *rope_sin;        /* [(rdim/2)*256]                                */
     float *qp;              /* [D] qprobe stream-mean buffer                 */
-    float *attn_scores;     /* [n_swa + comp_cap] attention score scratch    */
+    float *attn_scores;     /* [nh][dsv41_scores_floats()] per-head scores   */
     float *comp_scratch;    /* compressor: kv_cur[w] sc_cur[w] pooled[hd] ik[] */
     float *engram;          /* engram/PLE staging (dsv41_engram_floats)      */
     size_t total;           /* floats consumed                               */
@@ -508,6 +508,7 @@ typedef struct {
     float *post, *comb, *apre, *pre_prev;
     float *moe, *comp, *scores, *gather, *flat, *mm;
     float *rope_cos, *rope_sin;
+    float *soft_mass;          /* [nh*4] softmax mass diag, see the note below */
     int    scores_stride;      /* per-head score slice width */
     size_t total;
 } dsv41_pf_arena_t;
@@ -595,6 +596,11 @@ size_t dsv41_pf_floats(const model_config_t *c, int nt)
          + dsv41_pf_moe_floats(c, nt)
          + dsv41_comp_scratch_floats(c)
          + (size_t)c->n_heads * dsv41_scores_floats(c)   /* per-head scores */
+         /* softmax mass diagnostic, [nh][4]. It used to borrow A.mm, which is
+          * NT*(2+hc)*hc floats -- 240 at NT=10 against the 256 the head tasks
+          * write, so 16 floats landed on A.rope_cos and corrupted the de-rope
+          * table for small batches. Large NT hid it completely. */
+         + (size_t)c->n_heads * 4
          + NT * ogd                 /* grouped-output gather */
          + NT * dsv41_pf_flat_floats(c)   /* hc_mixes flat */
          + NT * (size_t)(2 + c->dsv41_hc) * c->dsv41_hc  /* hc_mixes mm */
@@ -633,6 +639,7 @@ static size_t dsv41_pf_bind(const model_config_t *c, float *base, int nt, dsv41_
     A->comp     = p; p += dsv41_comp_scratch_floats(c);
     A->scores_stride = (int)dsv41_scores_floats(c);
     A->scores   = p; p += (size_t)c->n_heads * dsv41_scores_floats(c);
+    A->soft_mass = p; p += (size_t)c->n_heads * 4;
     A->gather   = p; p += NT * ogd;
     A->flat     = p; p += NT * dsv41_pf_flat_floats(c);
     A->mm       = p; p += NT * MM;
@@ -679,7 +686,16 @@ size_t dsv41_scratch_size(const model_config_t *c)
          + dsv41_moe_floats(c)
          + 2 * rope                 /* rope_cos + rope_sin         */
          + D                        /* qprobe                      */
-         + dsv41_scores_floats(c)   /* attention score scratch     */
+         /* PER-HEAD score slices. dsv41_attn_scores_one() gives each of
+          * n_heads a slice of dsv41_scores_floats() and the head tasks write
+          * scores + h*stride, so a single row here let head 63 write 63 rows
+          * past the end of the arena -- into whatever the carve put next.
+          * It was invisible at small -c (the overrun stayed inside the
+          * arena) and at -c >= 2048 it corrupted adjacent state, which is why
+          * the symptom was "context size changes the answer, and the answer is
+          * not reproducible": the overrun hit different regions depending on
+          * where mmap landed. */
+         + (size_t)c->n_heads * dsv41_scores_floats(c)
          + dsv41_comp_scratch_floats(c)
          + dsv41_engram_floats(c);
 }
@@ -708,7 +724,8 @@ static size_t dsv41_scratch_bind(const model_config_t *c, float *base, dsv41_scr
     L->rope_cos   = p; p += rope;
     L->rope_sin   = p; p += rope;
     L->qp         = p; p += D;
-    L->attn_scores = p; p += dsv41_scores_floats(c);
+    /* Per-head slices: must stay in step with dsv41_scratch_size(). */
+    L->attn_scores = p; p += (size_t)c->n_heads * dsv41_scores_floats(c);
     L->comp_scratch = p; p += dsv41_comp_scratch_floats(c);
     L->engram = p; p += dsv41_engram_floats(c);
 
@@ -2997,7 +3014,7 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
                 A.q + (size_t)t*nh*hd, A.qr + (size_t)t*ql, A.cur + (size_t)t*D,
                 &raw_cache, comp_row, n_comp, row_wide,
                 A.head + (size_t)t*nh*hd, A.comp, A.scores, A.scores_stride,
-                A.mm, A.rope_cos, A.rope_sin);
+                A.soft_mass, A.rope_cos, A.rope_sin);
         }
 
         /* de-rope, then the grouped output projection (batched) */
