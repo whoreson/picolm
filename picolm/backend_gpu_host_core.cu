@@ -1815,9 +1815,8 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
      * IQ4_XS / IQ3_XXS / IQ3_K / IQ2_K / IQ3_S / IQ2_XS / IQ2_S / IQ2_XXS /
      * IQ1_S / IQ4_NL / Q8_0) for prefill batches. No Q8_0 activation
      * quantisation and no per-sub-block
-     * epilogue; see backend_gpu_gemm_f16.cuh. Opt in with PICOLM_F16_GEMM=1 until it
-     * has been validated on the target GPU (tests/test_gemm_f16_gpu), then invert
-     * this check.
+     * epilogue; see backend_gpu_gemm_f16.cuh. Enabled by default; opt out
+     * with PICOLM_F16_GEMM=0.
      * PICOLM_F16_GEMM_MIN_S sets the smallest batch it takes (default 32);
      * PICOLM_GEMM_F16_TILE=BMxBN forces a tile shape. Falls through to the int8 kernels
      * whenever the launcher declines (alignment, shape, shared memory).
@@ -1828,7 +1827,8 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
     {
         static int f16g = -1, f16g_min_s = 32;
         if (f16g < 0) {
-            f16g = getenv("PICOLM_F16_GEMM") ? 1 : 0;
+            const char *e = getenv("PICOLM_F16_GEMM");
+            f16g = (!e || atoi(e)) ? 1 : 0;
             const char *m = getenv("PICOLM_F16_GEMM_MIN_S");
             if (m && atoi(m) > 0) f16g_min_s = atoi(m);
         }

@@ -1386,13 +1386,12 @@ attn_prefill_dev_impl(float *xb_out_dev, const float *q_dev,
      * (it takes V's own strides and type). The launcher returns 0 for anything
      * it does not support, in which case we fall through to FA2 / warpgrp.
      *
-     * Opt in with PICOLM_FA3_ATTN=1 until tests/test_attn_fa3_gpu has been run
-     * on the target GPU, then make it the default by inverting this check. */
+     * Enabled by default; opt out with PICOLM_FA3_ATTN=0. */
     {
         static int no_fa3 = -1;
-        if (no_fa3 < 0) no_fa3 = getenv("PICOLM_FA3_ATTN") ? 0 : 1;
+        if (no_fa3 < 0) no_fa3 = (getenv("PICOLM_FA3_ATTN") && !atoi(getenv("PICOLM_FA3_ATTN"))) ? 1 : 0;
         if (no_fa3 && getenv("PICOLM_FA3_DEBUG"))
-            fprintf(stderr, "[FA3] not used: PICOLM_FA3_ATTN is unset (opt-in)\n");
+            fprintf(stderr, "[FA3] not used: PICOLM_FA3_ATTN=0\n");
         if (!no_fa3 && getenv("PICOLM_FA3_DEBUG") && !ctx->has_imma)
             fprintf(stderr, "[FA3] not used: device has no IMMA (needs sm_80+)\n");
         if (!no_fa3 && getenv("PICOLM_FA3_DEBUG") && getenv("PICOLM_FORCE_SCALAR_ATTN"))
@@ -2964,11 +2963,14 @@ int picolm_gpu_ssm_chunked_recurrence_dev(const float *conv_dev, const float *al
     int d=d_state, qk_dim=d_state*n_k_heads;
     gpu_device_ctx_t *ctx = find_ctx(device);
     if(!ctx||!select_ctx(ctx)) SSMCR_RET(0);
-    /* Restructured pipeline (backend_gpu_ssm_chunk2.cuh): opt in with PICOLM_SSM_CHUNK2=1 until it
-     * has been validated on the target GPU (tests/test_ssm_chunk2_gpu), then invert this check.
+    /* Restructured pipeline (backend_gpu_ssm_chunk2.cuh): enabled by default,
+     * opt out with PICOLM_SSM_CHUNK2=0.
      * Anything it cannot do (head size, scratch, launch config) is declined before the first
      * launch, and the old pipeline below runs instead. */
-    if (getenv("PICOLM_SSM_CHUNK2") && cs == SSM2_CS &&
+    {
+        static int ssm_chunk2 = -1;
+        if (ssm_chunk2 < 0) { const char *e = getenv("PICOLM_SSM_CHUNK2"); ssm_chunk2 = (!e || atoi(e)) ? 1 : 0; }
+        if (ssm_chunk2 && cs == SSM2_CS &&
         ssm2_chunked_dev(ctx, conv_dev, alpha_dev, beta_dev, state_dev, xb2_dev, n_tokens, xb2_stride,
                          d_state, n_k_heads, n_v_heads, head_v_dim, repeat, device)) {
         picolm_gpu_prof_end(_ssmps);

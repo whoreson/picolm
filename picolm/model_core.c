@@ -2501,7 +2501,6 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                         const char *why = NULL;
                         if (smode == 0) why = "PICOLM_STREAM=0";
                         else if (c->n_mtp_layers > 0) why = "MTP layers present";
-                        else if (c->has_ssm && smode != 1) why = "SSM models are opt-in (PICOLM_STREAM=1) until validated";
                         if (!why) {
                             size_t need = 0;
                             for (int l = ngl; l < n_trunk; l++) {
