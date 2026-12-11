@@ -2971,10 +2971,11 @@ int picolm_gpu_ssm_chunked_recurrence_dev(const float *conv_dev, const float *al
         static int ssm_chunk2 = -1;
         if (ssm_chunk2 < 0) { const char *e = getenv("PICOLM_SSM_CHUNK2"); ssm_chunk2 = (!e || atoi(e)) ? 1 : 0; }
         if (ssm_chunk2 && cs == SSM2_CS &&
-        ssm2_chunked_dev(ctx, conv_dev, alpha_dev, beta_dev, state_dev, xb2_dev, n_tokens, xb2_stride,
-                         d_state, n_k_heads, n_v_heads, head_v_dim, repeat, device)) {
-        picolm_gpu_prof_end(_ssmps);
-        return 1;
+            ssm2_chunked_dev(ctx, conv_dev, alpha_dev, beta_dev, state_dev, xb2_dev, n_tokens, xb2_stride,
+                             d_state, n_k_heads, n_v_heads, head_v_dim, repeat, device)) {
+            picolm_gpu_prof_end(_ssmps);
+            return 1;
+        }
     }
     int n_threads=256;
     /* Persistent scratch buffers: must be static so they survive across
