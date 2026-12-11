@@ -27,7 +27,7 @@ static uint32_t rng_s = 12345;
 static float frand() { rng_s ^= rng_s << 13; rng_s ^= rng_s >> 17; rng_s ^= rng_s << 5; return (rng_s % 20001) / 10000.0f - 1.0f; }
 
 template <int HD, int BN>
-static int run_case(int kt, int vt, int start_pos, int n_tokens, int n_heads, int n_kv, int n_swa) {
+static int run_case(int kt, int vt, int start_pos, int n_tokens, int n_heads, int n_kv, int n_swa, int wave_keys = 0) {
     const int layer = 1, max_seq = start_pos + n_tokens + 40;
     auto row_bytes = [&](int t) { return t == 0 ? HD * 2 : fa3_raw_row_bytes(HD, t); };
     const size_t khs = row_bytes(kt), vhs = row_bytes(vt);
@@ -81,23 +81,47 @@ static int run_case(int kt, int vt, int start_pos, int n_tokens, int n_heads, in
     const fa3_layout L = fa3_make_layout(HD, BN, kt, vt);
     std::vector<uint8_t> smem(L.total + 64, 0xFF);   /* 0xFF = NaN fp16 patterns: unzeroed smem poisons the result */
     const unsigned qtiles = (n_tokens + FA3_BM - 1) / FA3_BM;
-    for (unsigned by = 0; by < qtiles; by++)
+    const int kv_total = start_pos + n_tokens;
+    /* wave boundaries: every wave START is a multiple of BN (the kernel cannot address keys below it) */
+    std::vector<int> bnd; bnd.push_back(0);
+    if (wave_keys > 0) { for (int a = wave_keys; a < kv_total; a += wave_keys) bnd.push_back(a); }
+    bnd.push_back(kv_total);
+    const int nw = (int)bnd.size() - 1;
+    /* each wave lives in its OWN exactly-sized allocation = a ring slot. The kernel is handed a base pointer
+     * shifted so that  base + (layer*max_seq + key)*pos_stride  lands inside the slot for key in [a, b). */
+    std::vector<std::vector<uint8_t>> Kw(nw), Vw(nw);
+    std::vector<const uint8_t*> Ksh(nw), Vsh(nw);
+    for (int w = 0; w < nw; w++) {
+        const int a = bnd[w], b = bnd[w + 1];
+        Kw[w].assign(K.begin() + ((size_t)layer * max_seq + a) * kps, K.begin() + ((size_t)layer * max_seq + b) * kps);
+        Vw[w].assign(V.begin() + ((size_t)layer * max_seq + a) * vps, V.begin() + ((size_t)layer * max_seq + b) * vps);
+        Ksh[w] = (const uint8_t *)((intptr_t)Kw[w].data() - (intptr_t)(((size_t)layer * max_seq + a) * kps));
+        Vsh[w] = (const uint8_t *)((intptr_t)Vw[w].data() - (intptr_t)(((size_t)layer * max_seq + a) * vps));
+    }
+    std::vector<float> wstate((size_t)n_tokens * n_heads * (HD + 2), 0.f);
+    for (int w = 0; w < nw; w++) {
+      const int flags = (w > 0 ? 1 : 0) | (w < nw - 1 ? 2 : 0);
+      const bool single = (wave_keys == 0);
+      const uint8_t *kptr = single ? K.data() : Ksh[w], *vptr = single ? V.data() : Vsh[w];
+      for (unsigned by = 0; by < qtiles; by++)
         for (int bx = 0; bx < n_heads; bx++) {
             Ctx ctx; ctx.blk = new EmuBarrier(FA3_THREADS);
-            for (int w = 0; w < 4; w++) ctx.wbar[w] = new EmuBarrier(32);
+            for (int ww = 0; ww < 4; ww++) ctx.wbar[ww] = new EmuBarrier(32);
             ctx.smem = (uint8_t *)(((uintptr_t)smem.data() + 15) & ~(uintptr_t)15);
             g_ctx = &ctx;
             std::vector<std::thread> th;
             for (int t = 0; t < FA3_THREADS; t++)
-                th.push_back(std::thread([&, t] {       /* t by value: C++11 init-capture is C++14 */
+                th.push_back(std::thread([&, t] {
                     threadIdx = {(unsigned)t, 0, 0}; blockIdx = {(unsigned)bx, by, 0};
-                    picolm_gpu_attention_prefill_fa3_kernel<HD, BN>(out.data(), Q.data(), K.data(), V.data(),
-                        layer, start_pos, n_tokens, n_heads, n_kv, max_seq, kps, khs, vps, vhs, n_swa, kt, vt);
+                    picolm_gpu_attention_prefill_fa3_kernel<HD, BN>(out.data(), Q.data(), kptr, vptr,
+                        layer, start_pos, n_tokens, n_heads, n_kv, max_seq, kps, khs, vps, vhs, n_swa, kt, vt,
+                        single ? 0 : bnd[w], single ? 0 : bnd[w + 1], wstate.data(), flags);
                 }));
             for (size_t i = 0; i < th.size(); i++) th[i].join();
             delete ctx.blk;
-            for (int w = 0; w < 4; w++) delete ctx.wbar[w];
+            for (int ww = 0; ww < 4; ww++) delete ctx.wbar[ww];
         }
+    }
 
     /* double-precision reference (Q rounded to fp16 like the kernel does) */
     const int kv_mul = n_heads / n_kv;
@@ -137,8 +161,8 @@ static int run_case(int kt, int vt, int start_pos, int n_tokens, int n_heads, in
     }
     const double rel = maxe / (maxr > 1e-6 ? maxr : 1.0);
     const bool fail = bad || !(rel < 1e-2);
-    printf("%s hd=%-3d bn=%-2d kv=%d/%d start=%-4d n=%-4d heads=%d/%d swa=%-3d  err %.2e (rel %.1e, |o|max %.2f) nonfinite=%zu\n",
-           fail ? "FAIL" : "ok  ", HD, BN, kt, vt, start_pos, n_tokens, n_heads, n_kv, n_swa, maxe, rel, maxr, bad);
+    printf("%s wave=%-4d hd=%-3d bn=%-2d kv=%d/%d start=%-4d n=%-4d heads=%d/%d swa=%-3d  err %.2e (rel %.1e, |o|max %.2f) nonfinite=%zu\n",
+           fail ? "FAIL" : "ok  ", wave_keys, HD, BN, kt, vt, start_pos, n_tokens, n_heads, n_kv, n_swa, maxe, rel, maxr, bad);
     if (fail && bad < qn)
         printf("     worst: tok %zu head %zu dim %zu  got %f ref %f\n", worst / ((size_t)n_heads * HD), (worst / HD) % n_heads, worst % HD, out[worst], ref[worst]);
     return fail;
@@ -155,7 +179,17 @@ int main(int argc, char **argv) {
     f |= run_case<256, 32>(2, 2, 11, 130, 6, 1, 0);     /* the long-context production config: q4_0 KV */
     f |= run_case<256, 32>(3, 3, 7, 96, 6, 1, 0);       /* TQ3 */
     f |= run_case<256, 32>(4, 4, 13, 110, 6, 1, 0);     /* TQ4 */
+    /* KV streaming: history split into waves, each in its OWN exactly-sized allocation reached through a
+     * shifted base pointer (what a ring slot is), state chained between launches. Wave starts are BN-aligned. */
+    f |= run_case<256, 32>(0, 0, 200, 40, 6, 1, 0, 64);     /* f16, 4 waves */
+    f |= run_case<256, 32>(1, 2, 300, 70, 6, 1, 0, 96);     /* Q8_0 K + Q4_0 V ("Q8V4") */
+    f |= run_case<256, 32>(3, 3, 130, 33, 6, 1, 0, 32);     /* TQ3, one tile per wave: worst-case chaining */
     if (!quick) {
+        f |= run_case<256, 32>(2, 2, 257, 65, 6, 1, 0, 128);  /* history/self boundary falls mid-wave */
+        f |= run_case<256, 32>(4, 1, 90, 100, 4, 2, 0, 64);   /* TQ4 K + Q8 V, two q tiles, differing strides */
+        f |= run_case<256, 32>(0, 0, 256, 60, 2, 1, 48, 64);  /* sliding window spanning waves */
+        f |= run_case<128, 64>(2, 1, 200, 80, 4, 2, 0, 64);   /* hd128 / BN64 */
+        f |= run_case<64, 64>(0, 0, 192, 40, 2, 1, 0, 64);
         f |= run_case<256, 32>(0, 2, 3, 90, 6, 2, 0);   /* mixed K/V types */
         f |= run_case<256, 32>(2, 1, 0, 50, 4, 2, 0);
         f |= run_case<256, 32>(2, 0, 4, 80, 4, 2, 0);   /* quantised K, F16 V: K and V pos strides differ */

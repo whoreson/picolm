@@ -185,6 +185,10 @@ typedef hipEvent_t gpuEvent_t;
 #define gpuGridDim_z hipGridDim_z
 #define gpuHostRegister hipHostRegister
 #define gpuHostUnregister hipHostUnregister
+#define gpuHostRegisterPortable hipHostRegisterPortable
+#define gpuStreamWaitEvent hipStreamWaitEvent
+#define gpuEventCreateWithFlags hipEventCreateWithFlags
+#define gpuEventDisableTiming hipEventDisableTiming
 #define gpuMallocManaged hipMallocManaged
 #define gpuMemset hipMemset
 #define gpuMemsetAsync hipMemsetAsync
@@ -292,6 +296,10 @@ static inline cudaError_t picolm_cudaMemcpy2D(void *dst, size_t dpitch,
 #define gpuDevice cudaDevice
 #define gpuHostRegister cudaHostRegister
 #define gpuHostUnregister cudaHostUnregister
+#define gpuHostRegisterPortable cudaHostRegisterPortable
+#define gpuStreamWaitEvent cudaStreamWaitEvent
+#define gpuEventCreateWithFlags cudaEventCreateWithFlags
+#define gpuEventDisableTiming cudaEventDisableTiming
 #define gpuMallocManaged cudaMallocManaged
 #define gpuMemset cudaMemset
 #define gpuMemsetAsync cudaMemsetAsync

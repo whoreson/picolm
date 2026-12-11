@@ -3,6 +3,7 @@
 #include "backend_gpu_kvquant.cuh"
 #include "backend_gpu_ssm_chunk2.cuh"
 #include "backend_kv_watermark.h"
+#include "backend_kv_stream.h"
 
 /* PICOLM_GPU_PROF hooks, defined at the bottom of this file. */
 extern "C" int  picolm_gpu_prof_slot(const char *name);
@@ -61,6 +62,8 @@ static inline void kv_note_write(int device, int first_pos) {
 }
 static float *g_verify_buf_dev[PICOLM_GPU_MAX_DEVICES];
 
+#include "backend_gpu_kvstream_state.h"
+
 /* How the device KV cache rows are laid out. Default F16 (0) so that a caller
  * which never calls picolm_gpu_kv_set_type() gets exactly the historical
  * behaviour. g_kv_types_set[dev] is 0 until set_type() runs, which is what
@@ -92,6 +95,7 @@ extern "C" int
 picolm_gpu_kv_alloc(size_t kv_k_bytes, size_t kv_v_bytes, int device) {
     gpu_device_ctx_t *ctx = find_ctx(device);
     if (!select_ctx(ctx)) return 0;
+    if (kvs_active(device)) kvs_free(device);         /* a plain alloc replaces a streaming one */
     g_kv_host_valid[device] = 0;                      /* new or reused cache: the mirror proves nothing */
 
     /* Align to 256 bytes for coalesced access */
@@ -119,6 +123,7 @@ extern "C" void
 picolm_gpu_kv_cache_clear(int device) {
     if (device < 0 || device >= PICOLM_GPU_MAX_DEVICES) return;
     g_kv_host_valid[device] = 0;                      /* device is zeroed, the host mirror is not */
+    if (kvs_active(device)) { kvs_drain_d2h(device); kvs_invalidate_from(device, -1, 0); return; }
     if (g_kv_k_dev[device] && g_kv_k_cap[device])
         gpuMemset(g_kv_k_dev[device], 0, g_kv_k_cap[device]);
     if (g_kv_v_dev[device] && g_kv_v_cap[device])
@@ -131,6 +136,7 @@ extern "C" void
 picolm_gpu_kv_free(void) {
     for (int i = 0; i < PICOLM_GPU_MAX_DEVICES; i++) {
         g_kv_host_valid[i] = 0;
+        if (kvs_active(i)) kvs_free(i);
         if (g_kv_k_dev[i]) { gpuFree(g_kv_k_dev[i]); g_kv_k_dev[i] = NULL; g_kv_k_cap[i] = 0; }
         if (g_kv_v_dev[i]) { gpuFree(g_kv_v_dev[i]); g_kv_v_dev[i] = NULL; g_kv_v_cap[i] = 0; }
     }
@@ -669,6 +675,10 @@ picolm_gpu_kv_store_dev_batched_strided(int is_k, int layer_ordinal, int start_p
         row_bytes = (size_t)kv_dim * sizeof(uint16_t);
     }
 
+    if (kvs_active(device))
+        return kvs_store(ctx, is_k, layer_ordinal, start_pos, n_positions, src_dev, kv_dim, kv_type, row_bytes,
+                         device, src_stride);
+
     uint8_t *dst_base = (uint8_t *)(is_k ? g_kv_k_dev[device] : g_kv_v_dev[device]);
     uint8_t *dst_row = dst_base + (size_t)layer_ordinal * max_seq_len * row_bytes
                                  + (size_t)start_pos * row_bytes;
@@ -714,6 +724,7 @@ picolm_gpu_kv_debug_dump(int is_k, int layer_ordinal, int pos,
     gpu_device_ctx_t *ctx = find_ctx(device);
     if (!ctx || !select_ctx(ctx)) return 0;
     if (!g_kv_k_dev[device]) return 0;
+    if (kvs_active(device)) return 0;                 /* streamed cache: no linear device layout to dump */
     /* Only meaningful for an F16 cache: the element-indexed layout below is
      * the F16 one. A quantized cache has no uint16 element addressing. */
     if (g_kv_types_set[device] && (g_kv_type_k[device] != 0 || g_kv_type_v[device] != 0))
@@ -755,6 +766,8 @@ picolm_gpu_kv_store_rows(int is_k, int layer_ordinal, int start_pos, int n_posit
         }
     }
     if (row_bytes != expect_row_bytes) return 0;
+    if (kvs_active(device))                           /* host rows become the truth; device copies are refilled lazily */
+        return kvs_host_rows_changed(device, layer_ordinal, is_k, start_pos, n_positions, host_rows);
 
     uint16_t *dst_base = is_k ? g_kv_k_dev[device] : g_kv_v_dev[device];
     /* Layout: [layer_ordinal][pos][kv_head][head_dim], contiguous rows.
@@ -802,6 +815,8 @@ picolm_gpu_kv_upload_layer(int is_k, int layer_ordinal, int n_positions,
     (void)head_stride_k; (void)head_stride_v; (void)kv_type_k; (void)kv_type_v;
 
     size_t row_bytes = is_k ? pos_stride_k : pos_stride_v;
+    if (kvs_active(device))
+        return kvs_host_rows_changed(device, layer_ordinal, is_k, 0, n_positions, host_rows);
     uint8_t *dst_base = (uint8_t *)(is_k ? g_kv_k_dev[device] : g_kv_v_dev[device]);
     size_t layer_off_bytes = (size_t)layer_ordinal * max_seq_len * row_bytes;
     uint8_t *dst = dst_base + layer_off_bytes;
@@ -844,16 +859,19 @@ static void kv_strides_for(int device, int is_k, int n_kv_heads, int head_dim,
 /* Decode attention on picolm_gpu_attention_decode_warp_kernel: F16, Q8_0 or Q4_0
  * KV cache, head_dim 64/128/256, kv_mul <= 8, CUDA (32-lane warps).
  * PICOLM_NO_ATTN_DECODE_WARP=1 keeps the single-pass/split kernels. */
-static int attn_decode_warp_ok(int head_dim, int kv_mul, int kv_type) {
+static int attn_decode_warp_ok(int head_dim, int kv_mul, int kv_type, int kv_type_v) {
 #ifdef __HIP__
-    (void)head_dim; (void)kv_mul; (void)kv_type;
+    (void)head_dim; (void)kv_mul; (void)kv_type; (void)kv_type_v;
     return 0;
 #else
     static int off = -1;
     if (off < 0) off = getenv("PICOLM_NO_ATTN_DECODE_WARP") ? 1 : 0;
-    return !off && kv_type >= 0 && kv_type <= 2 && (head_dim == 64 || head_dim == 128 || head_dim == 256) && kv_mul <= 8;
+    return !off && kv_type >= 0 && kv_type <= 2 && kv_type_v >= 0 && kv_type_v <= 2
+        && (head_dim == 64 || head_dim == 128 || head_dim == 256) && kv_mul <= 8;
 #endif
 }
+
+#include "backend_gpu_kvstream.cuh"
 
 static int
 attn_decode_dispatch(float *xb_dev, const float *q_dev,
@@ -878,8 +896,12 @@ attn_decode_dispatch(float *xb_dev, const float *q_dev,
                    &kv_pos_stride_bytes, &kv_head_stride_bytes, &kv_type);
     kv_strides_for(device, 0, n_kv_heads, head_dim,
                    &kv_pos_stride_v_bytes, &kv_head_stride_v_bytes, &kv_type_v);
-    (void)kv_pos_stride_v_bytes;
-    (void)kv_type_v;   /* K and V share the block format in every kernel below */
+    /* The split/warp kernels take V's own pos stride and block format (K and V may differ, e.g. q8_0 K +
+     * q4_0 V). The single-pass kernel below still assumes one shared format: a mixed cache never takes it. */
+    if (kvs_active(device))
+        return kvs_attn_decode(xb_dev, q_dev, layer_ordinal, pos, n_heads, n_kv_heads, head_dim, max_seq_len, ctx,
+                               device, n_swa, kv_pos_stride_bytes, kv_head_stride_bytes, kv_pos_stride_v_bytes,
+                               kv_head_stride_v_bytes, kv_type, kv_type_v);
 
     int total_kv = pos + 1;
     if (n_swa > 0 && n_swa < total_kv) total_kv = n_swa; /* SWA shrinks the split-K work estimate */
@@ -903,7 +925,7 @@ attn_decode_dispatch(float *xb_dev, const float *q_dev,
         if (no_gpu_attn < 0) no_gpu_attn = getenv("PICOLM_ATTN_DECODE_CPU") ? 1 : 0;
         if (no_gpu_attn) return 0;
     }
-    int warp_kernel = attn_decode_warp_ok(head_dim, kv_mul, kv_type);
+    int warp_kernel = attn_decode_warp_ok(head_dim, kv_mul, kv_type, kv_type_v);
     if (warp_kernel) {
         /* ~384 blocks; keep at least 16 keys per split.
          *
@@ -924,7 +946,7 @@ attn_decode_dispatch(float *xb_dev, const float *q_dev,
                          + (size_t)kv_mul * sizeof(float)
                          + 2 * sizeof(float); /* rescale_sh + weight_sh */
 
-    if (n_splits <= 1 && !warp_kernel) {
+    if (n_splits <= 1 && !warp_kernel && kv_type == kv_type_v) {
         gpu_dispatch_print("attn_decode");
         int _ps = picolm_gpu_prof_slot("attn_decode");
         picolm_gpu_prof_begin(device);
@@ -942,6 +964,7 @@ attn_decode_dispatch(float *xb_dev, const float *q_dev,
      * is computed from pos+1, not the shrunk total_kv, so split
      * boundaries stay simple); each split kernel clamps its own [t0,t1)
      * to the SWA window internally (see picolm_gpu_attention_decode_split_kernel). */
+    if (n_splits < 2 && !(kv_type == kv_type_v)) n_splits = 2;   /* mixed K/V never takes the single-pass kernel */
     int chunk_size = (pos + 1 + n_splits - 1) / n_splits;
     size_t need = (size_t)n_heads * n_splits * (head_dim + 2) * sizeof(float);
     if (!reserve(&ctx->attn_partial, &ctx->attn_partial_cap, need)) return 0;
@@ -963,13 +986,15 @@ attn_decode_dispatch(float *xb_dev, const float *q_dev,
             partial_max, partial_sum, partial_acc,
             q_dev, g_kv_k_dev[device], g_kv_v_dev[device],
             layer_ordinal, pos, n_heads, n_kv_heads, head_dim, max_seq_len,
-            kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_splits, chunk_size, n_swa, kv_type);
+            kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_splits, chunk_size, n_swa, kv_type,
+            0, pos + 1, n_splits, 0, kv_pos_stride_v_bytes, kv_type_v);
     } else
     picolm_gpu_attention_decode_split_kernel<<<grid_split, 256, (unsigned)shared_bytes, ctx->stream>>>(
         partial_max, partial_sum, partial_acc,
         q_dev, g_kv_k_dev[device], g_kv_v_dev[device],
         layer_ordinal, pos, n_heads, n_kv_heads, head_dim, max_seq_len,
-        kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_splits, chunk_size, n_swa, kv_type);
+        kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_splits, chunk_size, n_swa, kv_type,
+        0, pos + 1, n_splits, 0, kv_pos_stride_v_bytes, kv_type_v);
     picolm_gpu_prof_end(_ps_split);
     if (!gpu_ok(gpuGetLastError(), "attn decode split kernel")) return 0;
 
@@ -1217,6 +1242,7 @@ picolm_gpu_attention_prefill(float *xb_out, const float *q_host,
     gpu_device_ctx_t *ctx = find_ctx(device);
     if (!ctx || !select_ctx(ctx)) return 0;
     if (!g_kv_k_dev[device] || !g_kv_v_dev[device]) return 0;
+    if (kvs_active(device)) return 0;                 /* streamed KV: only the _dev FA3 path can consume it */
     if (head_dim > 256) return 0;
     /* Same reasoning as attn_decode_dispatch: the prefill kernels reduce over
      * head_dim/16 chunks and the warpgroup variants have no tail loop, so a
@@ -1377,6 +1403,10 @@ attn_prefill_dev_impl(float *xb_out_dev, const float *q_dev,
     /* FA3 (above) honours V's own strides and type. The FA2 / warpgrp / hmma
      * kernels below still assume K and V share one block format and K's pos
      * stride, so K/V-mixed caches are only correct through FA3. */
+    if (kvs_active(device))
+        return kvs_attn_prefill(xb_out_dev, q_dev, layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, head_dim,
+                                max_seq_len, ctx, device, n_swa, kv_pos_stride_bytes, kv_head_stride_bytes,
+                                kv_pos_stride_v_bytes, kv_head_stride_v_bytes, kv_type, kv_type_v);
     (void)kv_pos_stride_v_bytes;
     (void)kv_type_v;
 
@@ -2393,8 +2423,21 @@ picolm_gpu_kv_flush_to_cpu(uint8_t *cpu_k, uint8_t *cpu_v,
     gpu_device_ctx_t *ctx = find_ctx(device);
     if (!ctx || !select_ctx(ctx)) return 0;
     if (!g_kv_k_dev[device] || !g_kv_v_dev[device]) return 0;
+    if (kvs_active(device)) return 0;                 /* streamed KV: only the _dev FA3 path can consume it */
     if (!cpu_k || !cpu_v) return 0;
     if (n_pos < 1 || n_pos > max_seq) n_pos = max_seq;
+    if (kvs_active(device)) {                         /* write-through: the host mirror already holds everything */
+        kvs_state_t *st = &g_kvs[device];
+        kvs_drain_d2h(device);
+        if (cpu_k != st->host_k || cpu_v != st->host_v) {
+            for (int o = 0; o < n_attn_ord && o < st->n_ord; o++) {
+                memcpy(cpu_k + (size_t)o * max_seq * row_sz_k, st->host_k + (size_t)o * st->max_seq * st->row_k, (size_t)n_pos * row_sz_k);
+                memcpy(cpu_v + (size_t)o * max_seq * row_sz_v, st->host_v + (size_t)o * st->max_seq * st->row_v, (size_t)n_pos * row_sz_v);
+            }
+        }
+        kvwm_commit(&g_kv_host_valid[device], n_pos);
+        return 1;
+    }
     /* One strided copy per cache: n_attn_ord rows of n_pos * row_sz bytes,
      * max_seq * row_sz apart on both sides. */
     const int flushed_ok = gpu_ok(gpuMemcpy2D(cpu_k, (size_t)max_seq * row_sz_k, g_kv_k_dev[device], (size_t)max_seq * row_sz_k,
@@ -2427,6 +2470,21 @@ picolm_gpu_kv_sync_host(uint8_t *cpu_k, uint8_t *cpu_v,
     if (!g_kv_k_dev[device] || !g_kv_v_dev[device]) return 0;
     if (!cpu_k || !cpu_v) return 0;
     int from = 0, to = 0;
+    if (kvs_active(device)) {
+        kvs_state_t *st = &g_kvs[device];
+        kvs_drain_d2h(device);
+        if (cpu_k != st->host_k || cpu_v != st->host_v) {
+            if (!kvwm_plan_sync(g_kv_host_valid[device], pos_to, max_seq, &from, &to)) return 1;
+            for (int o = 0; o < n_attn_ord && o < st->n_ord; o++) {
+                memcpy(cpu_k + ((size_t)o * max_seq + from) * row_sz_k, st->host_k + ((size_t)o * st->max_seq + from) * st->row_k, (size_t)(to - from) * row_sz_k);
+                memcpy(cpu_v + ((size_t)o * max_seq + from) * row_sz_v, st->host_v + ((size_t)o * st->max_seq + from) * st->row_v, (size_t)(to - from) * row_sz_v);
+            }
+            kvwm_commit(&g_kv_host_valid[device], to);
+        } else {
+            kvwm_commit(&g_kv_host_valid[device], pos_to < max_seq ? pos_to : max_seq);
+        }
+        return 1;
+    }
     if (!kvwm_plan_sync(g_kv_host_valid[device], pos_to, max_seq, &from, &to))
         return 1;                                     /* host mirror already current up to pos_to */
     const size_t off_k = (size_t)from * row_sz_k, off_v = (size_t)from * row_sz_v;
@@ -2452,6 +2510,17 @@ picolm_gpu_kv_upload_from_cpu(const uint8_t *cpu_k, const uint8_t *cpu_v,
     if (!g_kv_k_dev[device] || !g_kv_v_dev[device]) return 0;
     if (!cpu_k || !cpu_v) return 0;
     kv_note_write(device, 0);                         /* conservative: whole-layer H2D */
+    if (kvs_active(device)) {                         /* the CPU cache becomes the mirror's content; devices refill lazily */
+        kvs_state_t *st = &g_kvs[device];
+        kvs_drain_d2h(device);
+        if (cpu_k != st->host_k)
+            for (int o = 0; o < n_attn_ord && o < st->n_ord; o++) {
+                memcpy(st->host_k + (size_t)o * st->max_seq * st->row_k, cpu_k + (size_t)o * max_seq_len * row_sz_k, (size_t)n_pos * row_sz_k);
+                memcpy(st->host_v + (size_t)o * st->max_seq * st->row_v, cpu_v + (size_t)o * max_seq_len * row_sz_v, (size_t)n_pos * row_sz_v);
+            }
+        kvs_invalidate_from(device, -1, 0);
+        return 1;
+    }
     /* Copy full layers (all positions), not just the written positions.
      * CPU KV cache layout: [layer][max_seq_len][kv_dim]. Each layer is
      * contiguous. GPU KV cache has the same layout. Copy full layers to

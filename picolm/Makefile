@@ -551,6 +551,20 @@ test-attn-hmma-gpu: tests/test_attn_hmma_gpu.cu backend_gpu_kernels-cuda.o
 # Randomised check of the GPU KV host-mirror watermark (backend_kv_watermark.h), the exact logic the
 # backend runs: prefill / decode / rewind / decode-replay / bulk upload / clear / overflow, host == device
 # after every sync. `./test_kv_watermark --old` runs the previous model-level logic and must FAIL.
+.PHONY: test-kv-stream
+# KV streaming planner/spans/fence schedule (backend_kv_stream.h), pure C, no GPU. `./test_kv_stream --mutate`
+# drops the ring-slot FREE fence and must be DETECTED (exit 1), proving the test sees the race it guards.
+test-kv-stream: tests/test_kv_stream.c backend_kv_stream.h
+	$(CC) -std=c99 -O2 -Wall -I. -o test_kv_stream tests/test_kv_stream.c
+
+.PHONY: test-kv-stream-mock
+# Compiles the REAL backend_gpu_kvstream.cuh on the CPU against a mock GPU runtime (lazy streams, exact event
+# semantics, random interleavings, garbage/NaN-filled fresh allocations) and checks decode + FA3-chained prefill
+# output against a double reference through prefill, decode, rewinds and a restore. No GPU needed.
+test-kv-stream-mock: tests/kvstream_mock.cpp backend_gpu_kvstream.cuh backend_gpu_kvstream_state.h backend_kv_stream.h
+	sed -E 's/([A-Za-z0-9_]+)<<<(.*)>>>\(/\1(mock_cfg(\2), /' backend_gpu_kvstream.cuh > kvstream_mock_pp.inc
+	$(CXX) -std=c++14 -O2 -g -Wall -Wno-unused-function -pthread -I. -o kvstream_mock tests/kvstream_mock.cpp
+
 .PHONY: test-kv-watermark
 test-kv-watermark: tests/test_kv_watermark.c backend_kv_watermark.h
 	$(CC) -std=c99 -O2 -Wall -I. -o test_kv_watermark tests/test_kv_watermark.c

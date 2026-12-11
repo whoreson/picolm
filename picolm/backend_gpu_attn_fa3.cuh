@@ -226,7 +226,8 @@ picolm_gpu_attention_prefill_fa3_kernel(
         int n_heads, int n_kv_heads, int max_seq_len,
         size_t k_pos_stride, size_t k_head_stride,
         size_t v_pos_stride, size_t v_head_stride,
-        int n_swa, int kt, int vt)
+        int n_swa, int kt, int vt,
+        int key_lo, int key_hi, float *__restrict__ wstate, int wflags)
 {
     static_assert(HD == 64 || HD == 128 || HD == 256, "head_dim");
     static_assert(BN % 16 == 0, "BN must be a multiple of 16");
@@ -260,7 +261,11 @@ picolm_gpu_attention_prefill_fa3_kernel(
         if (k_lo < 0) k_lo = 0;
         k_lo = (k_lo / BN) * BN;
     }
-    const int n_tiles = (kv_end - k_lo + BN - 1) / BN;
+    /* --- wave window [key_lo, key_hi): keys outside it are NOT addressable (they live in some
+     *     other ring slot), so the range is clamped here. key_lo must be a multiple of BN. */
+    if (key_hi > 0 && kv_end > key_hi) kv_end = key_hi;
+    if (key_lo > k_lo) k_lo = key_lo;
+    const int n_tiles = kv_end > k_lo ? (kv_end - k_lo + BN - 1) / BN : 0;
 
     const uint8_t *kbase = kv_k + (size_t)layer_ordinal * max_seq_len * k_pos_stride + (size_t)kv_h * k_head_stride;
     const uint8_t *vbase = kv_v + (size_t)layer_ordinal * max_seq_len * v_pos_stride + (size_t)kv_h * v_head_stride;
@@ -325,6 +330,22 @@ picolm_gpu_attention_prefill_fa3_kernel(
 #pragma unroll
     for (int i = 0; i < NT_O; i++) { O[i][0] = O[i][1] = O[i][2] = O[i][3] = 0.f; }
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+    constexpr int WSTRIDE = HD + 2;               /* per (token, head): O[HD], m, l */
+    const int ws_ta = qb_w + g, ws_tb = ws_ta + 8;
+    if (wflags & 1) {                              /* WAVE_IN: continue from the previous wave */
+        if (ws_ta < n_tokens) {
+            const float *st = wstate + ((size_t)ws_ta * n_heads + q_h) * WSTRIDE;
+#pragma unroll
+            for (int i = 0; i < NT_O; i++) { O[i][0] = st[tg * 2 + i * 8]; O[i][1] = st[tg * 2 + i * 8 + 1]; }
+            m0 = st[HD]; l0 = (tg == 0) ? st[HD + 1] : 0.f;   /* l is a per-lane partial: seed ONE lane */
+        }
+        if (ws_tb < n_tokens) {
+            const float *st = wstate + ((size_t)ws_tb * n_heads + q_h) * WSTRIDE;
+#pragma unroll
+            for (int i = 0; i < NT_O; i++) { O[i][2] = st[tg * 2 + i * 8]; O[i][3] = st[tg * 2 + i * 8 + 1]; }
+            m1 = st[HD]; l1 = (tg == 0) ? st[HD + 1] : 0.f;
+        }
+    }
 
     /* ldmatrix lane addressing (constant across tiles) */
     const int lj = lane >> 3, lr = lane & 7;
@@ -475,6 +496,21 @@ picolm_gpu_attention_prefill_fa3_kernel(
     l1 += fa3_shfl_xor(l1, 1); l1 += fa3_shfl_xor(l1, 2);
     const float inv0 = l0 > 0.f ? 1.0f / l0 : 0.f, inv1 = l1 > 0.f ? 1.0f / l1 : 0.f;
     const int t_a = qb_w + g, t_b = t_a + 8;
+    if (wflags & 2) {                              /* WAVE_OUT: hand the UNNORMALISED state to the next wave */
+        if (t_a < n_tokens) {
+            float *st = wstate + ((size_t)t_a * n_heads + q_h) * WSTRIDE;
+#pragma unroll
+            for (int i = 0; i < NT_O; i++) { st[tg * 2 + i * 8] = O[i][0]; st[tg * 2 + i * 8 + 1] = O[i][1]; }
+            if (tg == 0) { st[HD] = m0; st[HD + 1] = l0; }
+        }
+        if (t_b < n_tokens) {
+            float *st = wstate + ((size_t)t_b * n_heads + q_h) * WSTRIDE;
+#pragma unroll
+            for (int i = 0; i < NT_O; i++) { st[tg * 2 + i * 8] = O[i][2]; st[tg * 2 + i * 8 + 1] = O[i][3]; }
+            if (tg == 0) { st[HD] = m1; st[HD + 1] = l1; }
+        }
+        return;
+    }
     if (t_a < n_tokens) {
         float *o = out + ((size_t)t_a * n_heads + q_h) * HD + tg * 2;
 #pragma unroll
@@ -495,7 +531,7 @@ template <int HD, int BN>
 __global__ void picolm_gpu_attention_prefill_fa3_kernel(
         float *__restrict__, const float *__restrict__,
         const uint8_t *__restrict__, const uint8_t *__restrict__,
-        int, int, int, int, int, int, size_t, size_t, size_t, size_t, int, int, int) {}
+        int, int, int, int, int, int, size_t, size_t, size_t, size_t, int, int, int, int, int, float *__restrict__, int) {}
 #endif /* FA3_ENABLED */
 
 #endif /* BACKEND_GPU_ATTN_FA3_CUH */

@@ -452,6 +452,18 @@ int picolm_gpu_kv_store_dev_batched_strided(int is_k, int layer_ordinal, int sta
                                              const float *src_dev, int n_kv_heads, int head_dim,
                                              int max_seq_len, int device, int src_stride);
 
+#ifdef PICOLM_CUDA
+/* KV streaming (backend_kv_stream.h): resident prefix + tail in VRAM, the rest streamed from the page-locked host
+ * mirror [ord][max_seq][row]. Returns 0 = unsupported (keep the normal KV path), 1 = active, 2 = everything fits
+ * in `budget` (use the normal allocation). */
+/* Page-locked zeroed host memory (KV mirror). Free with picolm_gpu_host_free. reg_bytes == 0 in
+ * picolm_gpu_kv_stream_alloc means "already page-locked". */
+void *picolm_gpu_host_alloc(size_t bytes, int device);
+void picolm_gpu_host_free(void *p);
+int picolm_gpu_kv_stream_alloc(size_t budget, int n_ord, size_t row_k, size_t row_v, int max_seq, int ubatch,
+                               void *host_k, void *host_v, void *reg_base, size_t reg_bytes, int device);
+#endif
+
 /* Bring the host KV mirror up to date for positions [0, pos_to), copying only what the backend
  * knows the mirror lacks (it owns a watermark that every device KV write lowers). Same host layout
  * as picolm_gpu_kv_flush_to_cpu. pos_to is clamped to max_seq. Returns 1 if the mirror is current

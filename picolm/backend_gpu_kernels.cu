@@ -6076,7 +6076,14 @@ picolm_gpu_attention_decode_split_kernel(
         int layer_ordinal, int pos,
         int n_heads, int n_kv_heads, int head_dim, int max_seq_len,
         size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes,
-        int n_splits, int chunk_size, int n_swa, int kv_type)
+        int n_splits, int chunk_size, int n_swa, int kv_type,
+        /* Span mode (KV streaming; see backend_kv_stream.h). A launch covers keys [t_lo, t_hi) of one
+         * contiguous span, its splits land at global split indices [split_off, split_off+n_splits) of an
+         * n_splits_total-wide partial buffer. Whole-history launches pass t_lo=0, t_hi=pos+1,
+         * n_splits_total=n_splits, split_off=0. V has its own pos stride and block format (K and V may
+         * be different types, e.g. q8_0 K + q4_0 V). */
+        int t_lo, int t_hi, int n_splits_total, int split_off,
+        size_t kv_pos_stride_v_bytes, int kv_type_v)
 {
     int kv_h = (int)gpuBlockIdx_x;
     int split = (int)gpuBlockIdx_y;
@@ -6086,10 +6093,10 @@ picolm_gpu_attention_decode_split_kernel(
     int first_qh = kv_h * kv_mul;
     int tid = gpuThreadIdx_x;
     int n_threads = gpuBlockDim_x;
-    int idx_base = (kv_h * n_splits + split) * kv_mul;
+    int idx_base = (kv_h * n_splits_total + split_off + split) * kv_mul;
 
-    int t0 = split * chunk_size;
-    int t1 = min(t0 + chunk_size, pos + 1);
+    int t0 = t_lo + split * chunk_size;
+    int t1 = min(t0 + chunk_size, t_hi);
 
     /* Sliding window: raise this split's floor to the window start. A
      * split entirely below the window ends up with t0 >= t1 and simply
@@ -6121,13 +6128,14 @@ picolm_gpu_attention_decode_split_kernel(
 
     if (t0 < t1) {
         size_t layer_base = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes;
+        size_t layer_base_v = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_v_bytes;
         float attn_scale = (picolm_gpu_d_attn_scale > 0.0f) ? picolm_gpu_d_attn_scale : 1.0f / sqrtf((float)head_dim);
 
         for (int t = t0; t < t1; t++) {
             size_t row_off = layer_base + (size_t)t * kv_pos_stride_bytes + (size_t)kv_h * kv_head_stride_bytes;
-            size_t v_off = row_off - (size_t)kv_h * kv_head_stride_bytes + (size_t)kv_h * kv_head_stride_v_bytes;
+            size_t v_off = layer_base_v + (size_t)t * kv_pos_stride_v_bytes + (size_t)kv_h * kv_head_stride_v_bytes;
             kv_row_load_f16((const uint8_t *)kv_k, row_off, kv_type, head_dim, tid, n_threads, k_sh);
-            kv_row_load_f16((const uint8_t *)kv_v, v_off, kv_type, head_dim, tid, n_threads, v_sh);
+            kv_row_load_f16((const uint8_t *)kv_v, v_off, kv_type_v, head_dim, tid, n_threads, v_sh);
             gpuSyncthreads();
 
             for (int g = 0; g < kv_mul; g++) {
@@ -6253,7 +6261,9 @@ picolm_gpu_attention_decode_warp_kernel(
         int layer_ordinal, int pos,
         int n_heads, int n_kv_heads, int max_seq_len,
         size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes,
-        int n_splits, int chunk_size, int n_swa, int kv_type)
+        int n_splits, int chunk_size, int n_swa, int kv_type,
+        int t_lo, int t_hi, int n_splits_total, int split_off,       /* span mode, see the split kernel */
+        size_t kv_pos_stride_v_bytes, int kv_type_v)
 {
     const int head_dim = 32 * DPL;
     __shared__ float wm[4][G], wl[4][G];
@@ -6264,15 +6274,16 @@ picolm_gpu_attention_decode_warp_kernel(
     int kv_mul = n_heads / n_kv_heads, first_qh = kv_h * kv_mul;
     int d0 = lane * DPL;
 
-    int t0 = split * chunk_size, t1 = min(t0 + chunk_size, pos + 1);
+    int t0 = t_lo + split * chunk_size, t1 = min(t0 + chunk_size, t_hi);
     if (n_swa > 0) t0 = max(t0, pos - n_swa + 1);
 
-    size_t pos_stride = kv_pos_stride_bytes / 2;
+    size_t pos_stride = kv_pos_stride_bytes / 2, pos_stride_v = kv_pos_stride_v_bytes / 2;
     size_t layer_base = (size_t)layer_ordinal * max_seq_len * pos_stride;
+    size_t layer_base_v = (size_t)layer_ordinal * max_seq_len * pos_stride_v;
     const __half *kb = (const __half *)kv_k + layer_base + (size_t)kv_h * (kv_head_stride_bytes / 2) + d0;
-    const __half *vb = (const __half *)kv_v + layer_base + (size_t)kv_h * (kv_head_stride_v_bytes / 2) + d0;
+    const __half *vb = (const __half *)kv_v + layer_base_v + (size_t)kv_h * (kv_head_stride_v_bytes / 2) + d0;
     size_t kbo = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes + (size_t)kv_h * kv_head_stride_bytes;
-    size_t vbo = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes + (size_t)kv_h * kv_head_stride_v_bytes;
+    size_t vbo = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_v_bytes + (size_t)kv_h * kv_head_stride_v_bytes;
 
     float scale = 1.0f / sqrtf((float)head_dim);
     float q[G][DPL], acc[G][DPL], m[G], l[G];
@@ -6291,16 +6302,17 @@ picolm_gpu_attention_decode_warp_kernel(
 #pragma unroll
         for (int u = 0; u < ADW_KU; u++) {
             int t = min(tb + 4 * u, t1 - 1);   /* a clamped duplicate is skipped below */
-            if (kv_type == 0) {
-                adw_load<DPL>(k[u], kb + (size_t)t * pos_stride);
-                adw_load<DPL>(v[u], vb + (size_t)t * pos_stride);
-            } else {   /* Q8_0 / Q4_0: a lane's DPL values sit in one 32-value block */
-                size_t ko = kbo + (size_t)t * kv_pos_stride_bytes, vo = vbo + (size_t)t * kv_pos_stride_bytes;
+            if (kv_type == 0) adw_load<DPL>(k[u], kb + (size_t)t * pos_stride);
+            else {   /* Q8_0 / Q4_0: a lane's DPL values sit in one 32-value block */
+                size_t ko = kbo + (size_t)t * kv_pos_stride_bytes;
 #pragma unroll
-                for (int i = 0; i < DPL; i++) {
-                    k[u][i] = kv_row_dequant((const uint8_t *)kv_k, ko, kv_type, d0 + i);
-                    v[u][i] = kv_row_dequant((const uint8_t *)kv_v, vo, kv_type, d0 + i);
-                }
+                for (int i = 0; i < DPL; i++) k[u][i] = kv_row_dequant((const uint8_t *)kv_k, ko, kv_type, d0 + i);
+            }
+            if (kv_type_v == 0) adw_load<DPL>(v[u], vb + (size_t)t * pos_stride_v);
+            else {
+                size_t vo = vbo + (size_t)t * kv_pos_stride_v_bytes;
+#pragma unroll
+                for (int i = 0; i < DPL; i++) v[u][i] = kv_row_dequant((const uint8_t *)kv_v, vo, kv_type_v, d0 + i);
             }
         }
 #pragma unroll
@@ -6338,7 +6350,7 @@ picolm_gpu_attention_decode_warp_kernel(
         for (int i = 0; i < DPL; i++) wacc[warp][g * head_dim + d0 + i] = acc[g][i];
     }
     gpuSyncthreads();
-    int idx_base = (kv_h * n_splits + split) * kv_mul;
+    int idx_base = (kv_h * n_splits_total + split_off + split) * kv_mul;
     for (int e = tid; e < kv_mul * head_dim; e += 128) {
         int g = e / head_dim;
         float mx = fmaxf(fmaxf(wm[0][g], wm[1][g]), fmaxf(wm[2][g], wm[3][g]));
@@ -6359,7 +6371,9 @@ int picolm_gpu_attention_decode_warp_launch(dim3 grid, gpuStream_t stream,
         const uint16_t *kv_k, const uint16_t *kv_v, int layer_ordinal, int pos,
         int n_heads, int n_kv_heads, int head_dim, int max_seq_len,
         size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes,
-        int n_splits, int chunk_size, int n_swa, int kv_type) {
+        int n_splits, int chunk_size, int n_swa, int kv_type,
+        int t_lo, int t_hi, int n_splits_total, int split_off,
+        size_t kv_pos_stride_v_bytes, int kv_type_v) {
     int kv_mul = n_heads / n_kv_heads;
     int g = kv_mul <= 1 ? 1 : kv_mul <= 2 ? 2 : kv_mul <= 4 ? 4 : kv_mul <= 8 ? 8 : 0;
 #define ADW_CASE(G, D) \
@@ -6367,7 +6381,8 @@ int picolm_gpu_attention_decode_warp_launch(dim3 grid, gpuStream_t stream,
         picolm_gpu_attention_decode_warp_kernel<G, D><<<grid, 128, 0, stream>>>( \
             partial_max, partial_sum, partial_acc, q_dev, kv_k, kv_v, layer_ordinal, pos, \
             n_heads, n_kv_heads, max_seq_len, kv_pos_stride_bytes, kv_head_stride_bytes, \
-            kv_head_stride_v_bytes, n_splits, chunk_size, n_swa, kv_type); \
+            kv_head_stride_v_bytes, n_splits, chunk_size, n_swa, kv_type, \
+            t_lo, t_hi, n_splits_total, split_off, kv_pos_stride_v_bytes, kv_type_v); \
         return 1; \
     }
     ADW_CASE(1, 2) ADW_CASE(1, 4) ADW_CASE(1, 8)
@@ -8201,7 +8216,10 @@ static int fa3_launch_t(gpuStream_t stream, float *out, const float *q,
                         const uint8_t *k, const uint8_t *v,
                         int layer, int start_pos, int n_tokens, int n_heads, int n_kv,
                         int max_seq, size_t kps, size_t khs, size_t vps, size_t vhs,
-                        int n_swa, int kt, int vt) {
+                        int n_swa, int kt, int vt,
+                        /* KV-streaming wave window (see backend_gpu_attn_fa3.cuh): key_hi==0 => whole history,
+                         * wflags bit0 = continue from wstate, bit1 = store raw state instead of normalising */
+                        int key_lo = 0, int key_hi = 0, float *wstate = nullptr, int wflags = 0) {
     const fa3_layout L = fa3_make_layout(HD, BN, kt, vt);
     int dev = 0, optin = 0;
     cudaGetDevice(&dev);
@@ -8224,7 +8242,7 @@ static int fa3_launch_t(gpuStream_t stream, float *out, const float *q,
     dim3 grid((unsigned)n_heads, (unsigned)((n_tokens + FA3_BM - 1) / FA3_BM), 1);
     picolm_gpu_attention_prefill_fa3_kernel<HD, BN><<<grid, FA3_THREADS, L.total, stream>>>(
         out, q, k, v, layer, start_pos, n_tokens, n_heads, n_kv, max_seq,
-        kps, khs, vps, vhs, n_swa, kt, vt);
+        kps, khs, vps, vhs, n_swa, kt, vt, key_lo, key_hi, wstate, wflags);
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess && getenv("PICOLM_FA3_DEBUG"))
         fprintf(stderr, "[FA3] reject: launch failed: %s (hd=%d bn=%d grid=%ux%u smem=%zu)\n",
@@ -8380,7 +8398,26 @@ int picolm_gpu_attention_prefill_fa3_launch(
         int head_dim, int max_seq_len,
         size_t k_pos_stride, size_t k_head_stride, size_t v_pos_stride, size_t v_head_stride,
         int n_swa, int kt, int vt) {
+    return picolm_gpu_attention_prefill_fa3_launch_ex(stream, out, q, kv_k, kv_v, layer_ordinal, start_pos,
+        n_tokens, n_heads, n_kv_heads, head_dim, max_seq_len, k_pos_stride, k_head_stride, v_pos_stride,
+        v_head_stride, n_swa, kt, vt, -1, 0, nullptr, 0);
+}
+
+/* Span variant (KV streaming). span_lo < 0: ordinary launch over the whole history at kv_k/kv_v.
+ * span_lo >= 0: kv_k/kv_v point at the FIRST ROW OF THE SPAN (key span_lo) of layer_ordinal, which lives in
+ * its own allocation (resident arena / ring slot / tail run); keys [span_lo, span_hi) are attended and
+ * wstate/wflags chain the online-softmax state between spans (see backend_gpu_attn_fa3.cuh). The base
+ * pointer is shifted here so the kernel's  base + (layer*max_seq + key)*pos_stride  lands inside the span. */
+int picolm_gpu_attention_prefill_fa3_launch_ex(
+        gpuStream_t stream, float *out, const float *q, const void *kv_k, const void *kv_v,
+        int layer_ordinal, int start_pos, int n_tokens, int n_heads, int n_kv_heads,
+        int head_dim, int max_seq_len,
+        size_t k_pos_stride, size_t k_head_stride, size_t v_pos_stride, size_t v_head_stride,
+        int n_swa, int kt, int vt,
+        int span_lo, int span_hi, float *wstate, int wflags) {
 #ifdef __HIP__
+    (void)span_lo; (void)span_hi; (void)wstate; (void)wflags;
+
     (void)stream; (void)out; (void)q; (void)kv_k; (void)kv_v; (void)layer_ordinal; (void)start_pos;
     (void)n_tokens; (void)n_heads; (void)n_kv_heads; (void)head_dim; (void)max_seq_len;
     (void)k_pos_stride; (void)k_head_stride; (void)v_pos_stride; (void)v_head_stride;
@@ -8410,17 +8447,26 @@ int picolm_gpu_attention_prefill_fa3_launch(
                "pointer alignment k=%p v=%p q=%p out=%p",
                (const void *)kv_k, (const void *)kv_v, (const void *)q, (const void *)out);
     const uint8_t *k = (const uint8_t *)kv_k, *v = (const uint8_t *)kv_v;
+    int key_lo = 0, key_hi = 0;
+    if (span_lo >= 0) {
+        /* waves start on a tile boundary (page aligned): the kernel cannot address keys below key_lo */
+        FA3_REJECT(span_lo % 64 != 0, "span_lo=%d not a multiple of 64", span_lo);
+        FA3_REJECT(span_hi <= span_lo, "empty span [%d,%d)", span_lo, span_hi);
+        k = (const uint8_t *)((uintptr_t)k - ((size_t)layer_ordinal * max_seq_len + (size_t)span_lo) * k_pos_stride);
+        v = (const uint8_t *)((uintptr_t)v - ((size_t)layer_ordinal * max_seq_len + (size_t)span_lo) * v_pos_stride);
+        key_lo = span_lo; key_hi = span_hi;
+    }
     if (head_dim == 256)
         return fa3_launch_t<256, 32>(stream, out, q, k, v, layer_ordinal, start_pos, n_tokens, n_heads,
                                      n_kv_heads, max_seq_len, k_pos_stride, k_head_stride, v_pos_stride,
-                                     v_head_stride, n_swa, kt, vt);
+                                     v_head_stride, n_swa, kt, vt, key_lo, key_hi, wstate, wflags);
     if (head_dim == 128)
         return fa3_launch_t<128, 64>(stream, out, q, k, v, layer_ordinal, start_pos, n_tokens, n_heads,
                                      n_kv_heads, max_seq_len, k_pos_stride, k_head_stride, v_pos_stride,
-                                     v_head_stride, n_swa, kt, vt);
+                                     v_head_stride, n_swa, kt, vt, key_lo, key_hi, wstate, wflags);
     return fa3_launch_t<64, 64>(stream, out, q, k, v, layer_ordinal, start_pos, n_tokens, n_heads,
                                 n_kv_heads, max_seq_len, k_pos_stride, k_head_stride, v_pos_stride,
-                                v_head_stride, n_swa, kt, vt);
+                                v_head_stride, n_swa, kt, vt, key_lo, key_hi, wstate, wflags);
 #endif
 }
 

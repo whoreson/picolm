@@ -680,6 +680,14 @@ static size_t kv_head_stride(kv_cache_type_t kv_type, int head_dim) {
     return 0;
 }
 
+#ifdef PICOLM_CUDA
+/* KV streaming wants the mirror page-locked from the start (cudaMallocHost) instead of registering a heap block:
+ * set by the loader just before kv_mirror_ensure(); the pointer lets the teardown pick the matching free. */
+static int   g_kv_mirror_pin_device = -1;
+static void *g_kv_mirror_pinned = NULL;
+#endif
+int kv_mirror_ensure(model_t *m);
+
 int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv_type_v,
                        int k_cache_hadamard, int v_cache_hadamard, int n_threads) {
     model_config_t *c = &m->config;
@@ -2046,6 +2054,18 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
                 fprintf(stderr, "WARN: GPU init failed, falling back to CPU\n");
             } else {
                 fprintf(stderr, "INFO: GPU initialized\n");
+#ifdef PICOLM_CUDA
+                /* KV streaming: page-lock the host KV mirror NOW, before the weights are uploaded and the
+                 * model file's pages fill RAM/VRAM; later the driver may refuse (see [KVS diag]). */
+                {
+                    const char *ks = getenv("PICOLM_KV_STREAM_MIB");
+                    if (ks && *ks && strcmp(ks, "0") != 0 && m->state.kv_mirror_bytes > 0) {
+                        g_kv_mirror_pin_device = device;
+                        kv_mirror_ensure(m);
+                        g_kv_mirror_pin_device = -1;
+                    }
+                }
+#endif
             }
         }
     }
@@ -2073,6 +2093,13 @@ int kv_mirror_ensure(model_t *m) {
     if (s->kv_mirror_bytes == 0) return 1;            /* nothing to hold (MLA / 0 KV layers) */
 
     void *base = NULL;
+#ifdef PICOLM_CUDA
+    if (g_kv_mirror_pin_device >= 0) {
+        base = picolm_gpu_host_alloc(s->kv_mirror_bytes, g_kv_mirror_pin_device);   /* NULL: fall back below */
+        if (base) g_kv_mirror_pinned = base;
+    }
+    if (!base) {
+#endif
 #ifdef _WIN32
     base = calloc(1, s->kv_mirror_bytes);
     if (!base) {
@@ -2095,6 +2122,9 @@ int kv_mirror_ensure(model_t *m) {
         fprintf(stderr, "OOM: KV mirror mmap failed for %zu bytes: %s\n",
                 s->kv_mirror_bytes, strerror(errno));
         return 0;
+    }
+#endif
+#ifdef PICOLM_CUDA
     }
 #endif
 
@@ -2689,7 +2719,54 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                             extern int picolm_gpu_tq_selftest(int device);
                             picolm_gpu_tq_selftest(device);
                         }
-                        if (picolm_gpu_kv_alloc(total_k, total_v, device)) {
+                        /* KV streaming (opt-in, CUDA): keep only a resident prefix + a recent-token tail of the KV
+                         * cache in VRAM and stream the middle from a page-locked host mirror. See
+                         * backend_kv_stream.h. PICOLM_KV_STREAM_MIB=<MiB of VRAM for KV> | auto
+                         * (auto = free VRAM minus PICOLM_KV_STREAM_RESERVE_MIB, default 1536). */
+                        int kvs_mode = 0;
+#ifdef PICOLM_CUDA
+                        {
+                            const char *kvs_env = getenv("PICOLM_KV_STREAM_MIB");
+                            if (kvs_env && *kvs_env && strcmp(kvs_env, "0") != 0) {
+                                int swa_layer = 0;
+                                for (int l = 0; l < c->n_layers; l++)
+                                    if (m->weights.layers[l].is_attn_layer && c->n_swa_layer[l] > 0) swa_layer = 1;
+                                size_t budget = 0;
+                                if (!strcmp(kvs_env, "auto")) {
+                                    size_t fb = 0, tb = 0;
+                                    const char *re = getenv("PICOLM_KV_STREAM_RESERVE_MIB");
+                                    size_t rsv = (size_t)(re ? atoll(re) : 1536) << 20;
+                                    if (picolm_gpu_mem_info(device, &fb, &tb) && fb > rsv) budget = fb - rsv;
+                                } else {
+                                    budget = (size_t)atoll(kvs_env) << 20;
+                                }
+                                if (swa_layer) {
+                                    fprintf(stderr, "INFO: KV streaming off: model has sliding-window attention layers\n");
+                                } else if (budget == 0) {
+                                    fprintf(stderr, "INFO: KV streaming off: no VRAM budget (PICOLM_KV_STREAM_MIB=%s)\n", kvs_env);
+                                } else {
+                                    g_kv_mirror_pin_device = device;          /* mirror is allocated page-locked */
+                                    int mirror_ok = kv_mirror_ensure(m);
+                                    g_kv_mirror_pin_device = -1;
+                                    if (!mirror_ok || !rs->key_cache || !rs->kv_block) {
+                                        fprintf(stderr, "INFO: KV streaming off: host KV mirror unavailable\n");
+                                    } else {
+                                        int ub = picolm_prefill_ubatch();
+                                        if (ub > c->max_seq_len) ub = c->max_seq_len;
+                                        int rc = picolm_gpu_kv_stream_alloc(budget, gpu_kv_layers, rs->kv_row_size_k, rs->kv_row_size_v,
+                                                                            c->max_seq_len, ub, rs->key_cache, rs->val_cache,
+                                                                            rs->kv_block,
+                                                                            rs->kv_block == g_kv_mirror_pinned ? 0 : rs->kv_size,
+                                                                            device);
+                                        if (rc == 1) kvs_mode = 1;
+                                        else if (rc == 2) fprintf(stderr, "INFO: KV streaming not needed: the whole KV cache fits in %.0f MiB\n", budget / 1048576.0);
+                                        else fprintf(stderr, "INFO: KV streaming unavailable; using the normal KV cache\n");
+                                    }
+                                }
+                            }
+                        }
+#endif
+                        if (kvs_mode || picolm_gpu_kv_alloc(total_k, total_v, device)) {
                             /* Tell the cache how its rows are laid out. If the
                              * backend has no dequant path for these types it
                              * refuses, and we decline the GPU KV path below
@@ -2710,6 +2787,7 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                             m->gpu.kv_k_cap = total_k;
                             m->gpu.kv_v_cap = total_v;
                             m->gpu.kv_active = 1;
+                            if (!kvs_mode)
                             fprintf(stderr, "INFO: GPU KV cache allocated (%zu MB K + %zu MB V)\n",
                                     total_k / (1024*1024), total_v / (1024*1024));
 
@@ -4847,6 +4925,12 @@ void model_free(model_t *m) {
         m->state.mem_block = NULL;
     }
     if (m->state.kv_block) {
+#ifdef PICOLM_CUDA
+        if (m->state.kv_block == g_kv_mirror_pinned) {
+            picolm_gpu_host_free(m->state.kv_block);
+            g_kv_mirror_pinned = NULL;
+        } else
+#endif
 #ifdef _WIN32
         free(m->state.kv_block);
 #elif defined(PICOLM_DOS)
