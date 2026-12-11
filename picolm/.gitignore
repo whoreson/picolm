@@ -21,10 +21,16 @@ probes/gemm_thread_bench
 real
 *.spv
 *.o.dos
+*.pyc
+__pycache__/
 test_attn_diff
 test_r8_simd
 
 # unit-test binaries built by `make test-*` (keep the .c sources)
+test_bmulti_chunk
+test_f16
+test_single_matmul
+test_vk_matmul
 test_batch1_equals_matmul
 test_sgemm_bf16_tail
 tests/test_glm5_ops

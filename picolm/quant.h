@@ -1796,8 +1796,10 @@ float vec_dot_f32_f32(const void *src, const float *x, int n);
 /* acc[i] += a * v[i] for i < n. The attention context accumulation. Same
  * dispatch tiers as vec_dot_f32_f32 (AVX-512 / AVX / NEON / scalar). */
 void vec_axpy_f32(float *acc, const float *v, float a, int n);
-/* out[i] = acc[i] * s, i.e. the final softmax normalisation of the context. */
+/* v[i] *= s, i.e. the final softmax normalisation of the context. */
 void vec_scale_f32(float *v, float s, int n);
+/* out[i] = a * v[i]  (out and v may not alias). */
+void vec_scale_copy_f32(float *out, const float *v, float a, int n);
 float vec_dot_q8_0_f32(const void *src, const float *x, int n);
 void vec_dot_q8_0_f32_batch4(const void *qx0, const void *qx1, const void *qx2, const void *qx3,
                               const float *w, int n,

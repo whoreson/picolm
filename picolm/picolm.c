@@ -3464,7 +3464,18 @@ int main(int argc, char **argv) {
         } else
 #endif
         {
+            /* PICOLM_TOKPROF: per-token wall time for the CPU path. This exists
+             * because "generation tok/s" is an average over the whole loop, and
+             * the loop also does sampling, grammar and checkpoint work -- a slow
+             * *forward pass* and a slow *surround* look identical from the
+             * average alone. */
+            static int tokprof_cpu = -1;
+            if (tokprof_cpu < 0) tokprof_cpu = getenv("PICOLM_TOKPROF") ? 1 : 0;
+            double _tk1 = tokprof_cpu ? get_time_ms() : 0.0;
             logits = model_forward(&model, token, pos + 1);
+            if (tokprof_cpu)
+                fprintf(stderr, "[TOK] pos=%d %6.2f ms\n", pos + 1,
+                        get_time_ms() - _tk1);
         }
     }
 
@@ -3589,6 +3600,9 @@ int main(int argc, char **argv) {
             total_gen, gen_time,
             gen_time > 0 ? (double)total_gen / gen_time : 0);
     fprintf(stderr, "Total: %.2fs\n", total_time);
+    /* DeepSeek V4.1 per-token phase table (PICOLM_DSV41_PROF=1). No-op for
+     * every other architecture and when the env var is unset. */
+    dsv41_dec_prof_dump();
     gen_buf[gen_buf_len] = '\0';
     fprintf(stderr, "OUTPUT: %s\n", gen_buf);
     free(gen_buf);

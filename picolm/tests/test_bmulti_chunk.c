@@ -326,8 +326,10 @@ int main(void)
         { "q2_k",    GGUF_TYPE_Q2_K    },
         { "iq4_xs",  GGUF_TYPE_IQ4_XS  },
         { "iq2_k",   GGUF_TYPE_IQ2_K   },
-        { "iq2_xxs", GGUF_TYPE_IQ2_XXS },   /* Ergo routed experts (up) */
-        { "iq2_s",   GGUF_TYPE_IQ2_S   },   /* Ergo IQ2_S routed experts */
+        { "iq2_xxs", GGUF_TYPE_IQ2_XXS },   /* Ergo + DeepSeek-V4.1 experts (g/u, L20-39) */
+        { "iq2_s",   GGUF_TYPE_IQ2_S   },   /* Ergo + DeepSeek-V4.1 experts (down, L20-29) */
+        { "iq1_s",   GGUF_TYPE_IQ1_S   },   /* DeepSeek-V4.1 experts (g/u L0-19, down L0-4)  */
+        { "iq2_xs",  GGUF_TYPE_IQ2_XS  },   /* DeepSeek-V4.1 experts (down L30-39) */
         { "iq4_k",   GGUF_TYPE_IQ4_K   },
         /* NOTE: the rows_per_block > 1 (interleaved R4/R8) types are absent on
          * purpose -- see the comment in tensor_matmul_batch_multi_ok(). Their

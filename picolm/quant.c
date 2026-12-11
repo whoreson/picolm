@@ -1318,6 +1318,32 @@ void vec_axpy_f32(float *acc, const float *v, float a, int n)
 #endif
 }
 
+/* out[i] = a * v[i]. The "first term" half of hc_pre/hc_post (out = a*post[x]
+ * followed by axpy of the residual streams), so it gets the same tiers. */
+void vec_scale_copy_f32(float *out, const float *v, float a, int n)
+{
+#if defined(PICOLM_AVX512)
+    const __m512 av = _mm512_set1_ps(a);
+    int i = 0;
+    for (; i + 15 < n; i += 16)
+        _mm512_storeu_ps(out + i, _mm512_mul_ps(av, _mm512_loadu_ps(v + i)));
+    for (; i < n; i++) out[i] = a * v[i];
+#elif defined(PICOLM_AVX)
+    const __m256 av = _mm256_set1_ps(a);
+    int i = 0;
+    for (; i + 7 < n; i += 8)
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(av, _mm256_loadu_ps(v + i)));
+    for (; i < n; i++) out[i] = a * v[i];
+#elif defined(PICOLM_NEON)
+    const float32x4_t av = vdupq_n_f32(a);
+    int i = 0;
+    for (; i + 3 < n; i += 4) vst1q_f32(out + i, vmulq_f32(av, vld1q_f32(v + i)));
+    for (; i < n; i++) out[i] = a * v[i];
+#else
+    for (int i = 0; i < n; i++) out[i] = a * v[i];
+#endif
+}
+
 /* v[i] *= s */
 void vec_scale_f32(float *v, float s, int n)
 {

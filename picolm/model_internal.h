@@ -318,5 +318,9 @@ size_t dsv41_cache_bind(const model_config_t *c, run_state_t *s, float *base);
 int    dsv41_pf_max_tokens(void);
 size_t dsv41_pf_floats(const model_config_t *c, int nt);
 float *model_forward_prefill_dsv41(const model_t *m, const int *tokens, int n_tok, int start_pos, float *logits_out, run_state_t *s);
+/* Print the accumulated DeepSeek V4.1 per-token phase table and reset it.
+ * Does nothing unless PICOLM_DSV41_PROF is set, so it is safe to call from any
+ * architecture's exit path. */
+void dsv41_dec_prof_dump(void);
 
 #endif /* MODEL_INTERNAL_H */

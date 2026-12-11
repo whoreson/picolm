@@ -6100,8 +6100,12 @@ int tensor_matmul_batch_multi_ok(gguf_type_t qtype, int n, int d) {
      *
      *   no fn_gemm at all (their GEMM lives in a dedicated matmul_batch branch,
      *   or they have no table GEMM at all):
-     *     q4_1, q5_1, q1_0, q2_0, q6_0, q4_0_4_4/4_8/8_8, iq1_s, iq2_xxs,
-     *     iq2_xs, iq2_s, q8_k, and the F32/F16/BF16 family (no quantisation).
+     *     q4_1, q5_1, q1_0, q2_0, q6_0, q4_0_4_4/4_8/8_8, q8_k, and the
+     *     F32/F16/BF16 family (no quantisation).
+     *     (iq1_s, iq2_xxs, iq2_xs and iq2_s used to be on this list; they all
+     *      reach a table GEMM now and have been verified chunk-safe, so they are
+     *      in the switch below. The comment was the only place that said
+     *      otherwise.)
      *
      * To add one:
      *   1. run `PICOLM_BMULTI_TEST_TYPES=<name> make check-bmulti-chunk`
@@ -6125,6 +6129,13 @@ int tensor_matmul_batch_multi_ok(gguf_type_t qtype, int n, int d) {
     case GGUF_TYPE_IQ3_S:    /* verified; DeepSeek-V3 attention projections */
     case GGUF_TYPE_IQ2_XXS:  /* verified (make check-bmulti-chunk); Ergo routed experts (up) */
     case GGUF_TYPE_IQ2_S:    /* verified (make check-bmulti-chunk); Ergo IQ2_S routed experts */
+    case GGUF_TYPE_IQ1_S:    /* verified (make check-bmulti-chunk); DeepSeek-V4.1 experts,
+                              * gate/up on layers 0-19 and down on 0-4. Reaches its GEMM
+                              * through sgemm_iq1_s_q8_k_best (kq_best shape, same as IQ6_K). */
+    case GGUF_TYPE_IQ2_XS:   /* verified (make check-bmulti-chunk); DeepSeek-V4.1 down
+                              * projections on layers 30-39. This type had NO fn_gemm at all
+                              * until vec_dot_iq2_xs_q8_k_cols was added, so every IQ2_XS
+                              * expert ran the row-parallel GEMV instead. */
     case GGUF_TYPE_IQ3_K:
     case GGUF_TYPE_Q6_K:
     case GGUF_TYPE_Q5_K:

@@ -53,10 +53,6 @@
 #define INFINITY (1.0f/0.0f)
 #endif
 
-#ifndef _WIN32
-#include <sys/types.h>
-#endif
-
 /* Per-phase timing for the batched prefill, enabled with
  * PICOLM_DSV41_PF_PROF=1. Accumulates across layers and prints one table at
  * the end of the outermost call. Cheap enough (a few clock_gettime calls per
@@ -84,6 +80,47 @@ static double dsv41_pf_now(void)
     const double _t0 = prof ? dsv41_pf_now() : 0.0; \
     expr; \
     if (prof) g_pf_prof.acc += dsv41_pf_now() - _t0; } while (0)
+
+/* ---- Decode-side phase profiler (PICOLM_DSV41_PROF=1) --------------------
+ * A separate struct from the prefill one: decode runs once per token, so its
+ * phase costs are per-token and mean something different from the prefill's
+ * per-chunk totals. */
+typedef struct {
+    double hc_mix, hc_pre, qproj, qkv_rope, comp, attn, outproj, hcpost, moe, head;
+    double total;
+    long   n;
+} dsv41_dec_prof_t;
+static dsv41_dec_prof_t g_dec_prof;
+static int dsv41_dec_prof_on(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("PICOLM_DSV41_PROF") ? 1 : 0;
+    return v;
+}
+void dsv41_dec_prof_dump(void)
+{
+    const dsv41_dec_prof_t *p = &g_dec_prof;
+    if (!dsv41_dec_prof_on() || p->n <= 0) return;
+    const double inv = 1e3 / (double)p->n;   /* seconds -> ms per token */
+    const double sum = p->hc_mix + p->hc_pre + p->qproj + p->qkv_rope + p->comp
+                     + p->attn + p->outproj + p->hcpost + p->moe + p->head;
+    fprintf(stderr,
+        "[dsv41 decode prof] %ld tokens, %.2f ms/token\n"
+        "  hc_mix    %6.3f\n  hc_pre    %6.3f\n  qproj     %6.3f\n"
+        "  qkv_rope  %6.3f\n  comp      %6.3f\n  attn      %6.3f\n"
+        "  outproj   %6.3f\n  hc_post   %6.3f\n  moe       %6.3f\n"
+        "  head      %6.3f\n  -------   ------\n  sum       %6.3f\n",
+        p->n, sum * inv,
+        p->hc_mix*inv, p->hc_pre*inv, p->qproj*inv, p->qkv_rope*inv,
+        p->comp*inv, p->attn*inv, p->outproj*inv, p->hcpost*inv, p->moe*inv,
+        p->head*inv, sum*inv);
+    fprintf(stderr, "  [fwd total %.3f s over %ld calls (%.3f ms/token), uninstrumented %.3f]\n",
+            p->total, p->n, p->total * inv, (p->total - sum) * inv);
+    memset(&g_dec_prof, 0, sizeof g_dec_prof);
+}
+#define PDP_T(acc, expr) do { \
+    const double _t0 = dprof ? dsv41_pf_now() : 0.0; \
+    expr; \
+    if (dprof) g_dec_prof.acc += dsv41_pf_now() - _t0; } while (0)
 
 /* qprobe: optional dump hook (PICOLM_QPROBE=/path). Zero cost when unset.
  * Same contract as model_qwen4.c: qprobe_layer(l,"in",...) emits the
@@ -618,7 +655,7 @@ static void dsv41_pf_selftest(const model_config_t *c, int nt)
     if (want != got) {
         fprintf(stderr,
             "FATAL: DSV41 prefill layout mismatch: carve=%zu floats, walk=%zu "
-            "(off by %+zd). dsv41_pf_floats() and dsv41_pf_bind() disagree.\n",
+            "(off by %+td). dsv41_pf_floats() and dsv41_pf_bind() disagree.\n",
             want, got, (ptrdiff_t)got - (ptrdiff_t)want);
         abort();
     }
@@ -701,7 +738,7 @@ static void dsv41_scratch_selftest(const model_config_t *c)
     if (want != got) {
         fprintf(stderr,
             "FATAL: DSV41 scratch layout mismatch: carve=%zu floats, walk=%zu "
-            "(off by %+zd). dsv41_scratch_size() and dsv41_scratch_bind() "
+            "(off by %+td). dsv41_scratch_size() and dsv41_scratch_bind() "
             "disagree -- fix both, they must describe the same arena.\n",
             want, got, (ptrdiff_t)got - (ptrdiff_t)want);
         abort();
@@ -1128,17 +1165,27 @@ static void dsv41_moe_ffn(const model_t *m, const layer_weights_t *lw,
         pwb[e] = probs[e] + (bias ? bias[e] : 0);
     }
 
-    /* Top-K selection */
-    {
-        char vit[256];
-        assert(ne <= 256);
-        memset(vit, 0, ne);
-        for (int k = 0; k < nused; k++) {
-            float b = -1e30f; int bi = -1;
-            for (int e = 0; e < ne; e++)
-                if (!vit[e] && pwb[e] > b) { b = pwb[e]; bi = e; }
-            if (bi >= 0) { selp[k] = bi; vit[bi] = 1; }
+    /* Top-K selection.
+     *
+     * This used a `char vit[ne]` visited array, which is a VLA (no MSVC) and
+     * was then replaced by `char vit[256]` + `assert(ne <= 256)` -- which is
+     * WORSE: assert() compiles out under NDEBUG (every MSVC release build, and
+     * any -DNDEBUG build), and this model has n_expert = 384, so the memset and
+     * the writes below ran 128 bytes past a stack buffer. Silent stack
+     * corruption that only shows up as a release-build miscompile.
+     *
+     * The mask is unnecessary: "already selected" is exactly "equal to one of
+     * the j < k winners", which the inner loop can test in O(k) against the
+     * partial selp[] it is filling. nused is 6, so this costs 15 comparisons
+     * and removes both the VLA and the size limit. */
+    for (int k = 0; k < nused; k++) {
+        float b = -1e30f; int bi = -1;
+        for (int e = 0; e < ne; e++) {
+            int taken = 0;
+            for (int j = 0; j < k; j++) if (selp[j] == e) { taken = 1; break; }
+            if (!taken && pwb[e] > b) { b = pwb[e]; bi = e; }
         }
+        selp[k] = (bi >= 0) ? bi : 0;
     }
 
     /* Normalize weights */
@@ -1819,6 +1866,10 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
     }
     dsv41_scratch_selftest(c);
 
+    const int dprof = dsv41_dec_prof_on();
+    const double _t_fwd0 = dprof ? dsv41_pf_now() : 0.0;
+    if (dprof) g_dec_prof.n++;
+
     /* All per-forward scratch comes from one arena, bound here (see the
      * dsv41_scratch_t comment: the carve and the walk used to be written out
      * separately and disagreed by one word). */
@@ -1981,9 +2032,9 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
         /* === Attention sub-layer === */
         dsv41_check_nan_fmt("x_at_start_of_attn", l, x, S * D);
         /* 1. Compute hc_mixes for attn */
-        dsv41_hc_mixes(m, dlw->hc_attn_fn, dlw->type_hc_attn_fn,
+        PDP_T(hc_mix, dsv41_hc_mixes(m, dlw->hc_attn_fn, dlw->type_hc_attn_fn,
             dlw->hc_attn_base, dlw->hc_attn_scale,
-            x, hc_mix_pre, hc_mix_post, hc_mix_comb, hc_scratch);
+            x, hc_mix_pre, hc_mix_post, hc_mix_comb, hc_scratch));
 
         /* Save attn_pre for FFN sub-layer (V4.1 LAG) */
         memcpy(saved_attn_pre, hc_mix_pre, S * sizeof(float));
@@ -1991,14 +2042,15 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
         dsv41_tap_f("hc_attn_mix", l, pos, hc_mix_pre, S);
         dsv41_tap_f("hc_attn_comb", l, pos, hc_mix_comb, S * S);
         /* 2. cur = hc_pre(x, pre_prev) or x[stream 0] for layer 0 */
-        if (has_pre_prev) {
-            dsv41_hc_pre(x, pre_prev_buf, cur, S, D);
-        } else {
-            memcpy(cur, x, D * sizeof(float)); /* identity: stream 0 */
-        }
-
-        /* 3. rmsnorm(cur, attn_norm) */
-        rmsnorm_weighted(cur, (const float *)lw->attn_norm, D, c->rms_norm_eps);
+        PDP_T(hc_pre, ({
+            if (has_pre_prev) {
+                dsv41_hc_pre(x, pre_prev_buf, cur, S, D);
+            } else {
+                memcpy(cur, x, D * sizeof(float)); /* identity: stream 0 */
+            }
+            /* 3. rmsnorm(cur, attn_norm) */
+            rmsnorm_weighted(cur, (const float *)lw->attn_norm, D, c->rms_norm_eps);
+        }));
         dsv41_tap_f("attn_norm", l, pos, cur, D);
 
     /* 4. Build RoPE tables for this layer */
@@ -2102,31 +2154,34 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
         }
 
         /* 6. hc_post: x = hc_post(attn_out, residual, attn_post, attn_comb) */
-        dsv41_hc_post(attn_out, residual, hc_mix_post, hc_mix_comb, x, S, D);
-        dsv41_check_nan("x_attn_post", x, S * D);
-        memcpy(residual, x, S * D * sizeof(float));
+        PDP_T(hcpost, ({
+            dsv41_hc_post(attn_out, residual, hc_mix_post, hc_mix_comb, x, S, D);
+            dsv41_check_nan("x_attn_post", x, S * D);
+            memcpy(residual, x, S * D * sizeof(float));
+        }));
 
         /* === FFN sub-layer === */
         /* 1. Compute hc_mixes for FFN */
-        dsv41_hc_mixes(m, dlw->hc_ffn_fn, dlw->type_hc_ffn_fn,
+        PDP_T(hc_mix, dsv41_hc_mixes(m, dlw->hc_ffn_fn, dlw->type_hc_ffn_fn,
             dlw->hc_ffn_base, dlw->hc_ffn_scale,
-            x, hc_mix_pre, hc_mix_post, hc_mix_comb, hc_scratch);
+            x, hc_mix_pre, hc_mix_post, hc_mix_comb, hc_scratch));
 
         /* Save FFN pre for NEXT layer's attn */
         memcpy(pre_prev_buf, hc_mix_pre, S * sizeof(float));
         has_pre_prev = 1;
 
         /* 2. cur = hc_pre(x, saved_attn_pre) -- V4.1 LAG */
-        dsv41_hc_pre(x, saved_attn_pre, cur, S, D);
+        PDP_T(hc_pre, ({
+            dsv41_hc_pre(x, saved_attn_pre, cur, S, D);
+            /* 3. rmsnorm(cur, ffn_norm) */
+            rmsnorm_weighted(cur, (const float *)lw->post_attn_norm, D, c->rms_norm_eps);
+        }));
         dsv41_tap_f("hc_ffn_cur", l, pos, cur, D);
-
-        /* 3. rmsnorm(cur, ffn_norm) */
-        rmsnorm_weighted(cur, (const float *)lw->post_attn_norm, D, c->rms_norm_eps);
         dsv41_tap_f("ffn_norm", l, pos, cur, D);
 
         /* 4. MoE */
         if (!dsv41_noffn())
-            dsv41_moe_ffn(m, lw, cur, ffn_out, l, moe_sc);
+            PDP_T(moe, dsv41_moe_ffn(m, lw, cur, ffn_out, l, moe_sc));
         else
             memset(ffn_out, 0, D * sizeof(float));
         dsv41_check_nan("ffn_out", ffn_out, D);
@@ -2142,9 +2197,11 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
         /* 5. hc_post */
         dsv41_check_nan("residual_before_ffn_post", residual, S * D);
         dsv41_check_nan("ffn_out_before_hc_post", ffn_out, D);
-        dsv41_hc_post(ffn_out, residual, hc_mix_post, hc_mix_comb, x, S, D);
-        dsv41_check_nan("x_ffn_post", x, S * D);
-        memcpy(residual, x, S * D * sizeof(float));
+        PDP_T(hcpost, ({
+            dsv41_hc_post(ffn_out, residual, hc_mix_post, hc_mix_comb, x, S, D);
+            dsv41_check_nan("x_ffn_post", x, S * D);
+            memcpy(residual, x, S * D * sizeof(float));
+        }));
         dsv41_tap_f("x_ffn_post", l, pos, x, S * D);
         dsv41_tap_f("hc_post_mix", l, pos, hc_mix_post, S);
         dsv41_tap_f("hc_comb", l, pos, hc_mix_comb, S * S);
@@ -2176,13 +2233,14 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
     dsv41_check_nan("cur_normed", cur, D);
     if (qp_at(pos)) qprobe_final(cur, D, pos);
     if (logits_out) {
-        matmul(logits_out, cur, m->weights.output, D, c->vocab_size,
-            m->weights.type_output);
+        PDP_T(head, matmul(logits_out, cur, m->weights.output, D, c->vocab_size,
+            m->weights.type_output));
     }
     if (logits_out && qp_at(pos)) qprobe_logits(logits_out, c->vocab_size, pos);
     if (logits_out) qprobe_end();   /* close only when logits were produced */
 
     if (s->dsv41_hist && pos >= 0) s->dsv41_hist[pos % DSV41_HIST_LEN] = token;
+    if (dprof) g_dec_prof.total += dsv41_pf_now() - _t_fwd0;
     return logits_out;
 }
 
@@ -2250,16 +2308,25 @@ static void dsv41_pf_moe(const model_t *m, const layer_weights_t *lw,
     int   *bucket  = (int   *)malloc((size_t)nt * AK * sizeof(int));
     float *slot_out= (float *)calloc((size_t)nt * AK * D, sizeof(float));
     float *xbuf    = (float *)malloc((size_t)nt * D * sizeof(float));
-    float *gu      = (float *)malloc((size_t)nt * ff * sizeof(float));
-    float *gu2     = (float *)malloc((size_t)nt * ff * sizeof(float));
-    float *dwn     = (float *)malloc((size_t)nt * D * sizeof(float));
+    /* Sized by total SLOTS (== sum of bucket sizes == nt*AK), not by nt: the
+     * multi-GEMM path lays every expert's routed tokens out back to back.
+     *   gx  gathered input activations for all experts
+     *   gu  gate output, then the SwiGLU product (= the down GEMM's input)
+     *   gu2 up output
+     *   dwn down output
+     * Separate panels, so no GEMM ever reads its own output. */
+    const size_t slots = (size_t)nt * AK;
+    float *gx      = (float *)malloc(slots * D * sizeof(float));
+    float *gu      = (float *)malloc(slots * ff * sizeof(float));
+    float *gu2     = (float *)malloc(slots * ff * sizeof(float));
+    float *dwn     = (float *)malloc(slots * D * sizeof(float));
 
     if (!sel_all || !wts_all || !count || !cursor || !bucket ||
-        !slot_out || !xbuf || !gu || !gu2 || !dwn) {
+        !slot_out || !xbuf || !gx || !gu || !gu2 || !dwn) {
         fprintf(stderr, "WARN: DSV41 prefill MoE allocation failed (%d tokens); "
                         "per-token MoE for layer %d\n", nt, il);
         free(sel_all); free(wts_all); free(count); free(cursor); free(bucket);
-        free(slot_out); free(xbuf); free(gu); free(gu2); free(dwn);
+        free(slot_out); free(xbuf); free(gx); free(gu); free(gu2); free(dwn);
         for (int t = 0; t < nt; t++)
             dsv41_moe_ffn(m, lw, cur_b + (size_t)t*D, out_b + (size_t)t*D, il, st);
         return;
@@ -2310,53 +2377,175 @@ static void dsv41_pf_moe(const model_t *m, const layer_weights_t *lw,
     const size_t gstride = (size_t)ff * gguf_type_row_size(lw->type_ffn_gate_exps, D);
     const size_t dstride = (size_t)D  * gguf_type_row_size(lw->type_ffn_down_exps, ff);
 
-    for (int e = 0; e < ne; e++) {
-        const int n_e = count[e];
-        if (n_e <= 0) continue;
-        const int *bk = bucket + cursor[e];
-        for (int i = 0; i < n_e; i++)
-            memcpy(xbuf + (size_t)i*D, cur_b + (size_t)(bk[i]/AK)*D,
-                   (size_t)D * sizeof(float));
-
-        const void *gw = (const uint8_t *)lw->ffn_gate_exps + (size_t)e * gstride;
-        const void *uw = (const uint8_t *)lw->ffn_up_exps   + (size_t)e * gstride;
-        const void *dw = (const uint8_t *)lw->ffn_down_exps + (size_t)e * dstride;
-
-        /* A single-token bucket goes through matmul(): matmul_batch() picks a
-         * different kernel for one column, and a 1e-7 difference here is
-         * enough to flip a near-tied token 40 layers later. Same rule as the
-         * GLM-5 batch MoE. */
-        if (n_e == 1) {
-            matmul(gu,  xbuf, gw, D, ff, lw->type_ffn_gate_exps);
-            matmul(gu2, xbuf, uw, D, ff, lw->type_ffn_up_exps);
-        } else {
-            matmul_batch(gu,  xbuf, n_e, gw, D, ff, lw->type_ffn_gate_exps);
-            matmul_batch(gu2, xbuf, n_e, uw, D, ff, lw->type_ffn_up_exps);
-        }
-
-        /* SwiGLU with the reference clamp: gate upper-clamped only, up clamped
-         * on both sides (ggml-cpu swiglu_clamp_f32). */
-        for (int i = 0; i < n_e; i++) {
-            float *g = gu  + (size_t)i*ff;
-            float *u = gu2 + (size_t)i*ff;
-            for (int j = 0; j < ff; j++) {
-                float gv = g[j], uv = u[j];
-                if (gv > clamp_e) gv = clamp_e;
-                if (uv > clamp_e) uv = clamp_e;
-                if (uv < -clamp_e) uv = -clamp_e;
-                g[j] = gv / (1.0f + expf(-gv)) * uv;
+    /* ---- routed experts: three pool dispatches per layer ----------------
+     *
+     * This called matmul_batch() twice (gate, up) and once (down) per expert:
+     * 3 x ~186 pool wake/sync cycles per layer, ~22 000 per 468-token chunk.
+     * tensor_matmul_batch_multi() runs many independent batched matmuls in ONE
+     * dispatch (activations quantised once per job in parallel, then
+     * (job, row-chunk) tiles claimed dynamically), so a layer's gate GEMMs are
+     * one call, its up GEMMs another, its down GEMMs a third.
+     *
+     * Preconditions, checked with a full fallback to the per-expert loop:
+     *   - every job needs n_batch >= 2 (bmulti refuses 1), so buckets of one
+     *     token are excluded from the job list -- NOT a reason to abandon the
+     *     layer. With 384 experts and a 468-token chunk there are always a few
+     *     (~18 at layer 0); an all-or-nothing test meant the fast path never
+     *     ran. They go through the tail loop, which keeps their exact
+     *     matmul() kernel (a 1-column GEMM picks a different kernel, and its
+     *     1e-7 difference is enough to flip a near-tied token 40 layers later).
+     *   - tensor_matmul_batch_multi_ok() for the expert type. IQ1_S, IQ2_XXS,
+     *     IQ2_XS and IQ2_S are on the trust list (each verified with
+     *     `make check-bmulti-chunk`, 144 cases) and are exactly the types this
+     *     model uses; any other type falls back at the old speed.
+     *
+     * Honest result: this buys ~4% here. The MoE is weight-bandwidth bound
+     * (~1.7 GB/s of expert reads, 46 GB per 468-token chunk), not
+     * dispatch-overhead bound -- so the change that matters for the MoE is a
+     * faster IQ1_S/IQ2_* kernel, not fewer dispatches. Kept because it costs
+     * nothing and removes 22 000 sync cycles per chunk. */
+    {
+        int *ex_e   = (int *)malloc((size_t)ne * sizeof(int));
+        int *ex_off = (int *)malloc((size_t)ne * sizeof(int));
+        int  n_ex = 0, off = 0, done = 0;
+        int  usable = (ex_e && ex_off);
+        if (usable) {
+            for (int e = 0; e < ne; e++) {
+                const int n_e = count[e];
+                if (n_e <= 1) continue;          /* bmulti needs >= 2 columns */
+                ex_e[n_ex] = e; ex_off[n_ex] = off; n_ex++;
+                const int *bk = bucket + cursor[e];
+                for (int i = 0; i < n_e; i++)
+                    memcpy(gx + (size_t)(off + i)*D, cur_b + (size_t)(bk[i]/AK)*D,
+                           (size_t)D * sizeof(float));
+                off += n_e;
             }
         }
+        if (usable && n_ex > 0 &&
+            tensor_matmul_batch_multi_ok(lw->type_ffn_gate_exps, D, ff) &&
+            tensor_matmul_batch_multi_ok(lw->type_ffn_down_exps, ff, D)) {
+            mm_bjob_t *jb = (mm_bjob_t *)malloc((size_t)n_ex * sizeof(*jb));
+            if (jb) {
+                int ok = 1;
+                /* pass 1: gate -> gu */
+                for (int j = 0; j < n_ex; j++) {
+                    const int e = ex_e[j];
+                    jb[j].out = gu  + (size_t)ex_off[j]*ff;
+                    jb[j].x   = gx  + (size_t)ex_off[j]*D;
+                    jb[j].W   = (const uint8_t *)lw->ffn_gate_exps + (size_t)e * gstride;
+                    jb[j].n_batch = count[e]; jb[j].n = D; jb[j].d = ff;
+                    jb[j].qtype = lw->type_ffn_gate_exps;
+                }
+                if (!tensor_matmul_batch_multi(jb, n_ex)) ok = 0;
+                /* pass 2: up -> gu2 */
+                if (ok) {
+                    for (int j = 0; j < n_ex; j++) {
+                        const int e = ex_e[j];
+                        jb[j].out = gu2 + (size_t)ex_off[j]*ff;
+                        jb[j].x   = gx  + (size_t)ex_off[j]*D;
+                        jb[j].W   = (const uint8_t *)lw->ffn_up_exps + (size_t)e * gstride;
+                        jb[j].n_batch = count[e]; jb[j].n = D; jb[j].d = ff;
+                        jb[j].qtype = lw->type_ffn_up_exps;
+                    }
+                    if (!tensor_matmul_batch_multi(jb, n_ex)) ok = 0;
+                }
+                /* SwiGLU in place into gu (gate upper-clamped only, up clamped
+                 * on both sides: ggml-cpu swiglu_clamp_f32). gu then becomes the
+                 * input of the down projection. */
+                if (ok) {
+                    for (int j = 0; j < n_ex; j++) {
+                        const size_t n = (size_t)count[ex_e[j]] * ff;
+                        float *g = gu  + (size_t)ex_off[j]*ff;
+                        float *u = gu2 + (size_t)ex_off[j]*ff;
+                        for (size_t i = 0; i < n; i++) {
+                            float gv = g[i], uv = u[i];
+                            if (gv > clamp_e) gv = clamp_e;
+                            if (uv > clamp_e) uv = clamp_e;
+                            if (uv < -clamp_e) uv = -clamp_e;
+                            g[i] = gv / (1.0f + expf(-gv)) * uv;
+                        }
+                    }
+                }
+                /* pass 3: down -> dwn */
+                if (ok) {
+                    for (int j = 0; j < n_ex; j++) {
+                        const int e = ex_e[j];
+                        jb[j].out = dwn + (size_t)ex_off[j]*D;
+                        jb[j].x   = gu  + (size_t)ex_off[j]*ff;
+                        jb[j].W   = (const uint8_t *)lw->ffn_down_exps + (size_t)e * dstride;
+                        jb[j].n_batch = count[e]; jb[j].n = ff; jb[j].d = D;
+                        jb[j].qtype = lw->type_ffn_down_exps;
+                    }
+                    if (!tensor_matmul_batch_multi(jb, n_ex)) ok = 0;
+                }
+                if (ok) {
+                    for (int j = 0; j < n_ex; j++) {
+                        const int e = ex_e[j], n_e = count[e];
+                        const int *bk = bucket + cursor[e];
+                        for (int i = 0; i < n_e; i++)
+                            memcpy(slot_out + (size_t)bk[i]*D,
+                                   dwn + (size_t)(ex_off[j] + i)*D,
+                                   (size_t)D * sizeof(float));
+                    }
+                    done = 1;
+                }
+                free(jb);
+            }
+        }
+        free(ex_e); free(ex_off);
 
-        if (n_e == 1) matmul(dwn, gu, dw, ff, D, lw->type_ffn_down_exps);
-        else          matmul_batch(dwn, gu, n_e, dw, ff, D, lw->type_ffn_down_exps);
+        /* Whatever the multi pass did not handle: every expert when it declined
+         * (done == 0, nothing computed yet), else only the single-token buckets.
+         * This is the original per-expert loop, unchanged, and it is correct for
+         * every quant type and every bucket size. */
+        for (int e = 0; e < ne; e++) {
+            const int n_e = count[e];
+            if (n_e <= 0) continue;
+            if (done && n_e >= 2) continue;      /* already computed above */
+            const int *bk = bucket + cursor[e];
+            for (int i = 0; i < n_e; i++)
+                memcpy(xbuf + (size_t)i*D, cur_b + (size_t)(bk[i]/AK)*D,
+                       (size_t)D * sizeof(float));
 
+            const void *gw = (const uint8_t *)lw->ffn_gate_exps + (size_t)e * gstride;
+            const void *uw = (const uint8_t *)lw->ffn_up_exps   + (size_t)e * gstride;
+            const void *dw = (const uint8_t *)lw->ffn_down_exps + (size_t)e * dstride;
 
-        /* Stash per (token, slot); the reduction below sums in slot order so
-         * the result matches the per-token path's accumulation order. */
-        for (int i = 0; i < n_e; i++)
-            memcpy(slot_out + (size_t)bk[i]*D, dwn + (size_t)i*D,
-                   (size_t)D * sizeof(float));
+            /* A single-token bucket goes through matmul(): matmul_batch() picks a
+             * different kernel for one column, and a 1e-7 difference here is
+             * enough to flip a near-tied token 40 layers later. Same rule as the
+             * GLM-5 batch MoE. */
+            if (n_e == 1) {
+                matmul(gu,  xbuf, gw, D, ff, lw->type_ffn_gate_exps);
+                matmul(gu2, xbuf, uw, D, ff, lw->type_ffn_up_exps);
+            } else {
+                matmul_batch(gu,  xbuf, n_e, gw, D, ff, lw->type_ffn_gate_exps);
+                matmul_batch(gu2, xbuf, n_e, uw, D, ff, lw->type_ffn_up_exps);
+            }
+
+            /* SwiGLU with the reference clamp: gate upper-clamped only, up clamped
+             * on both sides (ggml-cpu swiglu_clamp_f32). */
+            for (int i = 0; i < n_e; i++) {
+                float *g = gu  + (size_t)i*ff;
+                float *u = gu2 + (size_t)i*ff;
+                for (int j = 0; j < ff; j++) {
+                    float gv = g[j], uv = u[j];
+                    if (gv > clamp_e) gv = clamp_e;
+                    if (uv > clamp_e) uv = clamp_e;
+                    if (uv < -clamp_e) uv = -clamp_e;
+                    g[j] = gv / (1.0f + expf(-gv)) * uv;
+                }
+            }
+
+            if (n_e == 1) matmul(dwn, gu, dw, ff, D, lw->type_ffn_down_exps);
+            else          matmul_batch(dwn, gu, n_e, dw, ff, D, lw->type_ffn_down_exps);
+
+            /* Stash per (token, slot); the reduction below sums in slot order so
+             * the result matches the per-token path's accumulation order. */
+            for (int i = 0; i < n_e; i++)
+                memcpy(slot_out + (size_t)bk[i]*D, dwn + (size_t)i*D,
+                       (size_t)D * sizeof(float));
+        }
     }
 
     for (int t = 0; t < nt; t++)
@@ -2391,7 +2580,7 @@ static void dsv41_pf_moe(const model_t *m, const layer_weights_t *lw,
     }
 
     free(sel_all); free(wts_all); free(count); free(cursor); free(bucket);
-    free(slot_out); free(xbuf); free(gu); free(gu2); free(dwn);
+    free(slot_out); free(xbuf); free(gx); free(gu); free(gu2); free(dwn);
 }
 
 /* hc_mixes for a whole batch: one matmul_batch on the flattened [nt][S*D]
@@ -2408,14 +2597,32 @@ static void dsv41_pf_hc_mixes(const model_t *m,
     const int S = c->dsv41_hc, D = c->n_embd, M = (2 + S) * S;
     const size_t SD = (size_t)S * D;
 
+    /* Fused copy + RMS-normalise, accumulated in DOUBLE.
+     *
+     * Double is deliberate: the reference sums this in F32 and a float
+     * reduction changes comb by ~1e-7, which mHC's 19 sinkhorn passes amplify.
+     * vec_dot_f32_f32() therefore cannot be used (it accumulates in F32), but
+     * the loop is written 4-way so the multiply vectorises while the adds stay
+     * double, instead of the single dependent chain this used to be. Combined
+     * with vec_scale_f32 for the scaling this took hc_mix from 2276 to 1168 ms
+     * per 468-token chunk. */
     for (int t = 0; t < nt; t++) {
         const float *xs = x_b + (size_t)t*SD;
         float *fl = flat_b + (size_t)t*SD;
-        memcpy(fl, xs, SD * sizeof(float));
-        double ss = 0.0;
-        for (size_t i = 0; i < SD; i++) ss += (double)fl[i] * (double)fl[i];
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        size_t i = 0;
+        for (; i + 3 < SD; i += 4) {
+            const float a = xs[i], b = xs[i+1], cc = xs[i+2], d = xs[i+3];
+            fl[i] = a; fl[i+1] = b; fl[i+2] = cc; fl[i+3] = d;
+            s0 += (double)a * (double)a;
+            s1 += (double)b * (double)b;
+            s2 += (double)cc * (double)cc;
+            s3 += (double)d * (double)d;
+        }
+        for (; i < SD; i++) { const float a = xs[i]; fl[i] = a; s0 += (double)a * (double)a; }
+        const double ss = (s0 + s1) + (s2 + s3);
         const float inv = 1.0f / (float)sqrt(ss / (double)SD + (double)c->rms_norm_eps);
-        for (size_t i = 0; i < SD; i++) fl[i] *= inv;
+        vec_scale_f32(fl, inv, (int)SD);
     }
     if (nt == 1) matmul(mm_b, flat_b, fn, (int)SD, M, fn_type);
     else         matmul_batch(mm_b, flat_b, nt, fn, (int)SD, M, fn_type);
@@ -2483,44 +2690,56 @@ static void dsv41_pf_hc_mixes(const model_t *m,
 }
 
 /* hc_pre for a batch: cur[t] = sum_s pre[t][s] * x[t][s]. */
+/* Tokens are independent, so both hc_pre and hc_post split across the pool and
+ * their inner loops go through the SIMD helpers. The scalar forms were D=5120
+ * dependent float loops per token, unthreaded: hc_pre 769 -> 432 ms and hc_post
+ * 1984 -> 635 ms per 468-token chunk. */
+typedef struct { const float *x_b, *pre_b; float *cur_b; int S, D; } dsv41_pf_hc_pre_ctx_t;
+static void dsv41_pf_hc_pre_task(int t, void *v)
+{
+    const dsv41_pf_hc_pre_ctx_t *c = (const dsv41_pf_hc_pre_ctx_t *)v;
+    const float *xs = c->x_b + (size_t)t*c->S*c->D;
+    const float *pr = c->pre_b + (size_t)t*c->S;
+    float *cu = c->cur_b + (size_t)t*c->D;
+    for (int s = 0; s < c->S; s++) {
+        const float g = pr[s];
+        const float *src = xs + (size_t)s*c->D;
+        if (s == 0) vec_scale_copy_f32(cu, src, g, c->D);
+        else        vec_axpy_f32(cu, src, g, c->D);
+    }
+}
 static void dsv41_pf_hc_pre(const float *x_b, const float *pre_b, float *cur_b,
                             int nt, int S, int D)
 {
-    for (int t = 0; t < nt; t++) {
-        const float *xs = x_b + (size_t)t*S*D;
-        const float *pr = pre_b + (size_t)t*S;
-        float *cu = cur_b + (size_t)t*D;
-        for (int s = 0; s < S; s++) {
-            const float g = pr[s];
-            const float *src = xs + (size_t)s*D;
-            if (s == 0) for (int d = 0; d < D; d++) cu[d] = g * src[d];
-            else        for (int d = 0; d < D; d++) cu[d] += g * src[d];
-        }
-    }
+    dsv41_pf_hc_pre_ctx_t c = { x_b, pre_b, cur_b, S, D };
+    if (nt >= 4) tensor_parallel_for(nt, dsv41_pf_hc_pre_task, &c);
+    else for (int t = 0; t < nt; t++) dsv41_pf_hc_pre_task(t, &c);
 }
 
 /* hc_post for a batch: out[t][i] = a[t]*post[t][i] + sum_j comb[j*S+i]*res[t][j]. */
+typedef struct { const float *a_b, *res_b, *post_b, *comb_b; float *out_b; int S, D; } dsv41_pf_hc_post_ctx_t;
+static void dsv41_pf_hc_post_task(int t, void *v)
+{
+    const dsv41_pf_hc_post_ctx_t *c = (const dsv41_pf_hc_post_ctx_t *)v;
+    const float *av = c->a_b    + (size_t)t*c->D;
+    const float *rs = c->res_b  + (size_t)t*c->S*c->D;
+    const float *po = c->post_b + (size_t)t*c->S;
+    const float *cb = c->comb_b + (size_t)t*c->S*c->S;
+    float *o = c->out_b + (size_t)t*c->S*c->D;
+    for (int dst = 0; dst < c->S; dst++) {
+        float *od = o + (size_t)dst*c->D;
+        vec_scale_copy_f32(od, av, po[dst], c->D);
+        for (int src = 0; src < c->S; src++)
+            vec_axpy_f32(od, rs + (size_t)src*c->D, cb[dst + src*c->S], c->D);
+    }
+}
 static void dsv41_pf_hc_post(const float *a_b, const float *res_b,
                              const float *post_b, const float *comb_b,
                              float *out_b, int nt, int S, int D)
 {
-    for (int t = 0; t < nt; t++) {
-        const float *av = a_b    + (size_t)t*D;
-        const float *rs = res_b  + (size_t)t*S*D;
-        const float *po = post_b + (size_t)t*S;
-        const float *cb = comb_b + (size_t)t*S*S;
-        float *o = out_b + (size_t)t*S*D;
-        for (int dst = 0; dst < S; dst++) {
-            float *od = o + (size_t)dst*D;
-            const float g = po[dst];
-            for (int d = 0; d < D; d++) od[d] = g * av[d];
-            for (int src = 0; src < S; src++) {
-                const float w = cb[dst + src*S];
-                const float *r = rs + (size_t)src*D;
-                for (int d = 0; d < D; d++) od[d] += w * r[d];
-            }
-        }
-    }
+    dsv41_pf_hc_post_ctx_t c = { a_b, res_b, post_b, comb_b, out_b, S, D };
+    if (nt >= 4) tensor_parallel_for(nt, dsv41_pf_hc_post_task, &c);
+    else for (int t = 0; t < nt; t++) dsv41_pf_hc_post_task(t, &c);
 }
 
 /* ---- Batched prefill ---------------------------------------------------- */
