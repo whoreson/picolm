@@ -124,7 +124,7 @@ endif
 
 # Source files and corresponding .o files
 # model.c has been split into modular files
-MODEL_SRCS = model_core.c model_recurrent_state.c model_attention.c model_moe.c model_gemma3n.c model_glm5.c model_deepseek2.c model_sensenova.c model_qwen4.c qprobe_picolm.c model_ergo.c model_ssm.c model_kv_cache.c model_gguf.c
+MODEL_SRCS = model_core.c model_recurrent_state.c model_attention.c model_moe.c model_gemma3n.c model_glm5.c model_deepseek2.c model_deepseek41.c model_sensenova.c model_qwen4.c qprobe_picolm.c model_ergo.c model_ssm.c model_kv_cache.c model_gguf.c
 SGEMM_SRCS = sgemm.c sgemm_q0_neon_fast.c sgemm_q2_k_r4_neon.c sgemm_iq4nl_neon_fast.c sgemm_k_q8k_neon_fast.c sgemm_q2_k_neon.c sgemm_k_q8k_neon.c sgemm_q4_0x8.c sgemm_q4i_0x8.c sgemm_q4_0_r8.c sgemm_q8_0_r8.c sgemm_q8_k_r8.c sgemm_q8_k_r8_neon.c sgemm_iq2_k.c sgemm_iq2_k_r4.c sgemm_iq3_k.c sgemm_iq3_k_r4.c sgemm_iq4_k.c sgemm_iq4_nl_r4.c sgemm_q4_k_r4.c sgemm_q6_k_r4.c sgemm_iq6_k.c sgemm_iq4_xs.c
 SRCS    = picolm.c $(MODEL_SRCS) steer.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) tokenizer.c qwen_tokenize.c sampler.c grammar.c gbnf.c cJSON.c server.c csafetensors.c json.c safetensors.c
 OBJS    = $(SRCS:.c=.o)
@@ -253,7 +253,7 @@ native:
 # Uses $(RM) (Make built-in, defaults to `rm -f`) for cross-platform safety.
 .PHONY: viz-clean-objs
 viz-clean-objs:
-	-$(RM) model.o picolm.o server.o model_core.o model_ssm.o model_attention.o model_gemma3n.o model_sensenova.o model_qwen4.o qprobe_picolm.o
+	-$(RM) model.o picolm.o server.o model_core.o model_ssm.o model_attention.o model_gemma3n.o model_sensenova.o model_qwen4.o model_deepseek41.o model_glm5.o model_deepseek2.o model_ergo.o model_moe.o qprobe_picolm.o
 
 viz: viz-clean-objs
 	$(MAKE) $(TARGET) CFLAGS="$(CFLAGS) $(NATIVE_MARCH) $(call simd_flags_for,$(NATIVE_MARCH)) $(call simd_defines_for,$(NATIVE_MARCH)) $(if $(filter 1,$(call _have_neon,$(NATIVE_MARCH))),-DPICOLM_NEON,) $(if $(filter 1,$(call _have_i8mm,$(NATIVE_MARCH))),-DPICOLM_I8MM,) -DPICOLM_VIZ=1 -DPICOLM_SERVER" OBJS="$(OBJS) viz.o"
@@ -308,6 +308,8 @@ model_moe.o:    model_moe.c  model.h quant.h tensor.h model_internal.h
 model_gemma3n.o: model_gemma3n.c  model.h quant.h tensor.h model_internal.h
 model_glm5.o: model_glm5.c  model.h quant.h tensor.h model_internal.h
 model_deepseek2.o: model_deepseek2.c  model.h quant.h tensor.h model_internal.h
+model_deepseek41.o: model_deepseek41.c  model.h quant.h tensor.h model_internal.h tools/q4probe/qprobe.h
+	$(CC) $(CFLAGS) -Itools/q4probe -c -o model_deepseek41.o model_deepseek41.c
 model_sensenova.o: model_sensenova.c  model.h quant.h tensor.h model_internal.h
 model_qwen4.o: model_qwen4.c  model.h quant.h tensor.h model_internal.h tools/q4probe/qprobe.h
 	$(CC) $(CFLAGS) -c -o model_qwen4.o model_qwen4.c
@@ -431,7 +433,7 @@ tests/test_glm5_ops: tests/test_glm5_ops.c
 
 .PHONY: asan
 asan:
-	$(MAKE) $(TARGET) CFLAGS="-fsanitize=address -g -O2 $(NATIVE_MARCH) $(call simd_defines_for,$(NATIVE_MARCH)) -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wpedantic -fopenmp" LDFLAGS="-lm -lpthread -fopenmp -fsanitize=address"
+	$(MAKE) $(TARGET) CFLAGS="-fsanitize=address -g -O2 $(NATIVE_MARCH) $(call simd_defines_for,$(NATIVE_MARCH)) -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wpedantic -fopenmp -Itools/q4probe -DPICOLM_SERVER" LDFLAGS="-lm -lpthread -fopenmp -fsanitize=address"
 
 # check-all under ASan+UBSan. The bug classes seen most often in this codebase
 # are out-of-bounds writes into scratch buffers carved from one malloc and
@@ -1084,6 +1086,17 @@ test_iq2s_cols: tests/test_iq2s_cols.c tensor.c type_dispatch.c quant.c $(SGEMM_
 .PHONY: check-iq2s-cols
 check-iq2s-cols: test_iq2s_cols
 	./test_iq2s_cols
+
+# IQ2_XS multi-column dot. The kernel did not exist, so IQ2_XS had no fn_gemm
+# and every IQ2_XS expert in a MoE prefill ran the row-parallel GEMV (one full
+# weight decode per row and token). DeepSeek-V4.1 uses IQ2_XS for the DOWN
+# projections of layers 30-39.
+test_iq2xs_cols: tests/test_iq2xs_cols.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) type_dispatch.h quant.h tensor.h
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -O2 -o $@ tests/test_iq2xs_cols.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp -lstdc++
+
+.PHONY: check-iq2xs-cols
+check-iq2xs-cols: test_iq2xs_cols
+	./test_iq2xs_cols
 
 bench_iq2xxs_gemm: tests/bench_iq2xxs_gemm.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) type_dispatch.h quant.h tensor.h
 	$(CC) $(TEST_NATIVE_CFLAGS) -I. -O2 -o $@ tests/bench_iq2xxs_gemm.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp -lstdc++

@@ -1793,6 +1793,11 @@ int sgemm_q4_k_r4_q8_k_avx2(int nrows, int ncols, int k,
                              float *out, size_t bs,
                              int ith, int nth);
 float vec_dot_f32_f32(const void *src, const float *x, int n);
+/* acc[i] += a * v[i] for i < n. The attention context accumulation. Same
+ * dispatch tiers as vec_dot_f32_f32 (AVX-512 / AVX / NEON / scalar). */
+void vec_axpy_f32(float *acc, const float *v, float a, int n);
+/* out[i] = acc[i] * s, i.e. the final softmax normalisation of the context. */
+void vec_scale_f32(float *v, float s, int n);
 float vec_dot_q8_0_f32(const void *src, const float *x, int n);
 void vec_dot_q8_0_f32_batch4(const void *qx0, const void *qx1, const void *qx2, const void *qx3,
                               const float *w, int n,
@@ -2122,6 +2127,7 @@ int sgemm_iq6_k_q8_k_best(int nrows, int ncols, int k, const void *vx, const voi
 int sgemm_iq3_xxs_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq2_xxs_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq2_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
+int sgemm_iq2_xs_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq1_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq1_m_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq3_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
@@ -2189,6 +2195,7 @@ float vec_dot_iq2_s_q8_k(const void *vx, const void *vy, int n);
 /* NC columns at once for one IQ2_S weight row: decode shared across columns,
  * bit-identical to NC calls of vec_dot_iq2_s_q8_k(). */
 void vec_dot_iq2_s_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res);
+void vec_dot_iq2_xs_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res);
 void vec_dot_iq1_s_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res);
 void vec_dot_iq1_m_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res);
 float vec_dot_iq1_m_q8_k(const void *vx, const void *vy, int n);

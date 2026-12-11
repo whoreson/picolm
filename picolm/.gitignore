@@ -82,3 +82,5 @@ test_glm5_dense_batch
 test_glm5_kda_split
 test_glm5_pfprof
 fa3_emu
+tools/q4probe/qprobe_ref
+test_iq2xs_cols

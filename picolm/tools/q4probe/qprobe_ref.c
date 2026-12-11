@@ -75,6 +75,78 @@ static void dump_tok_strings(const struct llama_vocab *vocab, const llama_token 
     }
 }
 
+
+/* ---- named-tensor tap ----------------------------------------------------
+ * llama.cpp tags every interesting intermediate with cb(t, "name", il), but
+ * only a few (t_layer_inp / logits) are reachable through the public getters.
+ * Bisecting a port needs the ATTENTION OUTPUT itself, so this hook uses
+ * ggml_backend_sched_eval_callback (fires once per graph node, with its name)
+ * and copies the requested host-resident F32 nodes out.
+ *
+ *   -T l0_attn_out,l1_attn_out     exact ggml names, or "<name>-<il>"
+ *
+ * Each captured node is written as a normal qprobe tensor under its own name.
+ */
+typedef struct { char name[64]; float *data; int64_t nelem; int64_t ne[4]; } tap_ent_t;
+
+static tap_ent_t g_taps[32];
+static int       g_ntaps;
+static int       g_tap_want;
+
+static bool qprobe_tap_cb(struct ggml_tensor * t, bool ask, void *ud) {
+    (void)ud;
+    if (ask) {
+        g_tap_want = 0;
+        if (getenv("QPROBE_TAP_DBG") && t && t->name[0])
+            fprintf(stderr, "[tap] ask %s\n", t->name);
+        if (!t || !t->name[0] || !t->buffer) return false;
+        for (int i = 0; i < g_ntaps; i++) {
+            size_t nl = strlen(g_taps[i].name);
+            while (nl > 0 && g_taps[i].name[nl-1] == '*') nl--;   /* '*' = whole tensor */
+            if ((strlen(t->name) == nl && !strncmp(t->name, g_taps[i].name, nl)) ||
+                (!strncmp(t->name, g_taps[i].name, nl) && t->name[nl] == '-')) {
+                g_tap_want = 1; break;
+            }
+        }
+        return g_tap_want != 0;
+    }
+    if (g_tap_want == 1) {
+        for (int i = 0; i < g_ntaps; i++) {
+            size_t nl = strlen(g_taps[i].name);
+            while (nl > 0 && g_taps[i].name[nl-1] == '*') nl--;
+            if (!((strlen(t->name) == nl && !strncmp(t->name, g_taps[i].name, nl)) ||
+                  (!strncmp(t->name, g_taps[i].name, nl) && t->name[nl] == '-'))) continue;
+            const int64_t n = ggml_nelements(t);
+            for (int d = 0; d < 4; d++) g_taps[i].ne[d] = t->ne[d];
+            fprintf(stderr, "qprobe_ref: tap '%s' ne=[%lld %lld %lld %lld] type=%d\n",
+                    t->name, (long long)t->ne[0], (long long)t->ne[1],
+                    (long long)t->ne[2], (long long)t->ne[3], (int)t->type);
+            g_taps[i].data  = (float *)malloc((size_t)n * sizeof(float));
+            g_taps[i].nelem = n;
+            if (!g_taps[i].data) { break; }
+            if (t->type == GGML_TYPE_F32) {
+                ggml_backend_tensor_get(t, g_taps[i].data, 0, (size_t)n * sizeof(float));
+            } else if (t->type == GGML_TYPE_I32) {
+                /* integer tensors (top-k ids) are widened to float so the dump
+                 * and the comparison stay in one format */
+                int32_t *iv = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+                if (iv) {
+                    ggml_backend_tensor_get(t, iv, 0, (size_t)n * sizeof(int32_t));
+                    for (int64_t z = 0; z < n; z++) g_taps[i].data[z] = (float)iv[z];
+                    free(iv);
+                }
+                fprintf(stderr, "qprobe_ref: tap '%s' (i32, widened)\n", t->name);
+            } else {
+                fprintf(stderr, "qprobe_ref: tap '%s' unsupported type %d\n", t->name, (int)t->type);
+                free(g_taps[i].data); g_taps[i].data = NULL; g_taps[i].nelem = 0;
+            }
+            break;
+        }
+    }
+    g_tap_want = 0;
+    return true;
+}
+
 int main(int argc, char **argv)
 {
     const char *model_path = NULL, *prompt = NULL, *out = NULL;
@@ -87,6 +159,13 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-o") && i + 1 < argc) out    = argv[++i];
         else if (!strcmp(argv[i], "-t") && i + 1 < argc) n_threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-L")) want_layers = 1;
+        else if (!strcmp(argv[i], "-T") && i + 1 < argc) {
+            char *spec = argv[++i];
+            for (char *tok = strtok(spec, ","); tok && g_ntaps < 32; tok = strtok(NULL, ",")) {
+                snprintf(g_taps[g_ntaps].name, sizeof g_taps[0].name, "%s", tok);
+                g_ntaps++;
+            }
+        }
         else if (!strcmp(argv[i], "-r")) raw = 1;
         else if (argv[i][0] != '-' && !model_path) model_path = argv[i];
     }
@@ -106,6 +185,7 @@ int main(int argc, char **argv)
     if (!model) { fprintf(stderr, "qprobe_ref: model load failed\n"); return 2; }
 
     struct llama_context_params cp = llama_context_default_params();
+    if (g_ntaps) { cp.cb_eval = qprobe_tap_cb; cp.cb_eval_user_data = NULL; }
     cp.n_ctx   = 4096;
     cp.n_batch = 4096;
     struct llama_context *ctx = llama_init_from_model(model, cp);
@@ -181,7 +261,15 @@ int main(int argc, char **argv)
      * (captured position * n_embd). */
     if (want_layers) {
         int l, got = 0;
-        const int D = (int)llama_model_n_embd(model);
+        /* n_embd_out, NOT n_embd: t_layer_inp holds the layer's OUTPUT width,
+         * which for architectures with parallel residual streams (mHC: hc*n_embd,
+         * DSV4/DSV4.1/GLM-5) or PLE is a multiple of n_embd. Using n_embd here
+         * indexes inside the FIRST token's row for every position, so every
+         * position looks identical -- which is exactly what the guard below
+         * reports as "token offset not applied". */
+        int D = (int)llama_model_n_embd_out(model);
+        if (D <= 0) D = (int)llama_model_n_embd(model);
+        fprintf(stderr, "qprobe_ref: layer-input row width = %d\n", D);
         const size_t row0 = (size_t)last * (size_t)D;
         for (l = 0; l < n_layer; l++) {
             const float *v = llama_get_embeddings_layer_inp(ctx, (uint32_t)l);
@@ -214,6 +302,62 @@ int main(int argc, char **argv)
                         "qprobe_ref: ERROR: l0_res_in for pos %d is identical to "
                         "pos 0 -- token offset not applied, dump is WRONG\n", last);
             }
+        }
+    }
+
+    /* -- named taps (-T) -- */
+    for (int i = 0; i < g_ntaps; i++) {
+        if (!g_taps[i].data) continue;
+        /* A tap can span several tokens. ggml tensors are COLUMN-major, i.e.
+         * ne[0] (= per-token element count) is contiguous and the token axis
+         * is the slowest, so token `last`'s slice is strided, not contiguous:
+         * element e of token t lives at t*per + e. Taking `data + last*per`
+         * as one contiguous row is right only when the tensor happens to be
+         * laid out that way, and for top-k ids ([n_used, n_tokens]) it reads
+         * the wrong experts entirely. Copy the stride out instead. */
+        /* Column-major. The token axis is whichever of ne[1..3] equals the
+         * token count; everything faster (ne[0], and ne[1] for the
+         * [1, n_used, n_tokens] shapes) is the per-token slice. Deriving this
+         * from `nelem % n` instead was wrong for exactly those tensors. */
+        {
+            int64_t per = g_taps[i].nelem;
+            const float *row = g_taps[i].data;
+            float *gathered = NULL;
+            /* The token axis is the LAST axis equal to n, not the first:
+             * tensors like q [n_embd_head, n_head, n_tokens] have ne[1] ==
+             * n_tokens too when n_head == n_tokens (4 heads, 4 tokens in the
+             * T0 model), and picking ne[1] silently dumps one head per token. */
+            /* A trailing '*' on the tap name means "dump the whole tensor".
+             * Needed for shapes where the token count collides with a real
+             * axis: comp_latent is [hd, 1, n_comp, 1], so with n == n_comp the
+             * axis heuristic below picks the ROW index and dumps one row while
+             * looking like a full comparison. */
+            const size_t raw_len = strlen(g_taps[i].name);
+            const int whole = raw_len > 0 && g_taps[i].name[raw_len-1] == '*';
+            int taxis = whole ? -1
+                       : (g_taps[i].ne[3] == (int64_t)n) ? 3
+                       : (g_taps[i].ne[2] == (int64_t)n) ? 2
+                       : (g_taps[i].ne[1] == (int64_t)n) ? 1 : -1;
+            int64_t inner = 1, outer = 1;
+            if (taxis > 0) {
+                for (int d = 0; d < taxis; d++) inner *= g_taps[i].ne[d];
+                for (int d = taxis + 1; d < 4; d++) outer *= g_taps[i].ne[d];
+            }
+            if (taxis > 0 && outer == 1) {
+                /* ggml is column-major: ne[0] elements are contiguous and the
+                 * next axis starts nb[0]*ne[0] bytes later, i.e. token t's
+                 * slice IS contiguous at t*inner. Do NOT stride by `n` here --
+                 * that is the transposed (element-interleaved) reading, which
+                 * silently returns a different token's data with the right
+                 * magnitude, the hardest possible failure to spot. */
+                per = inner;
+                row = g_taps[i].data + (int64_t)last * inner;
+            }
+            qprobe_tensor(&w, g_taps[i].name, last, row, (int)per);
+            free(gathered);
+            fprintf(stderr, "qprobe_ref: tap '%s' -> %lld floats (token %lld of %lld, taxis %d)\n",
+                    g_taps[i].name, (long long)per, (long long)last, (long long)n, taxis);
+            continue;
         }
     }
 

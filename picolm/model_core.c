@@ -991,24 +991,59 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
             sz_moe += c->n_expert_used * q8_per_token * sizeof(float) * 2; /* qx + qx_d, 2 = aligned padding */
         }
 
-        /* Precomputed routing map: expert_assignments + expert_counts */
-        sz_moe += (size_t)c->n_expert * c->max_seq_len * sizeof(int);
-        sz_moe += (size_t)c->n_expert * sizeof(int);
+        /* Precomputed routing map: expert_assignments + expert_counts.
+         * p is a float*, so every term must be a FLOAT count. This used to add
+         * sizeof(int) bytes on the sizing side while the carve below advanced
+         * a float pointer by the same number, so the two disagreed by 4x and
+         * the MoE block overran the arena (silent heap corruption: the write
+         * landed in a mapped-but-unowned page about 1 run in 4). */
+        sz_moe += ((size_t)c->n_expert * c->max_seq_len * sizeof(int) + sizeof(float) - 1) / sizeof(float);
+        sz_moe += ((size_t)c->n_expert * sizeof(int) + sizeof(float) - 1) / sizeof(float);
 
         /* Per-thread mm_down_qx_all: n_threads × 256 × down_q8_per_token */
         {
             size_t down_q8_rb = c->n_ff_exp / 32;
             size_t down_q8_data_off = (down_q8_rb * sizeof(block_q8_0) + sizeof(float) - 1) / sizeof(float);
             size_t down_q8_per_token = down_q8_data_off + down_q8_rb;
-            sz_moe += (size_t)n_threads * 256 * down_q8_per_token; /* n_threads × 256 max tokens per expert */
+            /* FLOATS, like the carve: p is a float* and advances by
+             * n_threads*256*down_q8_per_token of them. */
+            sz_moe += (size_t)n_threads * 256 * down_q8_per_token * sizeof(float);
         }
+    }
+
+    /* DeepSeek V4.1-Flash state: hc streams, attention scratch, compressor, indexer */
+    size_t sz_dsv41 = 0;
+    if (c->is_deepseek41) {
+        int hc = c->dsv41_hc;
+        int D = c->n_embd;
+        int nh = c->n_heads;
+        int hd = c->head_dim;
+        int ql = c->dsv41_q_lora;
+        int og = c->dsv41_o_groups;
+        int ol = c->dsv41_o_lora;
+        int n_swa = c->dsv41_n_swa;
+        int S = hc;
+        (void)nh; (void)hd; (void)ql; (void)og; (void)ol;
+        /* Sizing must come from the SAME descriptor the forward pass uses.
+         * This block used to carry its own copy of the scratch arithmetic and
+         * was a third place to forget a region (it did: the qprobe buffer). */
+        sz_dsv41 += (size_t)c->n_layers * n_swa * hd * sizeof(float);  /* KV cache */
+        /* Batched-prefill arena. Sized for the configured batch, which is
+         * independent of max_seq_len: a long prompt is processed in chunks and
+         * the compressor state / KV ring carry across the boundary. */
+        sz_dsv41 += dsv41_pf_floats(c, dsv41_pf_max_tokens()) * sizeof(float);
+        sz_dsv41 += (size_t)2 * S * D * sizeof(float);                 /* x + residual */
+        sz_dsv41 += (size_t)3 * D * sizeof(float);                     /* cur/ffn/attn */
+        sz_dsv41 += dsv41_scratch_size(c) * sizeof(float);             /* scratch arena */
+        sz_dsv41 += dsv41_comp_floats(c) * sizeof(float);              /* compressed KV */
+        sz_dsv41 += dsv41_state_floats(c) * sizeof(float);             /* compressor rings */
     }
 
     size_t total = sz_x + sz_xb + sz_xb2 + sz_q + sz_spark_gate +
                    sz_hb + sz_hb2 + sz_logits +
                    sz_scratch + sz_rope + sz_norm +
                    sz_ssm_conv + sz_ssm_state + sz_ssm_small + sz_ssm_tmp +
-                   sz_gemma3n + sz_moe + sz_glm5;
+                   sz_gemma3n + sz_moe + sz_glm5 + sz_dsv41;
 
     /* Quantized KV cache: separate allocation (only for attention layers)
      * Full-row GQA layout: [layer][pos] -> GQA row of n_kv_heads*head_dim */
@@ -1069,6 +1104,13 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
      * (kv_lora + rope) per position, held in s->glm5.mla_kv. The standard
      * GQA cache is never touched, so do not pay for it. */
     if (c->is_deepseek2) {
+        kv_layers = 0;
+        sz_k_row = 0;
+        sz_v_row = 0;
+    }
+    /* DeepSeek V4.1-Flash: custom KV scheme (raw 128-slot ring + CSA/HCA
+     * compressed caches). Standard GQA cache is not used. */
+    if (c->is_deepseek41) {
         kv_layers = 0;
         sz_k_row = 0;
         sz_v_row = 0;
@@ -1153,6 +1195,21 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
          * the teardown path, which checks kv_block != NULL. */
         s->kv_block = NULL;
         s->kv_size = 0;
+    }
+
+    /* PICOLM_DSV41_DUMP_MEM=1: report where the arena actually landed and how
+     * much of it the DSV4.1 carve believes it used. A pointer that is
+     * "inside" by arithmetic but outside the mapping (mmap returned a shorter
+     * region than asked, or the carve overran) shows up here immediately. */
+    if (c->is_deepseek41 && getenv("PICOLM_DSV41_DUMP_MEM")) {
+        const size_t used = (size_t)(s->dsv41_scratch - (float *)s->mem_block)
+                          + dsv41_scratch_size(c);
+        fprintf(stderr, "[dsv41 mem] block=%p size=%zu floats=%zu  "
+                        "kv_raw=%p x=%p cur=%p scratch=%p  last_used=%zu (%s)\n",
+                (void *)s->mem_block, s->mem_size, s->mem_size,
+                (void *)s->dsv41_kv_raw, (void *)s->dsv41_x, (void *)s->dsv41_cur,
+                (void *)s->dsv41_scratch, used,
+                used <= s->mem_size ? "in range" : "OVERRUN");
     }
 
     /* Populate KV layer mapping */
@@ -1566,6 +1623,7 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
     }
 
     /* MoE buffer carving */
+    const float *p_moe_start = p;   /* for the sz_moe cross-check below */
     if (c->has_moe) {
         s->expert_logits = p; p += (size_t)c->n_expert * c->max_seq_len;
         /* Align int pointer to float boundary */
@@ -1665,9 +1723,9 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
              * expert_counts[eid] = number of assigned tokens. */
             {
                 s->expert_assignments = (int *)p;
-                p += (size_t)c->n_expert * c->max_seq_len * sizeof(int);
+                p += ((size_t)c->n_expert * c->max_seq_len * sizeof(int) + sizeof(float) - 1) / sizeof(float);
                 s->expert_counts = (int *)p;
-                p += (size_t)c->n_expert * sizeof(int);
+                p += ((size_t)c->n_expert * sizeof(int) + sizeof(float) - 1) / sizeof(float);
             }
         }
     }
@@ -1896,6 +1954,73 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
     }
 
     /* Gemma-3n dequantization complete */
+
+    if (getenv("PICOLM_DSV41_DUMP_MEM")) {
+        size_t off = (size_t)(p - (float *)s->mem_block);
+        fprintf(stderr, "[mem] before dsv41 carve: p=%zu floats, total=%zu bytes=%zu floats, "
+                        "diff=%+zd floats\n", off, total, total/sizeof(float),
+                        (ssize_t)off - (ssize_t)(total/sizeof(float)));
+        fprintf(stderr, "[mem] sizes(bytes): x=%zu xb=%zu xb2=%zu q=%zu spark=%zu hb=%zu "
+                        "logits=%zu scratch=%zu rope=%zu norm=%zu ssm=%zu glm5=%zu moe=%zu "
+                        "gemma=%zu dsv41=%zu SUM=%zu\n",
+                sz_x, sz_xb, sz_xb2, sz_q, sz_spark_gate, sz_hb, sz_logits,
+                sz_scratch, sz_rope, sz_norm,
+                sz_ssm_conv+sz_ssm_state+sz_ssm_small+sz_ssm_tmp,
+                sz_glm5, sz_moe, sz_gemma3n, sz_dsv41,
+                sz_x+sz_xb+sz_xb2+sz_q+sz_spark_gate+sz_hb+sz_hb2+sz_logits+
+                sz_scratch+sz_rope+sz_norm+sz_ssm_conv+sz_ssm_state+sz_ssm_small+sz_ssm_tmp+
+                sz_gemma3n+sz_moe+sz_glm5+sz_dsv41);
+    }
+    /* DeepSeek V4.1-Flash state carving */
+    if (c->is_deepseek41) {
+        int hc = c->dsv41_hc;
+        int D = c->n_embd;
+        int nh = c->n_heads;
+        int hd = c->head_dim;
+        int ql = c->dsv41_q_lora;
+        int og = c->dsv41_o_groups;
+        int ol = c->dsv41_o_lora;
+        int n_swa = c->dsv41_n_swa;
+        int S = hc;
+
+        /* KV cache: [nlayers][n_swa][head_dim] */
+        s->dsv41_kv_raw = p;
+        p += (size_t)c->n_layers * n_swa * hd;
+
+        /* x[S][D] + residual[S][D] */
+        s->dsv41_x = p;
+        p += (size_t)2 * S * D;
+
+        /* cur, ffn_out, attn_out */
+        s->dsv41_cur = p;      p += D;
+        s->dsv41_ffn_out = p;  p += D;
+        s->dsv41_attn_out = p; p += D;
+
+        /* The forward pass's scratch arena is sized by that file's own layout
+         * descriptor, never by a second hand-written formula here: the two
+         * copies of this arithmetic already drifted apart once (by one word)
+         * and put `x` just past the end of the arena -> SIGSEGV on the first
+         * embedding memcpy. dsv41_scratch_size() is the single source of
+         * truth and dsv41_scratch_selftest() re-checks it at first forward. */
+        (void)nh; (void)hd; (void)ql; (void)og; (void)ol; (void)S;
+        s->dsv41_scratch = p;
+        p += dsv41_scratch_size(c);
+
+        /* Compressed-KV stores and compressor rings (persist across tokens).
+         * Bound by model_deepseek41.c so there is exactly one place that knows
+         * their layout -- the same rule as the scratch arena. */
+        p += dsv41_cache_bind(c, s, p);
+
+        /* Batched-prefill arena. Its own single-source-of-truth descriptor (see
+         * dsv41_pf_arena_t); the carve only reserves the floats. */
+        s->dsv41_pf_nt = dsv41_pf_max_tokens();
+        s->dsv41_pf = p;
+        p += dsv41_pf_floats(c, s->dsv41_pf_nt);
+
+        /* Engram history ring (heap: small, and keyed by position%LEN). */
+        s->dsv41_hist = (int *)calloc(DSV41_HIST_LEN, sizeof(int));
+        s->dsv41_eng_scratch = NULL;   /* carved from the forward arena */
+    }
 
     /* Init tensor scratch */
     tensor_init_scratch(s->dequant_scratch, scratch_dim);
@@ -2165,8 +2290,8 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
     /* Validate that all required tensors are present */
     {
         layer_weights_t *lw = &m->weights.layers[0];
-        if (m->config.is_glm5 || m->config.is_deepseek2) {
-            /* GLM-5 / DeepSeek V3: validated in the arch-specific block
+        if (m->config.is_glm5 || m->config.is_deepseek2 || m->config.is_deepseek41) {
+            /* GLM-5 / DeepSeek V3 / DeepSeek V4.1: validated in the arch-specific block
              * below (dense lead layers have no MoE tensors; the DeepSeek
              * shared expert has no gate input tensor). */
         } else if (m->config.has_moe) {
@@ -2454,12 +2579,19 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                     /* Qwen4: HC mixers, QSA indexer and PLE have no GPU kernels, and the
                      * GDN gated-norm kernel hard-codes silu (Qwen4 uses sigmoid). */
                     if (c->is_qwen4) { eligible = 0; el_reason = 15; }
+                    /* DeepSeek V4.1-Flash: plain MQA KV with compression, indexer,
+                     * engram/PLE, mHC 4-stream with single-pass lag. No GPU kernels. */
+                    if (c->is_deepseek41) { eligible = 0; el_reason = 16; }
                     /* -ngl N < n_layers: GPU runs layers [0, N) resident for both prefill
                      * and decode; layers [N, n_layers) run on the CPU for decode. Their
                      * PREFILL is either streamed through the GPU (stream_active, decided
                      * just below) or, if the backend/model cannot stream, run on the CPU
-                     * tail one ubatch at a time (model_forward_prefill_range). */
-                    if (m->gpu.n_gpu_layers < c->n_layers) {
+                     * tail one ubatch at a time (model_forward_prefill_range).
+                     *
+                     * Only announce the split for models that can actually run a GPU
+                     * layer: for a vetoed architecture nothing goes to the GPU, so the
+                     * message would claim a split that does not exist. */
+                    if (eligible && m->gpu.n_gpu_layers < c->n_layers) {
                         fprintf(stderr, "INFO: -ngl split: layers 0-%d GPU, %d-%d CPU\n",
                                 m->gpu.n_gpu_layers - 1, m->gpu.n_gpu_layers, c->n_layers - 1);
                     }
@@ -2827,6 +2959,9 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                                            "(no mHC routing / looped weight-reuse / sensenova_layer kernels)";
                         else if (el_reason == 15) reason = "Qwen4 not implemented by the GPU decode pipeline "
                                                            "(no hyper-connection / QSA indexer / PLE kernels, sigmoid GDN gate)";
+                        else if (el_reason == 16) reason = "DeepSeek V4.1 not implemented by the GPU decode pipeline "
+                                                           "(no MQA+compressed-KV / lightning-indexer / engram / "
+                                                           "mHC 4-stream-with-lag kernels)";
                         else if (el_reason == 11) reason = "-ngl 0 needs weight streaming, which this backend/model does not provide "
                                                          "(use -ngl N>0, or leave -ngl unset)";
                         else if (el_reason >= 3) reason = "SSM config incompatible with GPU pipeline";
@@ -3910,6 +4045,10 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
         extern float *model_forward_ergo(model_t *, int, int);
         return model_forward_ergo(m, token, pos);
     }
+    /* DeepSeek V4.1-Flash: plain MQA KV, low-rank Q, mHC 4-stream, MoE */
+    if (m->config.is_deepseek41) {
+        return model_forward_dsv41(m, token, pos, &m->state, m->state.logits);
+    }
     /* Spark-X2.5: fused QKV, head-wise sigmoid gate, GeGLU FFN, SWA */
     if (m->config.is_spark25) {
         return model_forward_spark25(m, token, pos);
@@ -4764,6 +4903,64 @@ static size_t layer_weight_bytes(const model_t *m, int layer) {
     if (lw->attn_qkv)      total += weight_tensor_bytes(c->ssm_d_inner + 2*c->ssm_d_state*c->ssm_n_group, c->n_embd, lw->type_attn_qkv);
     if (lw->attn_gate_ssm) total += weight_tensor_bytes(c->ssm_d_inner, c->n_embd, lw->type_attn_gate_ssm);
     if (lw->ssm_out)       total += weight_tensor_bytes(c->n_embd, c->ssm_d_inner, lw->type_ssm_out);
+    /* MoE expert tensors (3D: [D, FF, N_expert]) */
+    if (lw->ffn_gate_exps) total += weight_tensor_bytes(c->n_embd, c->n_ff_exp * c->n_expert, lw->type_ffn_gate_exps);
+    if (lw->ffn_up_exps)   total += weight_tensor_bytes(c->n_embd, c->n_ff_exp * c->n_expert, lw->type_ffn_up_exps);
+    if (lw->ffn_down_exps) total += weight_tensor_bytes(c->n_ff_exp, c->n_embd * c->n_expert, lw->type_ffn_down_exps);
+    /* Shared expert */
+    if (lw->ffn_gate_shexp) total += weight_tensor_bytes(c->n_ff_shexp, c->n_embd, lw->type_ffn_gate_shexp);
+    if (lw->ffn_up_shexp)   total += weight_tensor_bytes(c->n_ff_shexp, c->n_embd, lw->type_ffn_up_shexp);
+    if (lw->ffn_down_shexp) total += weight_tensor_bytes(c->n_embd, c->n_ff_shexp, lw->type_ffn_down_shexp);
+
+    /* ---- DeepSeek V4.1-Flash ----
+     * Nearly every per-layer tensor lives in dsv41_layer_weights_t rather than
+     * layer_weights_t, so without this block --mem sees only the norms and the
+     * MoE and undercounts the layer by the whole attention stack, the mHC
+     * functions, the compressor and the indexer. That is the same class of
+     * undercount as the MoE one this function already had to be fixed for
+     * (a "26x undercount" per notes/picolm/moe-streaming-feasibility.txt), and
+     * an --mem budget that is too small silently mlock()s the wrong set. */
+    if (c->is_deepseek41 && m->weights.dsv41) {
+        const dsv41_layer_weights_t *d = &m->weights.dsv41[layer];
+        const int D  = c->n_embd, hd = c->head_dim;
+        const int ql = c->dsv41_q_lora, og = c->dsv41_o_groups, ol = c->dsv41_o_lora;
+        const int hc = c->dsv41_hc, hcm = (2 + hc) * hc;
+        const int nh = c->n_heads;
+        /* Low-rank Q: D -> q_lora (WITHOUT gamma) -> nh*head_dim */
+        if (d->attn_q_a)  total += weight_tensor_bytes(ql, D, d->type_attn_q_a);
+        if (d->attn_q_b)  total += weight_tensor_bytes(nh * hd, ql, d->type_attn_q_b);
+        /* Plain MQA KV: D -> head_dim */
+        if (d->attn_kv)   total += weight_tensor_bytes(hd, D, d->type_attn_kv);
+        /* Grouped output: attn_output_a is [ogd, og*ol] with ogd = (nh/og)*hd */
+        if (d->attn_output_a)
+            total += weight_tensor_bytes(og * ol, (nh / (og > 0 ? og : 1)) * hd, d->type_attn_output_a);
+        if (d->attn_output_b)
+            total += weight_tensor_bytes(D, og * ol, d->type_attn_output_b);
+        /* mHC mixing functions (F32 in practice) */
+        if (d->hc_attn_fn) total += weight_tensor_bytes(hcm, hc * D, d->type_hc_attn_fn);
+        if (d->hc_ffn_fn)  total += weight_tensor_bytes(hcm, hc * D, d->type_hc_ffn_fn);
+        /* Compressor + indexer exist only on the kv/index SOURCE layers, and the
+         * engram tables only on the ple layers, so each is NULL elsewhere. */
+        if (d->attn_compressor_kv)
+            total += weight_tensor_bytes(hd, D, d->type_attn_compressor_kv);
+        if (d->attn_compressor_gate)
+            total += weight_tensor_bytes(hd, D, d->type_attn_compressor_gate);
+        if (d->idx_attn_k)
+            total += weight_tensor_bytes(c->dsv41_idx_dim, hd, d->type_idx_attn_k);
+        if (d->idx_attn_q_b)
+            total += weight_tensor_bytes(c->dsv41_idx_nh * c->dsv41_idx_dim, ql, d->type_idx_attn_q_b);
+        if (d->idx_proj)
+            total += weight_tensor_bytes(c->dsv41_idx_nh, D, d->type_idx_proj);
+        if (d->engram_kv) {
+            const int ncol = (c->dsv41_ple_ngram - 1) * c->dsv41_ple_heads;
+            total += weight_tensor_bytes((hc + 1) * D, ncol * c->dsv41_ple_hdim, d->type_engram_kv);
+        }
+        /* The 1-D F32 vectors (attn_q_a_norm, attn_kv_a_norm, attn_sinks,
+         * attn_compressor_norm, idx_k_norm, engram_gate, hc_*_base/scale,
+         * exp_probs_b) are all under a few KB per layer and are deliberately not
+         * counted: --mem is a coarse residency budget, and listing them would
+         * add seven lines of noise. Note it in the comment rather than in code. */
+    }
     return total;
 }
 
@@ -6296,6 +6493,22 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
     if (m->config.is_ergo) {
         g_is_prefill = 1;
         float *ret = model_forward_prefill_ergo(m, tokens, n_tokens, start_pos, interrupt);
+        g_is_prefill = 0;
+        return ret;
+    }
+    /* DeepSeek V4.1-Flash: batched prefill (projections, mHC, MoE and the
+     * output projection batched over the chunk; attention scoring, the
+     * compressor pool and the indexer stay per token). Falls back to the
+     * verified per-token path when PICOLM_DSV41_NO_BATCH is set, for a
+     * single-token chunk, or if the batch arena is missing.
+     *
+     * g_is_prefill must be set around it: bench_emit() keys its Prefill/Gen
+     * reporting on it, and without it --benchmark prints nothing for this
+     * architecture. */
+    if (m->config.is_deepseek41) {
+        g_is_prefill = 1;
+        float *ret = model_forward_prefill_dsv41(m, tokens, n_tokens, start_pos,
+                                                m->state.logits, &m->state);
         g_is_prefill = 0;
         return ret;
     }

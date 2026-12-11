@@ -74,6 +74,7 @@ typedef struct {
     int is_granite;     /* 1 if model architecture is granite (IBM Granite 4.x) */
     int is_mistral3;    /* 1 if model architecture is mistral3 (Mistral/Ministral 3) */
     int is_ergo;        /* 1 if model architecture is ergo (Amazon Ergo) */
+    int is_deepseek41;  /* 1 if model architecture is deepseek41 (DeepSeek V4.1) */
     /* general.architecture exactly as spelled in the GGUF ("" if unknown).
      * Only used for reporting: --list-kv already shows it, and the qprobe
      * dumps must name the same arch as the llama.cpp reference or the
@@ -275,6 +276,56 @@ typedef struct {
     uint64_t q4_ple_off[64];
     uint64_t q4_ple_vocab[64];
     int q4_ple_n_mult, q4_ple_n_off, q4_ple_n_vocab;
+    /* ---- DeepSeek V4.1-Flash (GGUF arch "deepseek41") ----
+     * Plain MQA KV (no MLA), low-rank Q projection, per-head q-norm,
+     * sliding-window 128, compressed KV (CSA ratio 2 / HCA ratio 1),
+     * lightning indexer, engram/PLE, mHC 4-stream with single-pass lag,
+     * MoE on every layer (sqrt-softplus gating, clamp 10, ungated shexp). */
+    int   dsv41_q_lora;               /* q_lora_rank (1280) */
+    int   dsv41_o_groups;             /* attention.output_group_count (8) */
+    int   dsv41_o_lora;              /* output_lora_rank (1024) */
+    int   dsv41_n_swa;               /* attention.sliding_window (128) */
+    float dsv41_compress_rope_base;  /* compress_rope_freq_base (160000) */
+    /* Per-layer compress_ratios: 0=raw, 2=CSA, 1=HCA */
+    int   dsv41_compress_ratios[MAX_LAYERS];
+    int   dsv41_n_compress;          /* entries parsed */
+    /* Derived source arrays (populated at load from *_source_layers KVs) */
+    int   dsv41_kv_src[MAX_LAYERS];  /* -1 = none, else layer index */
+    int   dsv41_topk_src[MAX_LAYERS];/* -1 = none, else layer index */
+    int   dsv41_n_kv_src;            /* len(kv_source_layers) */
+    int   dsv41_n_idx_src;           /* len(indexer.source_layers) */
+    /* Indexer config */
+    int   dsv41_idx_nh;              /* attention.indexer.head_count (32) */
+    int   dsv41_idx_dim;             /* attention.indexer.key_length (128) */
+    int   dsv41_idx_topk;            /* attention.indexer.top_k (512) */
+    /* Candidate two-level selection (Phase 2, config gate now) */
+    int   dsv41_cand_src;            /* -1 = off, else layer index */
+    int   dsv41_cand_topk_blocks;    /* 2048 */
+    int   dsv41_cand_block_size;     /* 8 */
+    /* mHC (reuses glm5_hc* math but different schedule) */
+    int   dsv41_hc;                  /* hyper_connection.count (4) */
+    int   dsv41_hc_iters;            /* sinkhorn_iterations (20) */
+    float dsv41_hc_eps;              /* hyper_connection.epsilon (1e-6) */
+    /* MoE gating + clamp */
+    float dsv41_clamp_exp[MAX_LAYERS];   /* swiglu_clamp_exp per layer (10.0) */
+    float dsv41_clamp_shexp[MAX_LAYERS]; /* swiglu_clamp_shexp per layer (10.0) */
+    int   dsv41_n_clamp;             /* entries parsed */
+    /* Engram / PLE */
+    int   dsv41_ple_layers[8];       /* ple.layers (up to 8) */
+    int   dsv41_n_ple_layers;        /* entries parsed */
+    int   dsv41_ple_ngram;           /* ple.ngram_size (4) */
+    int   dsv41_ple_heads;           /* ple.heads_per_ngram (8) */
+    int   dsv41_ple_hdim;            /* embedding_length_per_layer_input (256) */
+    uint64_t *dsv41_ple_mult;        /* [n_ple_layers][ngram] (heap) */
+    uint32_t *dsv41_ple_off;         /* [n_ple_layers][(ngram-1)*heads] (heap) */
+    uint32_t *dsv41_ple_prime;       /* same size as off (heap) */
+    uint32_t *dsv41_engram_token_map;/* token_map (heap, vocab_size entries) */
+    int    dsv41_engram_pad_id;      /* engram.pad_token_id */
+    int    dsv41_engram_vocab_size;  /* engram.vocab_size */
+    int    dsv41_engram_comp_size;   /* engram.compressed_vocab_size */
+    /* Rope for compressed KV (separate from the main rope) */
+    int    dsv41_nope;              /* key_length - rope.dimension_count (512-64=448) */
+    int    dsv41_rope;              /* rope.dimension_count (64) */
 } model_config_t;
 
 /* ---- GPU-resident weight handles (compiled in only with PICOLM_GPU) ---- */
@@ -561,6 +612,59 @@ typedef struct {
      * slots of layer_weights_t (same tensor names), so no duplicates here. */
 } glm5_layer_weights_t;
 
+/* ---- DeepSeek V4.1-Flash per-layer extension weights ----
+ * Separate from layer_weights_t to avoid bloating every arch.
+ * Raw GGUF pointers; small F32 tensors are pre-dequantised at load. */
+typedef struct {
+    /* Attention */
+    const void *attn_kv;           /* [D, head_dim=512] plain MQA KV proj */
+    gguf_type_t type_attn_kv;
+    const void *attn_kv_a_norm;    /* [head_dim] F32 */
+    const void *attn_q_a;          /* [D, q_lora_rank] */
+    gguf_type_t type_attn_q_a;
+    const void *attn_q_a_norm;     /* [q_lora_rank] F32 */
+    const void *attn_q_b;          /* [q_lora_rank, n_heads*head_dim] */
+    gguf_type_t type_attn_q_b;
+    const void *attn_sinks;        /* [n_heads] F32 */
+    const void *attn_output_a;     /* [n_heads*head_dim, o_lora*o_groups] or 3D */
+    gguf_type_t type_attn_output_a;
+    const void *attn_output_b;     /* [o_lora*o_groups, D] */
+    gguf_type_t type_attn_output_b;
+    /* mHC hyper-connections */
+    const void *hc_attn_fn;        /* [D*hc, (2+hc)*hc] */
+    gguf_type_t type_hc_attn_fn;
+    const void *hc_attn_base;      /* [(2+hc)*hc] F32 */
+    const void *hc_attn_scale;     /* [3] F32 */
+    const void *hc_ffn_fn;
+    gguf_type_t type_hc_ffn_fn;
+    const void *hc_ffn_base;
+    const void *hc_ffn_scale;
+    /* Compressor (only on kv-source layers with ratio != 0) */
+    const void *attn_compressor_kv;     /* [D, head_dim] */
+    gguf_type_t type_attn_compressor_kv;
+    const void *attn_compressor_gate;   /* [D, head_dim] (NULL if ratio==1) */
+    gguf_type_t type_attn_compressor_gate;
+    const void *attn_compressor_norm;   /* [head_dim] F32 */
+    /* Indexer (on index-source layers) */
+    const void *idx_attn_k;        /* [head_dim, idx_dim] */
+    gguf_type_t type_idx_attn_k;
+    const void *idx_k_norm;        /* [idx_dim] F32 */
+    const void *idx_attn_q_b;      /* [q_lora, nh*idx_dim] */
+    gguf_type_t type_idx_attn_q_b;
+    const void *idx_proj;          /* [D, nh] */
+    gguf_type_t type_idx_proj;
+    /* Engram (on engram layers only) */
+    const void *engram_kv;         /* [hc*D + D, ple_hdim * ple_heads * (ngram-1)] */
+    gguf_type_t type_engram_kv;
+    const void *engram_gate;       /* [D, hc] F32 */
+    /* MoE router bias */
+    const void *exp_probs_b;       /* [n_expert] F32 */
+    const void *exp_probs_b_vl;    /* [n_expert] F32 (vision, optional) */
+    /* Reuses generic layer_weights_t for: attn_norm, ffn_norm, ffn_gate_inp,
+     * exp_probs_b.bias, ffn_{gate,up}_exps, ffn_{gate,up}_shexp,
+     * ffn_down_exps, ffn_down_shexp (same tensor names as GLM-5/MoE models) */
+} dsv41_layer_weights_t;
+
 /* GLM-5 global weights (NextN/MTP block lives in layers[n_layers-1]) */
 
 /* Max tokens per batched-prefill ubatch for GLM-5. The prefill scratch
@@ -793,6 +897,12 @@ typedef struct {
     /* Qwen4 per-layer / global extension weights (NULL / zero when not qwen4) */
     qwen4_layer_weights_t *q4;    /* [MAX_LAYERS] */
     qwen4_global_weights_t q4g;
+    /* DeepSeek V4.1 per-layer / global extension weights (NULL when not dsv41) */
+    dsv41_layer_weights_t *dsv41; /* [MAX_LAYERS] */
+    /* Global: per_layer_token_embd is mmap-only, never copied (393 GB for real model) */
+    const void *dsv41_per_layer_token_embd;  /* [ple_hdim * ple_heads * (ngram-1), huge] */
+    gguf_type_t type_dsv41_per_layer_token_embd;
+    float dsv41_per_layer_embd_scale;        /* per_layer_token_embd.scale */
 } model_weights_t;
 
 /* KV cache quantization type */
@@ -1006,9 +1116,51 @@ typedef struct {
     ds2_state_t ds2;
     /* Qwen4 (hyper-connections / QSA / PLE) */
     qwen4_state_t q4;
+    /* DeepSeek V4.1-Flash runtime state */
+    float *dsv41_x;          /* [S][D] HC streams */
+    float *dsv41_cur;        /* [D] */
+    float *dsv41_ffn_out;    /* [D] */
+    float *dsv41_attn_out;   /* [D] */
+    float *dsv41_scratch;    /* HC mix + attn + MoE scratch */
+    float *dsv41_kv_raw;     /* [nlayers][n_swa][head_dim] raw KV cache */
+
+    /* Compressed KV (V4.1). One shared CSA store (ratio 2) plus one HCA store
+     * (ratio 1); a layer reads whichever its compress_ratio selects, through
+     * dsv41_kv_src[] (compressed rows live in the SOURCE layer's store).
+     * Row layout per compressed position: [kv head_dim | index-K idx_dim].
+     * The index-K tail is only present on layers that own an indexer
+     * (dsv41_idx_src[il] == il), otherwise row_wide == head_dim. */
+    float *dsv41_comp_csa;   /* [n_layers][csa_cap][row_wide] */
+    float *dsv41_comp_hca;   /* [n_layers][hca_cap][row_wide] */
+    int    dsv41_csa_cap;    /* compressed rows per layer for ratio-2 layers */
+    int    dsv41_hca_cap;    /* ... for ratio-1 layers */
+    int    dsv41_comp_rows;  /* rows emitted so far (shared by all layers) */
+
+    /* Compressor state: a ring of `ratio` (or 2*ratio for ratio==4) rows of
+     * `width` floats each, per layer that owns its own KV (dsv41_kv_src[il]==il). */
+    float *dsv41_comp_state_kv;    /* [n_layers][state_rows][width] */
+    float *dsv41_comp_state_score; /* [n_layers][state_rows][width] */
+    int    dsv41_state_rows;       /* 2*ratio for ratio==4 (V4), ratio otherwise */
+    int    dsv41_state_width;      /* coff*head_dim, coff = 2 for ratio 4 else 1 */
+
+    /* Engram needs the last (ngram-1) tokens of the sequence, including
+     * across prefill chunks, so keep a small ring of them. */
+    int   *dsv41_hist;             /* [DSV41_HIST_LEN] token ids by position% */
+    float *dsv41_eng_scratch;      /* see dsv41_engram_floats() */
+
+    /* Batched-prefill arena (see dsv41_pf_arena_t in model_deepseek41.c). Kept
+     * separate from dsv41_scratch so that neither layout has to describe the
+     * other; both are sized by their own single-source-of-truth function. */
+    float *dsv41_pf;               /* [dsv41_pf_floats(c, nt)] */
+    int    dsv41_pf_nt;            /* tokens the arena was carved for */
 } run_state_t;
 
 /* ---- Split GGUF mmap entries ---- */
+
+/* Engram token-history ring. Only (ple.ngram_size - 1) entries are ever read
+ * (< 8 in practice); the ring is generous so a long prompt cannot wrap it in
+ * a way that matters. */
+#define DSV41_HIST_LEN 64
 
 #define MAX_SPLIT_FILES 64
 

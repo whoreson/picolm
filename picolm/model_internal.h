@@ -299,5 +299,24 @@ float *model_forward_sensenova(model_t *m, int token, int pos);
 /* --- Amazon Ergo --- */
 float *model_forward_ergo(model_t *m, int token, int pos);
 float *model_forward_prefill_ergo(model_t *m, const int *tokens, int n_tokens, int start_pos, volatile int *interrupt);
+/* DeepSeek V4.1-Flash */
+float *model_forward_dsv41(const model_t *m, int token, int pos, run_state_t *s, float *logits_out);
+/* Floats the DSV4.1 per-forward scratch arena must hold. Defined (with the
+ * matching pointer-walk) in model_deepseek41.c; allocate_run_state() must use
+ * this and nothing else, so the carve and the walk cannot drift apart. */
+size_t dsv41_scratch_size(const model_config_t *c);
+/* Persistent DSV4.1 caches (compressed KV rows and the compressor rings),
+ * in floats. dsv41_comp_row_wide()/dsv41_comp_cap() are internal to
+ * model_deepseek41.c; these two are what allocate_run_state() needs. */
+size_t dsv41_comp_floats (const model_config_t *c);
+size_t dsv41_state_floats(const model_config_t *c);
+size_t dsv41_engram_floats(const model_config_t *c);
+/* Bind the persistent caches at `base`; returns the floats consumed. */
+size_t dsv41_cache_bind(const model_config_t *c, run_state_t *s, float *base);
+/* Batched-prefill arena (separate from the decode scratch arena). Sized for
+ * dsv41_pf_max_tokens() tokens; dsv41_pf_floats() is the only sizer. */
+int    dsv41_pf_max_tokens(void);
+size_t dsv41_pf_floats(const model_config_t *c, int nt);
+float *model_forward_prefill_dsv41(const model_t *m, const int *tokens, int n_tok, int start_pos, float *logits_out, run_state_t *s);
 
 #endif /* MODEL_INTERNAL_H */

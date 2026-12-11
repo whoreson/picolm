@@ -324,6 +324,9 @@ static char *apply_chat_template(const char *model_path, const model_t *model, c
     } else if (model && model->config.is_deepseek2) {
         prefix = tmpl_deepseek_prefix;
         suffix = tmpl_deepseek_suffix;
+    } else if (model && model->config.is_deepseek41) {
+        prefix = tmpl_deepseek_prefix;
+        suffix = tmpl_deepseek_suffix;
     } else if (model && model->config.is_spark25) {
         prefix = tmpl_spark_prefix;
         suffix = tmpl_spark_suffix;

@@ -796,8 +796,8 @@ int qwen_tokenize_should_use(const model_t *m) {
     if (m->tok_is_llama_spm) return 0;
     return m->config.is_qwen || m->config.is_gpt2 || m->config.is_tekken ||
            m->config.is_gptneox || m->config.is_glm4_tok || m->config.is_spark25 ||
-           m->config.is_granite || m->config.is_deepseek2 || m->config.is_ergo ||
-           m->from_safetensors;
+           m->config.is_granite || m->config.is_deepseek2 || m->config.is_deepseek41 ||
+           m->config.is_ergo || m->from_safetensors;
 }
 
 /* Initialize the Qwen tokenizer from model data */
@@ -809,6 +809,7 @@ int qwen_tokenize_init(qwen_enc_t *enc, const model_t *m) {
                      : m->config.is_spark25 ? QWEN_PRETOK_SPARK25
                      : m->config.is_granite ? QWEN_PRETOK_GPT2
                      : m->config.is_deepseek2 ? QWEN_PRETOK_DEEPSEEK3
+                     : m->config.is_deepseek41 ? QWEN_PRETOK_DEEPSEEK3
                      : m->config.is_ergo ? QWEN_PRETOK_ERGO
                      : QWEN_PRETOK_DEFAULT;
     enc->ignore_merges = m->config.tok_ignore_merges;

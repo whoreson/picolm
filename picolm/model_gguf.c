@@ -112,7 +112,7 @@ static int key_has_suffix(gguf_str_t s, const char *suffix) {
  * full_attention_interval) are matched separately on the raw key.
  * Returns a pointer to a static buffer when rewriting, else original. */
 static char arch_keybuf[256];
-static gguf_str_t arch_normalize_key(gguf_str_t key, int is_glm5, int is_sensenova, int is_qwen4) {
+static gguf_str_t arch_normalize_key(gguf_str_t key, int is_glm5, int is_sensenova, int is_qwen4, int is_deepseek41) {
     if (is_glm5 && key.len >= 10 && memcmp(key.str, "glm5-next.", 10) == 0) {
         size_t rest = key.len - 9; /* "glm5-next." -> "glm5next." loses 1 char */
         if (rest < sizeof(arch_keybuf) - 1) {
@@ -149,6 +149,52 @@ static gguf_str_t arch_normalize_key(gguf_str_t key, int is_glm5, int is_senseno
             arch_keybuf[pl + rest] = 0;
             gguf_str_t out; out.str = arch_keybuf; out.len = pl + rest;
             return out;
+        }
+    }
+    /* DeepSeek V4.1-Flash: "deepseek41." -> "deepseek41." (no-op rewrite,
+     * but the generic key matchers below need "deepseek41." in their OR chains.
+     * We normalize to the standard "llama." form for keys that are shared
+     * across architectures, so the existing matchers don't need updating.
+     * DeepSeek V4.1-specific keys are handled by the cfg->is_deepseek41
+     * conditional matchers further down. */
+    if (is_deepseek41 && key.len >= 11 && memcmp(key.str, "deepseek41.", 11) == 0) {
+        /* Map to "llama." for generic keys that the standard matchers expect.
+         * The deepseek41-specific keys (compress_ratios, kv_source_layers, etc.)
+         * are matched on the original "deepseek41." prefix by conditional matchers. */
+        const char *suffix = key.str + 11;
+        /* Only normalize keys that are known to be shared with llama/standard arches.
+         * DeepSeek-specific keys pass through unchanged. */
+        int is_generic = 0;
+        if (strncmp(suffix, "block_count", 11) == 0) is_generic = 1;
+        else if (strncmp(suffix, "context_length", 14) == 0) is_generic = 1;
+        else if (strncmp(suffix, "embedding_length", 16) == 0 &&
+                 key.len == 11 + 16) is_generic = 1;
+        else if (strncmp(suffix, "attention.head_count", 20) == 0) is_generic = 1;
+        else if (strncmp(suffix, "attention.head_count_kv", 23) == 0) is_generic = 1;
+        else if (strncmp(suffix, "attention.key_length", 20) == 0) is_generic = 1;
+        else if (strncmp(suffix, "attention.value_length", 22) == 0) is_generic = 1;
+        else if (strncmp(suffix, "attention.layer_norm_rms_epsilon", 30) == 0) is_generic = 1;
+        else if (strncmp(suffix, "rope.scaling", 12) == 0) is_generic = 1;
+        else if (strncmp(suffix, "rope.freq_base", 14) == 0) is_generic = 1;
+        else if (strncmp(suffix, "rope.dimension_count", 20) == 0) is_generic = 1;
+        else if (strncmp(suffix, "expert_count", 12) == 0) is_generic = 1;
+        else if (strncmp(suffix, "expert_used_count", 17) == 0) is_generic = 1;
+        else if (strncmp(suffix, "expert_feed_forward_length", 26) == 0) is_generic = 1;
+        else if (strncmp(suffix, "expert_gating_func", 18) == 0) is_generic = 1;
+        else if (strncmp(suffix, "expert_weights_scale", 20) == 0) is_generic = 1;
+        else if (strncmp(suffix, "expert_weights_norm", 19) == 0) is_generic = 1;
+        else if (strncmp(suffix, "vocab_size", 10) == 0) is_generic = 1;
+        else if (strncmp(suffix, "tokenizer", 9) == 0) is_generic = 1;
+
+        if (is_generic) {
+            size_t rest = key.len - 11;
+            if (rest < sizeof(arch_keybuf) - 6) {
+                memcpy(arch_keybuf, "llama.", 6);
+                memcpy(arch_keybuf + 6, suffix, rest);
+                arch_keybuf[6 + rest] = 0;
+                gguf_str_t out; out.str = arch_keybuf; out.len = 6 + rest;
+                return out;
+            }
         }
     }
     return key;
@@ -1434,7 +1480,7 @@ int parse_gguf(model_t *m, int max_seq_len) {
         /* Canonicalise "glm5-next." prefix to "glm5next." so the str_eq
          * chains below only need one spelling. No-op for other arches and
          * for the already-canonical "glm5next." spelling. */
-        key = arch_normalize_key(key, cfg->is_glm5, cfg->is_sensenova_loop, cfg->is_qwen4);
+        key = arch_normalize_key(key, cfg->is_glm5, cfg->is_sensenova_loop, cfg->is_qwen4, cfg->is_deepseek41);
 
         if (str_eq(key, "general.architecture")) {
             int dummy;
@@ -1528,6 +1574,11 @@ int parse_gguf(model_t *m, int max_seq_len) {
                 /* Check for Amazon Ergo: "ergo" */
                 if (arch.len == 4 && memcmp(arch.str, "ergo", 4) == 0) {
                     cfg->is_ergo = 1;
+                    cfg->has_moe = 1;
+                }
+                /* Check for DeepSeek V4.1-Flash: "deepseek41" */
+                if (arch.len == 10 && memcmp(arch.str, "deepseek41", 10) == 0) {
+                    cfg->is_deepseek41 = 1;
                     cfg->has_moe = 1;
                 }
             } else {
@@ -1999,12 +2050,17 @@ int parse_gguf(model_t *m, int max_seq_len) {
                 int dummy; skip_meta_value(&r, vtype, &dummy);
             }
         }
-        /* MoE specific config (qwen35moe) */
-        else if (str_eq(key, "glm5next.expert_count") || str_eq(key, "qwen35moe.expert_count")) {
+        /* MoE specific config (qwen35moe / deepseek41)
+         * deepseek41.expert_* keys are normalized to llama.expert_* by arch_normalize_key,
+         * so we match on llama.expert_* as well. */
+        else if (str_eq(key, "glm5next.expert_count") || str_eq(key, "qwen35moe.expert_count")
+                 || str_eq(key, "llama.expert_count")) {
             int dummy; cfg->n_expert = (int)skip_meta_value(&r, vtype, &dummy); cfg->has_moe = 1;
-        } else if (str_eq(key, "glm5next.expert_used_count") || str_eq(key, "qwen35moe.expert_used_count")) {
+        } else if (str_eq(key, "glm5next.expert_used_count") || str_eq(key, "qwen35moe.expert_used_count")
+                 || str_eq(key, "llama.expert_used_count")) {
             int dummy; cfg->n_expert_used = (int)skip_meta_value(&r, vtype, &dummy);
-        } else if (str_eq(key, "glm5next.expert_feed_forward_length") || str_eq(key, "qwen35moe.expert_feed_forward_length")) {
+        } else if (str_eq(key, "glm5next.expert_feed_forward_length") || str_eq(key, "qwen35moe.expert_feed_forward_length")
+                 || str_eq(key, "llama.expert_feed_forward_length")) {
             int dummy; cfg->n_ff_exp = (int)skip_meta_value(&r, vtype, &dummy);
             /* NOTE: GLM-5 keeps n_ffn = the *dense* feed_forward_length (12288)
              * because n_ffn also sizes s->hb/hb2 which the MoE path reuses as
@@ -2012,8 +2068,32 @@ int parse_gguf(model_t *m, int max_seq_len) {
              * that buffer too small. Qwen35moe has no dense FFN, so it keeps
              * the old reuse. */
             if (!cfg->is_glm5) cfg->n_ffn = cfg->n_ff_exp;
-        } else if (str_eq(key, "glm5next.expert_shared_feed_forward_length") || str_eq(key, "qwen35moe.expert_shared_feed_forward_length")) {
+        } else if (str_eq(key, "glm5next.expert_shared_feed_forward_length") || str_eq(key, "qwen35moe.expert_shared_feed_forward_length")
+                 || str_eq(key, "llama.expert_shared_feed_forward_length")) {
             int dummy; cfg->n_ff_shexp = (int)skip_meta_value(&r, vtype, &dummy);
+        }
+        /* Generic MoE config keys (normalized from deepseek41.* -> llama.* by arch_normalize_key) */
+        else if (str_eq(key, "llama.expert_gating_func")) {
+            int dummy; cfg->expert_gating_func = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (str_eq(key, "llama.expert_weights_scale")) {
+            /* F32 key: skip_meta_value() returns 0 for floats, so reading it
+             * that way silently made the router scale 0.0 -- every routed
+             * expert contributed nothing and the MoE degenerated to the
+             * shared expert alone (which still produced plausible text). */
+            if (vtype == GGUF_META_FLOAT32) {
+                cfg->glm5_moe_scale = read_f32(&r);
+                cfg->glm5_moe_scale_set = 1;
+            } else if (vtype == 11) {   /* F64 */
+                uint64_t vi; memcpy(&vi, r.data + r.pos, 8); r.pos += 8;
+                vi = GGUF_LE64(vi);
+                double dv; memcpy(&dv, &vi, 8);
+                cfg->glm5_moe_scale = (float)dv;
+                cfg->glm5_moe_scale_set = 1;
+            } else {
+                skip_meta_value_warn(&r, vtype, key.str);
+            }
+        } else if (str_eq(key, "llama.expert_weights_norm")) {
+            int dummy; (void)skip_meta_value(&r, vtype, &dummy);
         }
         /* Gemma-3n: laurel_rank is derived from tensor shapes, not from KV */
         /* Gemma-3n: final_logit_softcapping default */
@@ -2083,6 +2163,207 @@ int parse_gguf(model_t *m, int max_seq_len) {
              * reuses s->hb/hb2 as [n_embd] staging buffers. See the GLM-5 note. */
         } else if (cfg->is_deepseek2 && str_eq(key, "deepseek2.vocab_size")) {
             int dummy; cfg->vocab_size = (int)skip_meta_value(&r, vtype, &dummy);
+        /* ---- DeepSeek V4.1-Flash (deepseek41) ----
+         * Plain MQA KV (no MLA), low-rank Q projection, per-head q-norm,
+         * sliding-window 128, compressed KV (CSA ratio 2 / HCA ratio 1),
+         * lightning indexer, engram/PLE, mHC 4-stream with single-pass lag,
+         * MoE on every layer (sqrt-softplus gating, clamp 10, ungated shexp). */
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.q_lora_rank")
+                   || (cfg->is_deepseek41 && str_eq(key, "deepseek41.attention.q_lora_rank"))) {
+            int dummy; cfg->dsv41_q_lora = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.attention.output_lora_rank")) {
+            int dummy; cfg->dsv41_o_lora = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.attention.output_group_count")) {
+            int dummy; cfg->dsv41_o_groups = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.attention.sliding_window")) {
+            int dummy; cfg->dsv41_n_swa = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.compress_rope_freq_base")) {
+            cfg->dsv41_compress_rope_base = read_f32(&r);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.attention.compress_ratios")) {
+            /* Per-layer array of compress ratios: 0=raw, 2=CSA, 1=HCA.
+             * May be longer than n_layers; we only read the first n_layers. */
+            if (vtype == GGUF_META_ARRAY) {
+                uint32_t et = read_u32(&r);
+                uint64_t n = read_u64(&r);
+                int limit = (int)(n < (uint64_t)MAX_LAYERS ? n : MAX_LAYERS);
+                cfg->dsv41_n_compress = limit;
+                for (int i = 0; i < limit; i++) {
+                    int dummy; uint64_t v = skip_meta_value(&r, et, &dummy);
+                    cfg->dsv41_compress_ratios[i] = (int)v;
+                }
+                /* drain remaining */
+                for (uint64_t i = (uint64_t)limit; i < n; i++) skip_meta_value(&r, et, NULL);
+            } else {
+                skip_meta_value_warn(&r, vtype, key.str);
+            }
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.attention.kv_source_layers")) {
+            if (vtype == GGUF_META_ARRAY) {
+                uint32_t et = read_u32(&r);
+                uint64_t n = read_u64(&r);
+                int cnt = (int)(n < (uint64_t)MAX_LAYERS ? n : MAX_LAYERS);
+                cfg->dsv41_n_kv_src = cnt;
+                for (int i = 0; i < cnt; i++) {
+                    int dummy; cfg->dsv41_kv_src[i] = (int)skip_meta_value(&r, et, &dummy);
+                }
+                for (uint64_t i = (uint64_t)cnt; i < n; i++) skip_meta_value(&r, et, NULL);
+            } else {
+                skip_meta_value_warn(&r, vtype, key.str);
+            }
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.attention.indexer.source_layers")) {
+            if (vtype == GGUF_META_ARRAY) {
+                uint32_t et = read_u32(&r);
+                uint64_t n = read_u64(&r);
+                int cnt = (int)(n < (uint64_t)MAX_LAYERS ? n : MAX_LAYERS);
+                cfg->dsv41_n_idx_src = cnt;
+                /* Store in dsv41_topk_src for now; will be used to derive sources */
+                for (int i = 0; i < cnt; i++) {
+                    int dummy; cfg->dsv41_topk_src[i] = (int)skip_meta_value(&r, et, &dummy);
+                }
+                for (uint64_t i = (uint64_t)cnt; i < n; i++) skip_meta_value(&r, et, NULL);
+            } else {
+                skip_meta_value_warn(&r, vtype, key.str);
+            }
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.attention.indexer.head_count")) {
+            int dummy; cfg->dsv41_idx_nh = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.attention.indexer.key_length")) {
+            int dummy; cfg->dsv41_idx_dim = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.attention.indexer.top_k")) {
+            int dummy; cfg->dsv41_idx_topk = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.attention.indexer.candidate_source_layer")) {
+            int dummy; cfg->dsv41_cand_src = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.attention.indexer.candidate_top_k_blocks")) {
+            int dummy; cfg->dsv41_cand_topk_blocks = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.attention.indexer.candidate_block_size")) {
+            int dummy; cfg->dsv41_cand_block_size = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.hyper_connection.count")) {
+            int dummy; cfg->dsv41_hc = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.sinkhorn_iterations")) {
+            int dummy; cfg->dsv41_hc_iters = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.hyper_connection.epsilon")) {
+            cfg->dsv41_hc_eps = read_f32(&r);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.swiglu_clamp_exp")) {
+            if (vtype == GGUF_META_ARRAY) {
+                uint32_t et = read_u32(&r);
+                uint64_t n = read_u64(&r);
+                int limit = (int)(n < (uint64_t)MAX_LAYERS ? n : MAX_LAYERS);
+                cfg->dsv41_n_clamp = limit;
+                for (int i = 0; i < limit; i++) {
+                    cfg->dsv41_clamp_exp[i] = (et == GGUF_META_FLOAT32) ? read_f32(&r) : (float)skip_meta_value(&r, et, NULL);
+                }
+                for (uint64_t i = (uint64_t)limit; i < n; i++) skip_meta_value(&r, et, NULL);
+            } else {
+                skip_meta_value_warn(&r, vtype, key.str);
+            }
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.swiglu_clamp_shexp")) {
+            if (vtype == GGUF_META_ARRAY) {
+                uint32_t et = read_u32(&r);
+                uint64_t n = read_u64(&r);
+                int limit = (int)(n < (uint64_t)MAX_LAYERS ? n : MAX_LAYERS);
+                for (int i = 0; i < limit; i++) {
+                    cfg->dsv41_clamp_shexp[i] = (et == GGUF_META_FLOAT32) ? read_f32(&r) : (float)skip_meta_value(&r, et, NULL);
+                }
+                for (uint64_t i = (uint64_t)limit; i < n; i++) skip_meta_value(&r, et, NULL);
+            } else {
+                skip_meta_value_warn(&r, vtype, key.str);
+            }
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.ple.layers")) {
+            if (vtype == GGUF_META_ARRAY) {
+                uint32_t et = read_u32(&r);
+                uint64_t n = read_u64(&r);
+                int cnt = (int)(n < 8 ? n : 8);
+                cfg->dsv41_n_ple_layers = cnt;
+                for (int i = 0; i < cnt; i++) {
+                    int dummy; cfg->dsv41_ple_layers[i] = (int)skip_meta_value(&r, et, &dummy);
+                }
+                for (uint64_t i = (uint64_t)cnt; i < n; i++) skip_meta_value(&r, et, NULL);
+            } else {
+                skip_meta_value_warn(&r, vtype, key.str);
+            }
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.ple.ngram_size")) {
+            int dummy; cfg->dsv41_ple_ngram = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.ple.heads_per_ngram")) {
+            int dummy; cfg->dsv41_ple_heads = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.embedding_length_per_layer_input")) {
+            int dummy; cfg->dsv41_ple_hdim = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.ple.layer_multipliers")) {
+            if (vtype == GGUF_META_ARRAY) {
+                uint32_t et = read_u32(&r);
+                uint64_t n = read_u64(&r);
+                if (cfg->dsv41_n_ple_layers > 0 && cfg->dsv41_ple_ngram > 0) {
+                    cfg->dsv41_ple_mult = malloc(n * sizeof(uint64_t));
+                    if (cfg->dsv41_ple_mult) {
+                        for (uint64_t i = 0; i < n; i++)
+                            cfg->dsv41_ple_mult[i] = skip_meta_value(&r, et, NULL);
+                    } else {
+                        for (uint64_t i = 0; i < n; i++) skip_meta_value(&r, et, NULL);
+                    }
+                } else {
+                    for (uint64_t i = 0; i < n; i++) skip_meta_value(&r, et, NULL);
+                }
+            } else {
+                skip_meta_value_warn(&r, vtype, key.str);
+            }
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.ple.head_offsets")) {
+            if (vtype == GGUF_META_ARRAY) {
+                uint32_t et = read_u32(&r);
+                uint64_t n = read_u64(&r);
+                /* Allocate enough for all layers x (ngram-1)*heads */
+                int sz = cfg->dsv41_n_ple_layers * (cfg->dsv41_ple_ngram - 1) * cfg->dsv41_ple_heads;
+                if (sz > 0) cfg->dsv41_ple_off = malloc(sz * sizeof(uint32_t));
+                if (cfg->dsv41_ple_off) {
+                    int cnt = (int)(n < (uint64_t)sz ? n : (uint64_t)sz);
+                    for (int i = 0; i < cnt; i++)
+                        cfg->dsv41_ple_off[i] = (uint32_t)skip_meta_value(&r, et, NULL);
+                    for (uint64_t i = (uint64_t)cnt; i < n; i++) skip_meta_value(&r, et, NULL);
+                } else {
+                    for (uint64_t i = 0; i < n; i++) skip_meta_value(&r, et, NULL);
+                }
+            } else {
+                skip_meta_value_warn(&r, vtype, key.str);
+            }
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.ple.head_vocab_sizes")) {
+            if (vtype == GGUF_META_ARRAY) {
+                uint32_t et = read_u32(&r);
+                uint64_t n = read_u64(&r);
+                int sz = cfg->dsv41_n_ple_layers * (cfg->dsv41_ple_ngram - 1) * cfg->dsv41_ple_heads;
+                if (sz > 0) cfg->dsv41_ple_prime = malloc(sz * sizeof(uint32_t));
+                if (cfg->dsv41_ple_prime) {
+                    int cnt = (int)(n < (uint64_t)sz ? n : (uint64_t)sz);
+                    for (int i = 0; i < cnt; i++)
+                        cfg->dsv41_ple_prime[i] = (uint32_t)skip_meta_value(&r, et, NULL);
+                    for (uint64_t i = (uint64_t)cnt; i < n; i++) skip_meta_value(&r, et, NULL);
+                } else {
+                    for (uint64_t i = 0; i < n; i++) skip_meta_value(&r, et, NULL);
+                }
+            } else {
+                skip_meta_value_warn(&r, vtype, key.str);
+            }
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.engram.vocab_size")) {
+            int dummy; cfg->dsv41_engram_vocab_size = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.engram.compressed_vocab_size")) {
+            int dummy; cfg->dsv41_engram_comp_size = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.engram.pad_token_id")) {
+            int dummy; cfg->dsv41_engram_pad_id = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek41 && str_eq(key, "deepseek41.engram.token_map")) {
+            if (vtype == GGUF_META_ARRAY) {
+                uint32_t et = read_u32(&r);
+                uint64_t n = read_u64(&r);
+                if (cfg->dsv41_engram_vocab_size > 0) {
+                    cfg->dsv41_engram_token_map = malloc(cfg->dsv41_engram_vocab_size * sizeof(uint32_t));
+                    if (cfg->dsv41_engram_token_map) {
+                        int cnt = (int)(n < (uint64_t)cfg->dsv41_engram_vocab_size ? n : (uint64_t)cfg->dsv41_engram_vocab_size);
+                        for (int i = 0; i < cnt; i++)
+                            cfg->dsv41_engram_token_map[i] = (uint32_t)skip_meta_value(&r, et, NULL);
+                        for (uint64_t i = (uint64_t)cnt; i < n; i++) skip_meta_value(&r, et, NULL);
+                    } else {
+                        for (uint64_t i = 0; i < n; i++) skip_meta_value(&r, et, NULL);
+                    }
+                } else {
+                    for (uint64_t i = 0; i < n; i++) skip_meta_value(&r, et, NULL);
+                }
+            } else {
+                skip_meta_value_warn(&r, vtype, key.str);
+            }
         /* ---- GLM-5.3-Flash (glm5next / glm5-next) ----
          * Prefix-agnostic suffix match: the GGUF arch string may be either
          * spelling, and the KV keys carry it verbatim. */
@@ -2272,6 +2553,13 @@ int parse_gguf(model_t *m, int max_seq_len) {
                     /* Amazon Ergo: GPT-2 BPE with special <ctrl0>..<ctrl100> tokens.
                      * Uses literal spaces, handled by qwen_tokenize.c BPE path. */
                     m->tok_unknown_model = 0;
+                } else if (pre.len == 9 && strncmp(pre.str, "joyai-llm", 9) == 0) {
+                    /* DeepSeek V4.1: GPT-2 BPE with joyai-llm preprocessing.
+                     * Uses literal spaces, handled by qwen_tokenize.c BPE path.
+                     * The actual regex is DeepSeek-V3 style; the tokenizer path
+                     * selects it via QWEN_PRETOK_DEEPSEEK_V3 in qwen_tokenize.c. */
+                    m->tok_unknown_model = 0;
+                    m->tok_space_marker = 0; /* literal space, GPT-2 BPE */
                 } else {
                     m->tok_space_marker = 0; /* U+2581 (default, SPM models) */
                 }
@@ -2391,6 +2679,19 @@ int parse_gguf(model_t *m, int max_seq_len) {
     /* Apply user-specified context length override (-c option) */
     if (max_seq_len > 0) {
         cfg->max_seq_len = max_seq_len;
+    } else if (cfg->is_deepseek41 && cfg->max_seq_len > 65536) {
+        /* DeepSeek V4.1 advertises context_length = 1048576. Honouring that
+         * without -c sizes the KV/compressor state for a million tokens, which
+         * for this model is multiple GB of RAM for a context nothing here can
+         * fill in reasonable time, and on a small box it just OOMs. Say so
+         * rather than letting the allocation fail somewhere less obvious.
+         * (main.txt: "ALWAYS limit context size with the -c option!") */
+        fprintf(stderr,
+                "NOTE: deepseek41 advertises context_length=%d; pass -c N to cap it.\n"
+                "      The compressed-KV stores, compressor rings and raw window are all\n"
+                "      sized from this, so an uncapped run reserves far more RAM than a\n"
+                "      prompt of this size needs. e.g. -c 4096.\n",
+                cfg->max_seq_len);
     }
 
     /* ---- Split GGUF: detect and prepare ---- */
@@ -2672,6 +2973,12 @@ int parse_gguf(model_t *m, int max_seq_len) {
         w->q4g.ple_scale = 1.0f;
     }
 
+    if (cfg->is_deepseek41) {
+        w->dsv41 = (dsv41_layer_weights_t *)calloc(MAX_LAYERS, sizeof(dsv41_layer_weights_t));
+        if (!w->dsv41) { fprintf(stderr, "OOM: dsv41 layer weights\n"); return -1; }
+        w->dsv41_per_layer_embd_scale = 1.0f;
+    }
+
     for (uint64_t i = 0; i < total_tensor_count; i++) {
         /* Resolve tensor pointer from the correct split's mmap region */
         int si = tinfos[i].split_idx;
@@ -2837,6 +3144,57 @@ int parse_gguf(model_t *m, int max_seq_len) {
                     lw->ffn_shexp_norm = ptr; /* F32 */
                 } else if (cfg->is_ergo && strcmp(suffix, "exp_probs_b.bias") == 0) {
                     lw->exp_probs_b = ptr; /* F32 */
+                }
+                /* ---- DeepSeek V4.1-Flash (deepseek41) per-layer tensors ----
+                 * Uses dsv41_layer_weights_t (w->dsv41[layer]).
+                 * Tensors shared with generic layer_weights_t:
+                 *   attn_norm, attn_q_a, attn_q_a_norm, attn_q_b, ffn_norm,
+                 *   ffn_gate_inp, exp_probs_b.bias, ffn_gate_exps, ffn_up_exps,
+                 *   ffn_down_exps, ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp
+                 *   (same names as GLM-5/MoE models, mapped by generic handlers above).
+                 * DeepSeek V4.1-specific tensors mapped below. */
+#define D41W(sfx, field) \
+                else if (cfg->is_deepseek41 && w->dsv41 && strcmp(suffix, sfx) == 0) { \
+                    w->dsv41[layer].field = ptr; w->dsv41[layer].type_##field = qtype; }
+                D41W("attn_q_a.weight", attn_q_a)
+                D41W("attn_q_b.weight", attn_q_b)
+                D41W("attn_kv.weight", attn_kv)
+                D41W("attn_output_a.weight", attn_output_a)
+                D41W("attn_output_b.weight", attn_output_b)
+                D41W("hc_attn_fn.weight", hc_attn_fn)
+                D41W("hc_ffn_fn.weight", hc_ffn_fn)
+                D41W("attn_compressor_kv.weight", attn_compressor_kv)
+                D41W("attn_compressor_gate.weight", attn_compressor_gate)
+                D41W("indexer.attn_k.weight", idx_attn_k)
+                D41W("indexer.attn_q_b.weight", idx_attn_q_b)
+                D41W("indexer.proj.weight", idx_proj)
+                D41W("engram_kv.weight", engram_kv)
+#undef D41W
+                /* DeepSeek V4.1: F32-only small tensors (no qtype field needed) */
+                else if (cfg->is_deepseek41 && w->dsv41 && strcmp(suffix, "attn_q_a_norm.weight") == 0) {
+                    w->dsv41[layer].attn_q_a_norm = ptr;
+                } else if (cfg->is_deepseek41 && w->dsv41 && strcmp(suffix, "attn_kv_a_norm.weight") == 0) {
+                    w->dsv41[layer].attn_kv_a_norm = ptr;
+                } else if (cfg->is_deepseek41 && w->dsv41 && strcmp(suffix, "hc_attn_base.weight") == 0) {
+                    w->dsv41[layer].hc_attn_base = ptr;
+                } else if (cfg->is_deepseek41 && w->dsv41 && strcmp(suffix, "hc_attn_scale.weight") == 0) {
+                    w->dsv41[layer].hc_attn_scale = ptr;
+                } else if (cfg->is_deepseek41 && w->dsv41 && strcmp(suffix, "hc_ffn_base.weight") == 0) {
+                    w->dsv41[layer].hc_ffn_base = ptr;
+                } else if (cfg->is_deepseek41 && w->dsv41 && strcmp(suffix, "hc_ffn_scale.weight") == 0) {
+                    w->dsv41[layer].hc_ffn_scale = ptr;
+                } else if (cfg->is_deepseek41 && w->dsv41 && strcmp(suffix, "attn_sinks.weight") == 0) {
+                    w->dsv41[layer].attn_sinks = ptr;
+                } else if (cfg->is_deepseek41 && w->dsv41 && strcmp(suffix, "attn_compressor_norm.weight") == 0) {
+                    w->dsv41[layer].attn_compressor_norm = ptr;
+                } else if (cfg->is_deepseek41 && w->dsv41 && strcmp(suffix, "indexer.k_norm.weight") == 0) {
+                    w->dsv41[layer].idx_k_norm = ptr;
+                } else if (cfg->is_deepseek41 && w->dsv41 && strcmp(suffix, "engram_gate.weight") == 0) {
+                    w->dsv41[layer].engram_gate = ptr;
+                } else if (cfg->is_deepseek41 && w->dsv41 && strcmp(suffix, "exp_probs_b.bias") == 0) {
+                    w->dsv41[layer].exp_probs_b = ptr;
+                } else if (cfg->is_deepseek41 && w->dsv41 && strcmp(suffix, "exp_probs_b_vl.bias") == 0) {
+                    w->dsv41[layer].exp_probs_b_vl = ptr;
                 }
                 /* SSM tensors (Qwen3.5) / GPT-2 fused QKV */
                 else if (strcmp(suffix, "attn_qkv.weight") == 0) {
@@ -3106,6 +3464,15 @@ int parse_gguf(model_t *m, int max_seq_len) {
                 } else if (str_eq(tinfos[i].name, "per_layer_token_embd.scale")) {
                     w->q4g.ple_scale = ((const float *)ptr)[0];
                 }
+            } else if (cfg->is_deepseek41) {
+                /* DeepSeek V4.1: per_layer_token_embd is mmap-only (393 GB).
+                 * Never dequantise or copy. */
+                if (str_eq(tinfos[i].name, "per_layer_token_embd.weight")) {
+                    w->dsv41_per_layer_token_embd = ptr;
+                    w->type_dsv41_per_layer_token_embd = qtype;
+                } else if (str_eq(tinfos[i].name, "per_layer_token_embd.scale")) {
+                    w->dsv41_per_layer_embd_scale = ((const float *)ptr)[0];
+                }
             } else if (cfg->is_gemma3n) {
                 /* Gemma-3n global tensors (not under blk.) */
                 if (str_eq(tinfos[i].name, "altup_proj.weight")) {
@@ -3355,6 +3722,169 @@ int parse_gguf(model_t *m, int max_seq_len) {
                     cfg->glm5_idx_nh, cfg->glm5_idx_topk, cfg->glm5_idx_kpool,
                     cfg->glm5_use_dsa,
                     cfg->n_expert, cfg->n_expert_used, cfg->glm5_moe_scale);
+        }
+    }
+
+    /* ---- DeepSeek V4.1-Flash: derive config, validate, compute source arrays ---- */
+    if (cfg->is_deepseek41) {
+        /* Defaults */
+        if (cfg->dsv41_hc <= 0) cfg->dsv41_hc = 4;
+        if (cfg->dsv41_hc_iters <= 0) cfg->dsv41_hc_iters = 20;
+        if (cfg->dsv41_hc_eps <= 0.0f) cfg->dsv41_hc_eps = 1e-6f;
+        if (cfg->dsv41_n_swa <= 0) cfg->dsv41_n_swa = 128;
+        if (cfg->dsv41_compress_rope_base <= 0) cfg->dsv41_compress_rope_base = 160000.0f;
+        if (cfg->dsv41_idx_topk <= 0) cfg->dsv41_idx_topk = 512;
+
+        /* Validate gating func: must be 4 (sqrt_softplus) */
+        if (cfg->expert_gating_func != 0 && cfg->expert_gating_func != 4) {
+            fprintf(stderr, "ERROR: deepseek41: expert_gating_func=%d, expected 4 (sqrt_softplus)\n",
+                    cfg->expert_gating_func);
+            return -1;
+        }
+
+        /* Validate MQA: head_count_kv must be 1 */
+        if (cfg->n_kv_heads != 1) {
+            fprintf(stderr, "WARN: deepseek41: n_kv_heads=%d, expected 1 (MQA)\n", cfg->n_kv_heads);
+        }
+
+        /* Derive nope/rope from key_length and rope.dimension_count */
+        cfg->dsv41_nope = cfg->head_dim - cfg->rope_dim;
+        cfg->dsv41_rope = cfg->rope_dim;
+        if (cfg->dsv41_nope <= 0) cfg->dsv41_nope = cfg->head_dim - 64;
+        if (cfg->dsv41_rope <= 0) cfg->dsv41_rope = 64;
+
+        /* Derive per-layer source arrays from kv_source_layers and indexer.source_layers.
+         * For each layer l, dsv41_kv_src[l] = last kv_source <= l (or -1).
+         * dsv41_topk_src[l] = last index_source <= l (or -1).
+         * NOTE: the raw source arrays are stored in dsv41_kv_src[0..n_kv_src-1]
+         * and dsv41_topk_src[0..n_idx_src-1] from KV parsing. We must save them
+         * BEFORE overwriting these arrays with the per-layer derived values. */
+        {
+            int kv_src_raw[MAX_LAYERS], n_kvs = 0;
+            int idx_src_raw[MAX_LAYERS], n_idxs = 0;
+            for (int i = 0; i < cfg->dsv41_n_kv_src; i++)
+                kv_src_raw[n_kvs++] = cfg->dsv41_kv_src[i];
+            for (int i = 0; i < cfg->dsv41_n_idx_src; i++)
+                idx_src_raw[n_idxs++] = cfg->dsv41_topk_src[i];
+
+            /* Now initialize derived arrays to -1 and fill in */
+            memset(cfg->dsv41_kv_src, -1, sizeof(int) * MAX_LAYERS);
+            memset(cfg->dsv41_topk_src, -1, sizeof(int) * MAX_LAYERS);
+
+            for (int l = 0; l < cfg->n_layers && l < MAX_LAYERS; l++) {
+                /* Find the last kv_source <= l that has the SAME compress ratio.
+                 *
+                 * "Last kv_source <= l" alone is wrong as soon as the ratio
+                 * alternates: T0 has ratios [0,0,2,1,2,1] with sources {2,3},
+                 * so layer 4 (ratio 2) would read layer 3's HCA store (ratio 1)
+                 * and, on the real model, a consumer could read a store of the
+                 * wrong width. The reference requires
+                 *   compress_ratios[kv_src[il]] == compress_ratios[il]
+                 * (see deepseek41.cpp load_arch_hparams). */
+                const int ratio_l = (l < cfg->dsv41_n_compress) ? cfg->dsv41_compress_ratios[l] : 0;
+                for (int si = 0; si < n_kvs; si++) {
+                    const int cand = kv_src_raw[si];
+                    if (cand > l) continue;
+                    const int rc = (cand < cfg->dsv41_n_compress) ? cfg->dsv41_compress_ratios[cand] : 0;
+                    if (ratio_l != 0 && rc != ratio_l) continue;
+                    cfg->dsv41_kv_src[l] = cand;
+                }
+                /* Find last index_source <= l */
+                for (int si = 0; si < n_idxs; si++)
+                    if (idx_src_raw[si] <= l)
+                        cfg->dsv41_topk_src[l] = idx_src_raw[si];
+            }
+        }
+
+        /* Validate compress_ratios against source arrays */
+        for (int l = 0; l < cfg->n_layers && l < MAX_LAYERS; l++) {
+            int ratio = (l < cfg->dsv41_n_compress) ? cfg->dsv41_compress_ratios[l] : 0;
+            if (ratio != 0) {
+                /* Must have a valid kv_source of the same ratio */
+                if (cfg->dsv41_kv_src[l] < 0) {
+                    fprintf(stderr, "WARN: deepseek41: layer %d has ratio=%d but no kv_source\n",
+                            l, ratio);
+                } else {
+                    const int src = cfg->dsv41_kv_src[l];
+                    const int rs = (src < cfg->dsv41_n_compress) ? cfg->dsv41_compress_ratios[src] : 0;
+                    if (rs != ratio)
+                        fprintf(stderr, "WARN: deepseek41: layer %d (ratio %d) reads kv_source "
+                                "layer %d (ratio %d)\n", l, ratio, src, rs);
+                }
+                /* The index source must be at or after the kv source, since the
+                 * index K is appended to the compressed row the kv source writes. */
+                if (cfg->dsv41_topk_src[l] >= 0 && cfg->dsv41_topk_src[l] < cfg->dsv41_kv_src[l])
+                    fprintf(stderr, "WARN: deepseek41: layer %d index source %d precedes kv "
+                            "source %d\n", l, cfg->dsv41_topk_src[l], cfg->dsv41_kv_src[l]);
+            }
+        }
+
+        /* Ensure clamp arrays have defaults for all layers */
+        for (int l = 0; l < cfg->n_layers && l < MAX_LAYERS; l++) {
+            if (l >= cfg->dsv41_n_clamp || cfg->dsv41_clamp_exp[l] <= 0)
+                cfg->dsv41_clamp_exp[l] = 10.0f;
+            if (l >= cfg->dsv41_n_clamp || cfg->dsv41_clamp_shexp[l] <= 0)
+                cfg->dsv41_clamp_shexp[l] = 10.0f;
+        }
+
+        /* V4.1 has no YaRN for the main rope (only for compressed KV).
+         * The two ratio-0 layers use plain rope with freq_base=10000. */
+
+        /* Shared expert has same FF dim as routed experts (no separate GGUF key) */
+        if (cfg->n_ff_shexp <= 0) cfg->n_ff_shexp = cfg->n_ff_exp;
+
+        /* Print derived config */
+        fprintf(stderr, "deepseek41: L=%d D=%d H=%d head_dim=%d q_lora=%d o_groups=%d o_lora=%d "
+                        "hc=%d swa=%d experts=%d(top%d) ff_exp=%d ff_shexp=%d\n",
+                cfg->n_layers, cfg->n_embd, cfg->n_heads, cfg->head_dim,
+                cfg->dsv41_q_lora, cfg->dsv41_o_groups, cfg->dsv41_o_lora,
+                cfg->dsv41_hc, cfg->dsv41_n_swa,
+                cfg->n_expert, cfg->n_expert_used,
+                cfg->n_ff_exp, cfg->n_ff_shexp);
+        fprintf(stderr, "deepseek41: nope=%d rope=%d compress_base=%.0f idx=%dx%d topk=%d "
+                        "ple_layers=%d ngram=%d heads=%d hdim=%d\n",
+                cfg->dsv41_nope, cfg->dsv41_rope, cfg->dsv41_compress_rope_base,
+                cfg->dsv41_idx_nh, cfg->dsv41_idx_dim, cfg->dsv41_idx_topk,
+                cfg->dsv41_n_ple_layers, cfg->dsv41_ple_ngram,
+                cfg->dsv41_ple_heads, cfg->dsv41_ple_hdim);
+        /* Print source arrays */
+        {
+            char buf[512] = {0};
+            int pos = 0;
+            pos += snprintf(buf + pos, sizeof(buf) - pos, "deepseek41: kv_src=[");
+            for (int l = 0; l < cfg->n_layers && pos < (int)sizeof(buf) - 40; l++)
+                pos += snprintf(buf + pos, sizeof(buf) - pos, "%d,%d ", l, cfg->dsv41_kv_src[l]);
+            pos += snprintf(buf + pos, sizeof(buf) - pos, "] idx_src=[");
+            for (int l = 0; l < cfg->n_layers && pos < (int)sizeof(buf) - 40; l++)
+                pos += snprintf(buf + pos, sizeof(buf) - pos, "%d,%d ", l, cfg->dsv41_topk_src[l]);
+            strncat(buf, "]\n", sizeof(buf) - strlen(buf) - 1);
+            fprintf(stderr, "%s", buf);
+        }
+        /* Per-layer tensor presence dump (PICOLM_DSV41_DUMP=1) */
+        if (getenv("PICOLM_DSV41_DUMP")) {
+            fprintf(stderr, "deepseek41: tensor presence per layer:\n");
+            for (int l = 0; l < cfg->n_layers && l < MAX_LAYERS; l++) {
+                const dsv41_layer_weights_t *d = w->dsv41 ? &w->dsv41[l] : NULL;
+                const layer_weights_t *lw = &w->layers[l];
+                fprintf(stderr, "  L%02d: attn_kv=%s attn_out_a=%s attn_out_b=%s "
+                        "hc_a_fn=%s hc_f_fn=%s comp_kv=%s idx_k=%s engram_kv=%s "
+                        "gate_exps=%s up_exps=%s down_exps=%s gate_sh=%s up_sh=%s down_sh=%s\n",
+                        l,
+                        d && d->attn_kv ? "ok" : "--",
+                        d && d->attn_output_a ? "ok" : "--",
+                        d && d->attn_output_b ? "ok" : "--",
+                        d && d->hc_attn_fn ? "ok" : "--",
+                        d && d->hc_ffn_fn ? "ok" : "--",
+                        d && d->attn_compressor_kv ? "ok" : "--",
+                        d && d->idx_attn_k ? "ok" : "--",
+                        d && d->engram_kv ? "ok" : "--",
+                        lw->ffn_gate_exps ? "ok" : "--",
+                        lw->ffn_up_exps ? "ok" : "--",
+                        lw->ffn_down_exps ? "ok" : "--",
+                        lw->ffn_gate_shexp ? "ok" : "--",
+                        lw->ffn_up_shexp ? "ok" : "--",
+                        lw->ffn_down_shexp ? "ok" : "--");
+            }
         }
     }
 
@@ -3904,7 +4434,7 @@ int parse_gguf(model_t *m, int max_seq_len) {
     }
 #endif
 
-    /* ---- Split SenseNova-Loop v2 fused tensors ----
+    /* ---- Split fused SSM tensors ----
      * The fused tensors stack their components along the GGUF row axis (ne1).
      * Each row is independently quantized, so the split is a simple pointer
      * offset into the mmap'd data -- no dequant/requant round-trip needed.

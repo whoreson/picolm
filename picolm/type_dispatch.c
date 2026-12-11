@@ -753,7 +753,12 @@ PICOLM_ALIGNED8 const type_info_t type_info_table[] = {
     },
     [GGUF_TYPE_IQ2_XS] = {
         .act_fmt = ACT_FMT_Q8_K, .rows_per_block = 1, .fn_gemv = gemv_iq2_xs,
-        .fn_gemm = NULL, .has_qgemm_d = 0, .fn_dequant_single = NULL,
+        /* Decode-once fused multi-column GEMM (vec_dot_iq2_xs_q8_k_cols). It did
+         * not exist, so fn_gemm was NULL and every IQ2_XS expert in a MoE
+         * prefill ran the row-parallel GEMV: a full weight decode per (row,
+         * token). DeepSeek-V4.1's routed experts are a mix of IQ1_S, IQ2_XXS,
+         * IQ2_XS and IQ2_S, and IQ2_XS was the largest remaining prefill cost. */
+        .fn_gemm = sgemm_iq2_xs_q8_k_best, .has_qgemm_d = 0, .fn_dequant_single = NULL,
         .needs_qx = 1, .use_repacked = 0, .has_dual_scalar_path = 0,
     },
     [GGUF_TYPE_IQ1_S] = {

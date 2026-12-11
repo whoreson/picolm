@@ -2014,6 +2014,19 @@ static int sgemm_iq2_s_q8_k_r8_noop(int nrows, int ncols, int k, const void *vx,
     (void)nrows;(void)ncols;(void)k;(void)vx;(void)vy;(void)out;(void)bs;(void)ith;(void)nth;
     return 0;
 }
+/* IQ2_XS had no multi-column dot, hence no fn_gemm, hence every IQ2_XS expert
+ * in a MoE prefill fell back to the row-parallel GEMV (threaded_worker): one
+ * full weight decode per (row, token). Same shape as the IQ2_S/IQ1_S wrappers
+ * -- kq_best tries the decode-once R8 engine, then the multi-column dot. */
+int sgemm_iq2_xs_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth) {
+    return kq_best("sgemm_iq2_xs_q8_k", sgemm_iq2_s_q8_k_r8_noop, sgemm_iq2_s_q8_k_r8_noop,
+                   vec_dot_iq2_xs_q8_k, sizeof(block_iq2_xs), nrows, ncols, k, vx, vy, out, bs, ith, nth,
+#if defined(__AVX2__)
+                   vec_dot_iq2_xs_q8_k_cols);
+#else
+                   NULL);
+#endif
+}
 int sgemm_iq2_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth) {
     static int en = -1;
     if (en < 0) { const char *e = getenv("PICOLM_IQ2S_GEMM"); en = !(e && e[0] == '0'); }
@@ -2055,7 +2068,15 @@ int sgemm_iq1_m_q8_k_best(int nrows, int ncols, int k, const void *vx, const voi
     if (en) {
         int r = kq_best("sgemm_iq1_m_q8_k", sgemm_iq1_r8_noop, sgemm_iq1_r8_noop,
                         vec_dot_iq1_m_q8_k, sizeof(block_iq1_m), nrows, ncols, k, vx, vy, out, bs, ith, nth,
+#if defined(__AVX2__)
                         vec_dot_iq1_m_q8_k_cols);
+#else
+                        /* The AVX2-only *_cols kernels are not compiled in a
+                         * scalar build, and an undefined function name here is
+                         * a LINK error, not a fallback. NULL makes kq_best()
+                         * decline the table path, which is exactly right. */
+                        NULL);
+#endif
         if (r) return r;
     }
     const int nb = k / QK_K, gpt = (nrows + nth - 1) / nth;
@@ -2072,7 +2093,11 @@ int sgemm_iq1_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const voi
     if (en) {
         int r = kq_best("sgemm_iq1_s_q8_k", sgemm_iq1_r8_noop, sgemm_iq1_r8_noop,
                         vec_dot_iq1_s_q8_k, sizeof(block_iq1_s), nrows, ncols, k, vx, vy, out, bs, ith, nth,
+#if defined(__AVX2__)
                         vec_dot_iq1_s_q8_k_cols);
+#else
+                        NULL);
+#endif
         if (r) return r;
     }
     const int nb = k / QK_K, gpt = (nrows + nth - 1) / nth;

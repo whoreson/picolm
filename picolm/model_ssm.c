@@ -6981,6 +6981,8 @@ float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, in
         if (!w) { fprintf(stderr, "INFO: PICOLM_ATTN_PREFILL_CPU=1, falling through to CPU prefill\n"); w = 1; }
         return model_forward_prefill(m, tokens, n_tokens, start_pos, interrupt);
     }
+    /* DeepSeek V4.1: no GPU prefill path yet */
+    if (m->config.is_deepseek41) return NULL;
 #ifdef PICOLM_GPU
     /* Allow nsys to skip model upload: profile only this function */
 #ifdef PICOLM_CUDA
