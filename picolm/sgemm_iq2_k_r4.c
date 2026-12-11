@@ -27,13 +27,15 @@
 #  if __GNUC__ >= 4 && __GNUC_MINOR__ >= 7
 #    include <immintrin.h>
 #  else
-#    include <xmmintrin.h>
-#    include <emmintrin.h>
-#    ifdef __SSSE3__
-#      include <tmmintrin.h>
-#    endif
-#    ifdef __SSE4_1__
-#      include <smmintrin.h>
+#    if defined(__SSE__) || defined(__SSE2__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__AVX__)
+#      include <xmmintrin.h>
+#      include <emmintrin.h>
+#      ifdef __SSSE3__
+#        include <tmmintrin.h>
+#      endif
+#      ifdef __SSE4_1__
+#        include <smmintrin.h>
+#      endif
 #    endif
 #  endif
 #endif

@@ -34,10 +34,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
+
+#ifndef NAN
+#define NAN 0.0f/0.0f
+#endif
+#ifndef INFINITY
+#define INFINITY (__builtin_inf())
+#endif
+#ifndef SIZE_MAX
+#define SIZE_MAX (~((size_t)0))
+#endif
 
 #include "model.h"
 #include "model_internal.h"
-#include "qprobe.h"
+#include "tools/q4probe/qprobe.h"
 
 /* qprobe: optional dump hook (PICOLM_QPROBE=/path). Zero cost when unset. */
 extern void qprobe_begin(const char*, const char*, const char*, int, int);

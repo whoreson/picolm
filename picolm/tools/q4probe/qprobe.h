@@ -174,5 +174,12 @@ static void qprobe_close(qprobe_writer_t *w)
  * engine the ids and let it resolve its own position. */
 void qprobe_set_last_pos(int pos);
 void qprobe_prompt_tokens(const int *ids, int n);
+void qprobe_begin(const char*, const char*, const char*, int, int);
+void qprobe_layer(int, const char*, const float*, int, int);
+void qprobe_final(const float*, int, int);
+void qprobe_logits(const float*, int, int);
+void qprobe_end(void);
+int  qprobe_enabled(void);
+int  qprobe_target_pos(void);
 
 #endif /* QPROBE_H */

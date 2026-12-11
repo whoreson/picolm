@@ -264,7 +264,7 @@ static void glm5_stats(const char *tag, const float *v, int n) {
     for (int i = 0; i < n; i++) {
         float x = v[i];
         if (x != x) { n_nan++; continue; }
-        if (isinf(x)) { n_inf++; continue; }
+        if (x == 1e30f || x == -1e30f || fabsf(x) > 1e30f) { n_inf++; continue; }
         if (x < mn) mn = x;
         if (x > mx) mx = x;
         if (fabsf(x) > amax) amax = fabsf(x);
@@ -292,7 +292,7 @@ static int glm5_chk(const char *tag, const float *v, int n, float lo, float hi) 
     if (n <= 0 || !v) return 1;
     for (int i = 0; i < n; i++) {
         float x = v[i];
-        if (x != x || isinf(x) || x < lo || x > hi) { bad = i; badv = x; break; }
+        if (x != x || fabsf(x) > 1e30f || x < lo || x > hi) { bad = i; badv = x; break; }
     }
     if (bad < 0) return 1;
     int known = 0;

@@ -29,7 +29,9 @@ extern void vec_dot_iq4_k_r4_q8_k_neon(const void *vx, const void *wy, int n, fl
 #include <string.h>
 #include <errno.h>
 #ifndef _WIN32
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__GLIBC__)
 #include <dlfcn.h>
+#endif
 #endif
 #include <stdio.h>
 #include <time.h>
@@ -635,7 +637,7 @@ static int elf_exe_probe(struct dl_phdr_info *info, size_t size, void *data) {
 #endif
 
 static const char *fn_name_hint(void (*fn)(int, void *)) {
-#if defined(__GNUC__) && !defined(_WIN32) && !defined(PICOLM_DOS)
+#if defined(__GNUC__) && !defined(_WIN32) && !defined(PICOLM_DOS) && defined(HAVE_DLFCN_H)
     /* dladdr needs the executable linked with -rdynamic/-export-dynamic; the Makefile
      * does not do that, so this usually fails and the ELF scan below answers. */
     Dl_info info;

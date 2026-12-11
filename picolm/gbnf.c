@@ -30,6 +30,9 @@
 #define GBNF_NEG_INF (-1e30f)
 #define GBNF_MAX_REPETITIONS 2000   /* llama.cpp MAX_REPETITION_THRESHOLD */
 #define GBNF_MAX_DEPTH 1000
+#ifndef UINT64_MAX
+#define UINT64_MAX ((uint64_t)~0ULL)
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                      */

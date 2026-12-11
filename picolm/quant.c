@@ -2697,7 +2697,7 @@ void quantize_mat_q8_0x4(const float *x, void *dst, int n, int row_stride) {
                  * went through quantize_row_q8_0() or this function --
                  * a real, if rare, source of divergence between the
                  * GEMV and GEMM code paths for identical inputs. */
-                q[j] = is_zero[r] ? 0 : (int8_t)nearbyintf(srcv[r][j] * id[r]);
+                q[j] = is_zero[r] ? 0 : (int8_t)(srcv[r][j] * id[r] + (srcv[r][j] * id[r] >= 0 ? 0.5f : -0.5f));
         }
         /* Store scales as FP16 */
         for (int r = 0; r < 4; r++)
@@ -13343,26 +13343,6 @@ static void iq1s_cols_impl(const block_iq1_s *x, const char *yb, size_t ys, int 
     for (int c = 0; c < nc_; ++c) IQ1_S_COL_OUT(c);
 }
 
-void vec_dot_iq1_s_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n,
-                             float *res) {
-#if defined(__AVX2__)
-    if (n % QK_K == 0) {
-        const block_iq1_s *x = (const block_iq1_s *)vx;
-        const char *y = (const char *)vy;
-        const int nb = n / QK_K;
-        int c = 0;
-        while (c < nc) {
-            const int g = (nc - c >= IQ1_COLS) ? IQ1_COLS : (nc - c);
-            iq1s_cols_impl(x, y + (size_t)c * ystride, ystride, nb, g, res + c);
-            c += g;
-        }
-        return;
-    }
-#endif
-    for (int c = 0; c < nc; ++c)
-        res[c] = vec_dot_iq1_s_q8_k(vx, (const char *)vy + (size_t)c * ystride, n);
-}
-
 #define IQ1_M_COL_INIT(c) do { accf1[c] = _mm256_setzero_ps(); accf2[c] = _mm256_setzero_ps(); \
                                yp[c] = (const block_q8_K *)(yb + (size_t)(c) * ys); } while (0)
 #define IQ1_M_COL_ZERO(c) do { s1[c] = _mm256_setzero_si256(); s2[c] = _mm256_setzero_si256(); \
@@ -13450,6 +13430,43 @@ static void iq1m_cols_impl(const block_iq1_m *x, const char *yb, size_t ys, int 
     for (int c = 0; c < nc_; ++c) IQ1_M_COL_OUT(c);
 }
 
+#undef IQ1_S_COL_INIT
+#undef IQ1_S_COL_ZERO
+#undef IQ1_S_COL_ACC
+#undef IQ1_S_COL_FIN
+#undef IQ1_S_COL_OUT
+#undef IQ1_M_COL_INIT
+#undef IQ1_M_COL_ZERO
+#undef IQ1_M_COL_ACC
+#undef IQ1_M_COL_FIN
+#undef IQ1_M_COL_OUT
+#undef IQ1_COLS
+#endif /* __AVX2__ */
+
+/* Multi-column IQ1 dot: scalar fallback on non-AVX2, AVX2 fast path inside. */
+#ifndef IQ1_COLS
+#define IQ1_COLS 4
+#endif
+void vec_dot_iq1_s_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n,
+                             float *res) {
+#if defined(__AVX2__)
+    if (n % QK_K == 0) {
+        const block_iq1_s *x = (const block_iq1_s *)vx;
+        const char *y = (const char *)vy;
+        const int nb = n / QK_K;
+        int c = 0;
+        while (c < nc) {
+            const int g = (nc - c >= IQ1_COLS) ? IQ1_COLS : (nc - c);
+            iq1s_cols_impl(x, y + (size_t)c * ystride, ystride, nb, g, res + c);
+            c += g;
+        }
+        return;
+    }
+#endif
+    for (int c = 0; c < nc; ++c)
+        res[c] = vec_dot_iq1_s_q8_k(vx, (const char *)vy + (size_t)c * ystride, n);
+}
+
 void vec_dot_iq1_m_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n,
                              float *res) {
 #if defined(__AVX2__)
@@ -13469,20 +13486,6 @@ void vec_dot_iq1_m_q8_k_cols(const void *vx, const void *vy, size_t ystride, int
     for (int c = 0; c < nc; ++c)
         res[c] = vec_dot_iq1_m_q8_k(vx, (const char *)vy + (size_t)c * ystride, n);
 }
-
-#undef IQ1_S_COL_INIT
-#undef IQ1_S_COL_ZERO
-#undef IQ1_S_COL_ACC
-#undef IQ1_S_COL_FIN
-#undef IQ1_S_COL_OUT
-#undef IQ1_M_COL_INIT
-#undef IQ1_M_COL_ZERO
-#undef IQ1_M_COL_ACC
-#undef IQ1_M_COL_FIN
-#undef IQ1_M_COL_OUT
-#undef IQ1_COLS
-#endif /* __AVX2__ */
-
 
 /* ================================================================
  * Correct-by-construction 4-row R4 dot: dequantize each row with the

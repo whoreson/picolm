@@ -2,6 +2,9 @@
 #include "model_internal.h"
 #include "tensor.h"
 #include "quant.h"
+#ifdef PICOLM_VIZ
+#include "viz.h"
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <string.h>

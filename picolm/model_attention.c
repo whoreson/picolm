@@ -2612,11 +2612,12 @@ void batch_attention_layer(
             _dbg_once = 1;
             const char *pv_label = getenv("PICOLM_ATTN_PV");
             fprintf(stderr, "[BATCH-ATTN] n_tokens=%d start_pos=%d n_heads=%d n_kv_heads=%d "
-                    "head_dim=%d xb_stride=%d kv_type=%d/%d kv_row=%zu/%zu kv_hstride=%zu/%zu "
+                    "head_dim=%d xb_stride=%d kv_type=%d/%d kv_row=%lu/%lu kv_hstride=%lu/%lu "
                     "scale=%g n_swa=%d tiled=%d qk=%s pv=%s\n",
                     n_tokens, start_pos, n_heads, n_kv_heads, head_dim, xb_stride,
-                    kv_type_k, kv_type_v, kv_row_size_k, kv_row_size_v,
-                    kv_head_stride_k, kv_head_stride_v, attn_scale, n_swa, _use_tiled,
+                    kv_type_k, kv_type_v, (unsigned long)kv_row_size_k, (unsigned long)kv_row_size_v,
+                    (unsigned long)kv_head_stride_k, (unsigned long)kv_head_stride_v,
+                    attn_scale, n_swa, _use_tiled,
                     attn_qk_label(_use_tiled, kv_type_k, head_dim),
                     /* Must mirror the selection in batch_attention_tiled(): i16
                      * is the default, any other PICOLM_ATTN_PV value means f32. */

@@ -1,6 +1,6 @@
 #include "model.h"
 #include "model_internal.h"
-#include "qprobe.h"
+#include "tools/q4probe/qprobe.h"
 #include "tensor.h"
 #include "quant.h"
 #include "steer.h"
@@ -13,15 +13,8 @@
  * unset. So the #ifdef silently replaced every hook in this file with a no-op
  * macro and ONLY model_qwen4.c (which declares them without a guard) could
  * dump anything. That is why a qprobe run on a non-Qwen4 model produced a dump
- * with no arch/n_vocab/pos and failed the comparability gate. Declare them
- * unconditionally; the runtime gate in qp_on() is the only gate needed. */
-extern void qprobe_begin(const char*, const char*, const char*, int, int);
-extern void qprobe_layer(int, const char*, const float*, int, int);
-extern void qprobe_final(const float*, int, int);
-extern void qprobe_logits(const float*, int, int);
-extern void qprobe_end(void);
-extern int  qprobe_enabled(void);
-extern int  qprobe_target_pos(void);
+ * with no arch/n_vocab/pos and failed the comparability gate. The declarations
+ * live in tools/q4probe/qprobe.h (included above). */
 static int qp_at(int pos) { return pos == qprobe_target_pos(); }
 
 /* qprobe model/prompt helpers (used by both qprobe and non-qprobe builds) */

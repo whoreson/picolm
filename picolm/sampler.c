@@ -115,13 +115,13 @@ sampling_params_t sampling_params_default(void) {
 
 int sampling_params_check(sampling_params_t *p) {
     if (!p) return -1;
-    if (!isfinite(p->temperature) || p->temperature < 0.0f) p->temperature = PICOLM_DEF_TEMPERATURE;
-    if (!isfinite(p->top_p) || p->top_p <= 0.0f)          p->top_p       = PICOLM_DEF_TOP_P;
+    if (p->temperature != p->temperature || p->temperature < 0.0f) p->temperature = PICOLM_DEF_TEMPERATURE;
+    if (p->top_p != p->top_p || p->top_p <= 0.0f)          p->top_p       = PICOLM_DEF_TOP_P;
     if (p->top_p > 1.0f)                                  p->top_p       = 1.0f;
     if (p->top_k < 0)                                     p->top_k       = 0;   /* 0 = disabled */
-    if (!isfinite(p->min_p) || p->min_p < 0.0f)           p->min_p       = 0.0f;
+    if (p->min_p != p->min_p || p->min_p < 0.0f)           p->min_p       = 0.0f;
     if (p->min_p > 1.0f)                                  p->min_p       = 1.0f;
-    if (!isfinite(p->repeat_penalty) || p->repeat_penalty < 0.0f)
+    if (p->repeat_penalty != p->repeat_penalty || p->repeat_penalty < 0.0f)
         p->repeat_penalty = PICOLM_DEF_REPEAT_PENALTY;
     if (p->repeat_last_n < 0)                             p->repeat_last_n = 0;
     return 0;
@@ -234,7 +234,7 @@ int sampler_sample(sampler_t *s, float *logits, int vocab_size) {
          * O(vocab*log k) worst. NOT k repeated full scans of the vocabulary:
          * that is O(vocab*k) = 250M+ ops at k=1024 and measured 397 ms/token. */
         int n = 0;
-        float vmin = -INFINITY;         /* sorted[n-1].prob once n == want_k */
+        float vmin = -1e38f;            /* sorted[n-1].prob once n == want_k */
         for (int j = 0; j < vocab_size; j++) {
             float v = logits[j];
             if (n == want_k && v <= vmin) continue;

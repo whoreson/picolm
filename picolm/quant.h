@@ -1,6 +1,25 @@
 #ifndef QUANT_H
 #define QUANT_H
 
+/* Compatibility for ancient C99 math functions missing from old libm.
+ * Must come before <math.h> to avoid shadowing function declarations.
+ * Only for platforms known to need them (old GCC < 4 on Linux/Tru64). */
+#if defined(__osf__) || (defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 4)
+#define PICO_COMPAT_MATH
+#endif
+
+#ifdef PICO_COMPAT_MATH
+#ifndef fmaxf
+#define fmaxf(a, b) ((a) > (b) ? (a) : (b))
+#endif
+#ifndef fminf
+#define fminf(a, b) ((a) < (b) ? (a) : (b))
+#endif
+#ifndef exp2f
+#define exp2f(x) expf((x) * 0.693147180559945f)
+#endif
+#endif
+
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>

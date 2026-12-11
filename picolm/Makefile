@@ -100,11 +100,9 @@ OPENMP_FLAGS = -fopenmp
 DARWIN_FLAGS =
 endif
 
-# tools/q4probe holds the logit/intermediate differencing harness; its qprobe.h
-# is the shared contract between engines (model_qwen4.c, qprobe_picolm.c,
-# picolm.c), so it must be on the include path for every translation unit that
-# touches the dumper -- not just the two files that name it explicitly.
-CFLAGS  ?= -O3 -g -std=c11 -D_GNU_SOURCE $(DARWIN_FLAGS) -Wall -Wextra -Wpedantic -fno-common $(OPENMP_FLAGS) -DPICOLM_SERVER -Itools/q4probe
+# tools/q4probe holds the logit/intermediate differencing harness.
+# Each source file that needs it includes "tools/q4probe/qprobe.h" explicitly.
+CFLAGS  ?= -O3 -g -std=c11 -D_GNU_SOURCE $(DARWIN_FLAGS) -Wall -Wextra -Wpedantic -fno-common $(OPENMP_FLAGS) -DPICOLM_SERVER
 LDFLAGS = -lm -lpthread $(OPENMP_FLAGS)
 
 # Windows needs ws2_32 for server mode
@@ -312,9 +310,9 @@ model_glm5.o: model_glm5.c  model.h quant.h tensor.h model_internal.h
 model_deepseek2.o: model_deepseek2.c  model.h quant.h tensor.h model_internal.h
 model_sensenova.o: model_sensenova.c  model.h quant.h tensor.h model_internal.h
 model_qwen4.o: model_qwen4.c  model.h quant.h tensor.h model_internal.h tools/q4probe/qprobe.h
-	$(CC) $(CFLAGS) -Itools/q4probe -c -o model_qwen4.o model_qwen4.c
+	$(CC) $(CFLAGS) -c -o model_qwen4.o model_qwen4.c
 qprobe_picolm.o: tools/q4probe/qprobe_picolm.c tools/q4probe/qprobe.h
-	$(CC) $(CFLAGS) -Itools/q4probe -c -o qprobe_picolm.o tools/q4probe/qprobe_picolm.c
+	$(CC) $(CFLAGS) -c -o qprobe_picolm.o tools/q4probe/qprobe_picolm.c
 model_ergo.o: model_ergo.c  model.h quant.h tensor.h model_internal.h
 model_ssm.o:    model_ssm.c  model.h quant.h tensor.h model_internal.h
 model_kv_cache.o: model_kv_cache.c  model.h quant.h tensor.h model_internal.h
@@ -375,13 +373,13 @@ iphoneos1:
 # --- OSF/1 Tru64 UNIX (DEC Alpha, GCC 3.3.6) ---
 # Scalar only. compat/ has portable snprintf + fmaf/atoll/roundf/memlk stubs.
 osf: compat/snprintf_portable.o compat/snprintf_osf1_supplement.o
-	$(MAKE) $(TARGET) CFLAGS="-O2 -g -std=c99 -D_DARWIN_C_SOURCE -D_GNU_SOURCE -Wall -mieee" LDFLAGS="-lm -lc_r -lpthread" OBJS="$(OBJS) compat/snprintf_portable.o compat/snprintf_osf1_supplement.o" OSF1_LINK=1
+	$(MAKE) $(TARGET) CFLAGS="-O2 -g -std=c99 -D_DARWIN_C_SOURCE -D_GNU_SOURCE -mieee" LDFLAGS="-lm -lc_r -lpthread" OBJS="$(OBJS) compat/snprintf_portable.o compat/snprintf_osf1_supplement.o" OSF1_LINK=1
 
 compat/snprintf_portable.o: compat/snprintf_portable_src.c compat/osf1_compat.h
-	$(CC) -O2 -g -std=c99 -D_DARWIN_C_SOURCE -D_GNU_SOURCE -Wall -DUSE_SNPRINTF -DHAVE_SNPRINTF -DPREFER_PORTABLE_SNPRINTF -c -o $@ $<
+	$(CC) -O2 -g -std=c99 -D_DARWIN_C_SOURCE -D_GNU_SOURCE -DUSE_SNPRINTF -DHAVE_SNPRINTF -DPREFER_PORTABLE_SNPRINTF -c -o $@ $<
 
 compat/snprintf_osf1_supplement.o: compat/snprintf_osf1_supplement.c compat/osf1_compat.h
-	$(CC) -O2 -g -std=c99 -D_DARWIN_C_SOURCE -D_GNU_SOURCE -Wall -c -o $@ $<
+	$(CC) -O2 -g -std=c99 -D_DARWIN_C_SOURCE -D_GNU_SOURCE -c -o $@ $<
 
 # --- Mac OS X 10.6 Snow Leopard (Core 2 Duo, GCC 4.2.1, SSE4.1) ---
 # GCC 4.2: no -march=native, no -std=c11, no -Wpedantic, no <immintrin.h>
@@ -786,6 +784,9 @@ DJGPP_RUNTIME = /data4/work/djgpp-build/djgpp-runtime
 	$(DJGPP_CC) $(DJGPP_CFLAGS) -c -o $@ $<
 
 dos_stubs.o.dos: dos_stubs.c
+	$(DJGPP_CC) $(DJGPP_CFLAGS) -c -o $@ $<
+
+qprobe_picolm.o.dos: tools/q4probe/qprobe_picolm.c tools/q4probe/qprobe.h
 	$(DJGPP_CC) $(DJGPP_CFLAGS) -c -o $@ $<
 
 dos: dos_stubs.o.dos $(DJGPP_OBJS)

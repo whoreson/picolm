@@ -23,6 +23,9 @@ static inline void *picolm_aligned_alloc(size_t align, size_t size) {
       * It's in OS/X 10.6+ I think though. I need an iPhoneOS-specific define
         here. TODO */
     return valloc((size) + (align) - 1);
+#elif defined(__osf__)
+     /* Tru64 UNIX: no posix_memalign; use valloc (page-aligned, >= 64B) */
+    return valloc((size) + (align) - 1);
 #else
     void *ptr = NULL;
     if (posix_memalign(&ptr, align, size) != 0) return NULL;

@@ -76,9 +76,10 @@ int snprintf(char *str, size_t str_m, const char *fmt, ...) {
     }
 
     /* No float formats: use portable snprintf */
-    int result = portable_vsnprintf(str, str_m, fmt, ap);
+    int result2;
+    result2 = portable_vsnprintf(str, str_m, fmt, ap);
     va_end(ap);
-    return result;
+    return result2;
 }
 
 /* atoll: convert string to long long (strtoll may not exist on OSF/1) */

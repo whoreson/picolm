@@ -7,7 +7,7 @@
 #include "gbnf.h"
 #include "qwen_tokenize.h"
 #include "picolm_server.h"
-#include "qprobe.h"
+#include "tools/q4probe/qprobe.h"
 #ifdef PICOLM_VIZ
 #include "viz.h"
 #endif
@@ -1051,7 +1051,7 @@ static void benchmark_context_scaling(const char *model_path, const char *base_p
 
         if (!logits) {
             fprintf(stderr, "FATAL: prefill returned NULL, cannot generate\n");
-            return 1;
+            return;
         }
 
         double t_prefill = get_time_ms();
@@ -2133,7 +2133,7 @@ int main(int argc, char **argv) {
     }
 
     /* Load model */
-    fprintf(stderr, "PicoLM v1.0-rc3 \"Yura Kana\"\n");
+    fprintf(stderr, "PicoLM v1.0-rc4 \"Yura Kana\"\n");
 #ifdef PICOLM_DOS
     {
         /* DOS: print DPMI memory diagnostic */
