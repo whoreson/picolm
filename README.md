@@ -19,7 +19,141 @@ https://github.com/whoreson/thelastjinja
 
 ## What's New
 
-<table><tr><td><b>v1.0-rc3</b> ("Yura Kana")</td><td align="right"><img src="yura_kana.jpg" width="80" alt="Yura Kana"></td></tr></table>
+<table><tr><td><b>v1.0-rc4</b> ("Yura Kana")</td><td align="right"><img src="yura_kana.jpg" width="80" alt="Yura Kana"></td></tr></table>
+
+Big enhancement of the GPU subsystems. For my lowly needs (SOLAR-10.7, llama-2 dense models, Qwen 3.6-27B on CUDA) I could finally switch away from braindead llama.cpp and its forks. Volta support has been contributed, and HIP also got (untested) enhancements. GBNF grammar support.
+
+New model architectures
+- DeepSeek V3 (deepseek2): full CPU forward pass with DoRA-style absorbed weights, MLA attention with KV compression, MoE with sigmoid router, token-tiled GEMM for absorb/vproj, flash-style blocked PFA prefill, split-KV decode attention, head-partitioned batched absorb/V, AVX2/AVX-512 vector expf for softmax.
+- Amazon Ergo: full support for both antirez/ds4 and llama.cpp-converted GGUFs, batched prefill, batched expert routing, grouped routed-expert dispatch.
+- Qwen4 (qwen4exp): CPU support for 35B-A3B (it's okay-ish for a 3B, but pretty much a waste of time and tokens) with batched prefill, HC mix/combine, ssm_prefill_layer integration.
+- Granite/Ministral-3: architecture support + GPU attention-scale parity (PR#15).
+- SenseNova-Loop v2: looped model. Simply wanted to see what it's all about. It's about... loops.
+
+Quantization
+- New formats: IQ1_M, IQ1_S with AVX2 GEMV and fused multi-column GEMM.
+- IQ3_S: AVX2 vec_dot, SIMD decode-once R8 GEMM (r8t/r8v), enabled by default.
+- IQ2_S: sign-expand fix, decode-once GEMM.
+- IQ2_XXS: AVX-512 VNNI multi-column dot, vectorized group decode for R8 GEMM (AVX2 gather+shuffle).
+- IQ3_XXS: AVX-512 VNNI multi-column dot (dpbusd/dpwssd), vec_dot_iq3_xxs_q8_k_cols fused multi-column, vectorized R8 group decode.
+- R4/R8 interleaved: dequantize_row_ex for interleaved types, interleaved R4/R8 MoE GEMM fixes, float fallback for matmul_q8, row-aware addressing helpers.
+- Multi-GEMM batch engine (bm): row-sliced table GEMMs for Q8_0/Q4_0/Q5_0/IQ4_NL/Q4_K, per-type runtime self-check, chunk-safety verification for every quant type, all quants chunk-safe.
+
+GPU
+- Volta (sm_70) tensor-core support: DP4A Q8_0 GEMM (V100 prefill 28 -> 156 tok/s), tensor-core Q8_0 prefill (156 -> 312 tok/s), tensor-core attention prefill (V100 2k 319 -> 954 tok/s), IQ6_K prefill (2.6 -> 790 tok/s), short-chunk optimizations (split-K matmul, HMMA for n_tokens>=2, 384-block decode splits).
+- FA3 (FlashAttention-3) prefill: tensor-core P@V, 3.9x at 16k context, TQ3/TQ4 KV support, register-resident O, row-loop unrolled. All IQ* formats added to fp16 tensor-core GEMM (IQ1_S, IQ2_XXS/XS/S/K, IQ3_XXS/S/K, IQ4_XS/NL/K, IQ6_K).
+- Decode GEMV: K-quant decode on GPUs without IMMA (warp-per-row Q4_K/Q5_K/Q6_K), Q2_K (SmolLM2 89 -> 247 tok/s), Q3_K (77 -> 220 tok/s), Q4_K (106 -> 209 tok/s), Q5_K/Q6_K, Q8_0 quantized GEMV, IQ6_K (12.9 -> 23.0 tok/s, ik_llama parity).
+- Multi-tile Q5_K/Q6_K IMMA kernels (prefill re-read weights 27x), superblock-unrolled Q5_K, register-held xd and accumulators, fp16 tensor-core GEMM for Q5_K/Q6_K/Q8_0 prefill.
+- Quantized KV (q8_0/q4_0) in Volta attention kernels, TQ3/TQ4 KV caches on GPU, FA3 supports TQ3/TQ4.
+- GCN asm dp4a emulation for gfx900/909/90c + RDNA1, native IQ GEMV for gfx906 (HIP/MI50).
+- -ngl CLI option for GPU layer offload (replaces PICOLM_NGL env var), NGL hybrid split safety.
+- for low VRAM systems, -ngl 0 option streams each layer into VRAM for fast prefill.
+- Restructured chunked SSM prefill (2 launches vs ~100), decode attention merge on one block per head, warp-per-key decode (V100 33 -> 51 tok/s).
+- GPU dispatch logging for Vulkan, kv save on GPU, host-mirror watermark in backend, also doesn't eat the same system RAM for GPU KV cache anymore...
+
+GBNF grammar constraint
+- Complete rewrite: --grammar support, caller-owned scratch (no _Thread_local), portable timing (get_time_ms), dead state fails closed, OpenMP loop variable fixes, partial UTF-8 rejection fix, 4-byte UTF-8 support. Server honours grammar constraints on HTTP endpoints.
+
+Server
+- Rolling time-based checkpoint with tail eviction protection. You'll always have the most recent 2 checkpoints for rewinding, even during generation (based on elapsed time and not amount of tokens, as it should be), without fiddling with any options.
+- Growable chat buffer (replaces unchecked strcat), KV cache mismatch debug helper, slot save/restore diagnostics, slot restore GPU KV upload for non-F16 caches.
+- cache_prompt JSON field implementation, Qwen ChatML template for /v1/chat/completions.
+
+CLI
+- --prompt-file for prompts exceeding argv limits, --tokens bypasses tokenizer (works without -p), --benchmark-live per-layer timing during generation, --prefill-ubatch N for chunked CLI prefill.
+- PICOLM_IGNORE_EOS / PICOLM_TOKPROF environment variables.
+- -khad/-vhad refused with TQ3/TQ4 cache, -ctv q4_0 warning (it's shit), TQ3/TQ4 stride fix in checkpoint loading.
+
+Sampler
+- Unified parameter struct, repeat penalties, min_p sampling, top_k=0 no longer sorts full vocabulary.
+
+Tools
+- q4probe: logit/intermediate differencing against llama.cpp.
+- cmp_engine.py: self-checking PicoLM-vs-ik logits comparison.
+- mk_deepseek2_tiny.py: tiny-model oracle generator.
+- qprobe: per-layer captures in batched prefill, GGUF arch name reporting.
+
+Bug fixes
+- HOTFIX: server never claims KV rows the forward pass never wrote (garbled tool calls fix).
+- MoE SIMD overlap bug in scaling/reduction loops (CORRECTNESS, affects Qwen 3.x-4).
+- SSM output projection reading wrong buffer (xb2_batch -> xb2_vd).
+- GLM-5 KV cache save/restore for >4GB state blobs.
+- Interleaved R4/R8 weights in matmul_q8 float fallback.
+- ds2_build_kv_b heap overflow fix, dequantize_row_ex for R4/R8.
+- GEMM_table nth clamp throttling small-batch prefill.
+- Tokenizer silent truncation at embedded NUL bytes.
+- 1-token prefill shortcut guard against partial NGL.
+- GPU: clear m->gpu.active on CPU handover, stop mid-pipeline CPU escape from half-applied state, three SSM prefill kernels running at fraction of card, FA3 __half vs raw fp16 bits, w8 kernel silent launch failure, PROF_MAX_SLOTS undercounting.
+
+## What all this is
+
+The original PicoLM was a clever proof-of-concept: mmap a GGUF, stream layers through 45MB of RAM, call it a day. Noble effort, but it was missing basically everything you need to actually use an LLM. So [I](http://gabucino.hu) went in and added hundreds of commits across quantization acceleration, model support, HTTP server, GPU backends, and cross-platform fixes.
+
+Since then, progress has been steady. The main goals are (beyond satisfying
+curiosity on what Qwen-3.6-27B can and can't do):
+
+- **First, portability.** The only good software is one that runs (and is tested) on everything from the last 50 years. PicoLM runs from 32-bit MS-DOS through Raspberry Pi, MIPS/OpenWRT, AMD ROCm (MI50 tested), Metal (if someone bothers), to RTX 4090 or DGX Spark.
+- **Second, speed.** Compete with llama.cpp in as many areas as possible, achieve "self-hosting" of Qwen-3.6-27B with comparable speed. 100% emphasis on CPU and GPU optimizations. Reaching ik_llama.cpp speeds is impossible, of course, courtesy of 40k lines of matmul engine. Work needs to be done on prefill (prompt processing). As far as token generation is concerned, it's already there, and in some cases outpaces llama.cpp.
+- **Third: model support.** Slopped and benchmaxxed 2023+ models aren't priorities, except Qwen 3.6-27B which is a first-tier model that PicoLM supports (both CPU and GPU, between Q1_0 and f16). Exceptions are made for small models like Gemma-3/4n and sorts, fitting the project profile. Fimbulvetr (SOLAR-10.7b finetune) is also tier 1, and Miqu-70B is known to work. Original Mistral Nemo is planned (needs tokenizer support), and DeepSeek V3-0325 is also on TODO, later versions not at all. Qwen MoE and SSM architecture in place, tested with Qwen 3.6-31B-A3B (which is a dumb model btw but whatever). And if someone finally leaks LaMDA...
+
+PicoLM doesn't preload weights in RAM, therefore doesn't have a hard RAM requirement like llama.cpp. This has the disadvantage of not being able to reorder tensors to col-major, but this is the niche we're in. Support for transposing tensors on-disk (breaking file compatibility) is on the table. The `--prefault` option preloads all weights for faster first reply, when enough RAM is available.
+
+In low-memory environments, to avoid weights needlessly being rotated round-robin to/from the RAM by the OS, PicoLM has a `--mem` option which does a `mlock()`/`VirtualLock()` on the most important weights (explicit MoE support too), keeping them in the RAM at all times, while only the rest is being streamed. Very measurable speed increase.
+
+Per-layer activation heatmap, viewable over the built-in VNC server, with no speed loss. Looks cool. Also can enable/disable/reorder layers with the pointer, though the Basilisk probably won't be very approving of this. Think about the future, Eckhardt! More visualizations planned, even console ANSI.
+
+## Who develops this
+
+This was someone's Claude vibeslop originally, but I started to tinker with it and it grew. Now it's Qwen vibeslop. I'm Gabucino, member of the original MPlayer team from 25 years ago (which was very closely related to ffmpeg).
+
+**What was added since the upstream baseline:**
+
+| Category | Details |
+|----------|---------|
+| **Quantization** | Q8_0, Q4_K, Q4_0, Q4_1, Q2_K, Q3_K, Q5_K, Q6_K, Q8_K, Q4_0_8_8, Q4_0_4_8, Q4_0_4_4, Q1_0, Q2_0, F16, BF16, F32 |
+| **SIMD: x86** | AVX-512/VNNI/AVX2/AVX/SSSE3/SSE (fp16x16, vec_dot, rmsnorm, RoPE, attention, all quants, SSM, sgemm) |
+| **SIMD: ARM** | NEON (RoPE, FP16 HW convert, Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/Q3_K/Q2_0/Q1_0 vec_dot, attention, SSM kernels), DotProd, i8mm (Q4_0_4_4, Q4_0_4_8, ARMv8.2+ SDOT) |
+| **GPU** | CUDA/HIP IMMA Tensor Core GEMM (m16n8k32, W16 shared-memory staged), FA2 prefill, warp-group scalar attention, Split-K decode, device-native SSM/attention/RMSNorm/RoPE, all quants Q1_0..Q8_0, Metal SSM kernels |
+| **Models** | Llama 1/2/3, GPT-2, Qwen2, Qwen3 (non-uniform head_dim), Qwen3.5/3.6 (SSM/Mamba hybrid), Gemma-3n (AltUp/Laurel) |
+| **Scale** | Tested up to 70B parameters (miqu-70b) |
+| **HTTP server** | OpenAI API (`/v1/completions`, `/v1/chat/completions`, `/v1/models`), llama.cpp-compatible (`/completion`, `/props`), `/tokenize`, `/detokenize`, `/health`, streaming, persistent model/KV cache |
+| **Threading** | Persistent thread pool (gen-counter barrier), physical core auto-detect, big.LITTLE awareness, GQA grouped attention, tiled/blocked attention for prefill, batched GEMV |
+| **Platform** | Linux (AVX-512/VNNI, ARM NEON, RISC-V), Windows 7-11 (SRWLOCK, MinGW, VirtualLock, `--mem`), Mac OS/X 10.4-10.6, MS-DOS, PPC/Altivec, Android, FreeBSD, OSF/1 Tru64, iPhoneOS |
+| **KV cache** | F16, Q8_0, Q4_0, TQ4, TQ3, Walsh-Hadamard rotation (`-khad`/`-vhad`), persistent with prefix matching |
+| **Misc** | 64KB FP16 lookup table, `--mem` mlock, `--prefault`, `--daemon`, `-pf` chat template, `--json` grammar, VNC visualization server, GGUF split-file loader, `sgemm` tiled GEMM |
+
+**What it will never have**
+
+- CMake
+- Jinja
+- CoC
+- Rust
+- JS
+- 41%
+
+---
+
+```
+                    +--------------------------------------------------+
+   What goes        |         45 MB Runtime RAM                        |
+   in RAM           |  +-----------+ +------------+ +---------------+  |
+                    |  | Buffers   | | FP16 KV    | | Tokenizer     |  |
+                    |  |  1.2 MB   | | Cache      | |   4.5 MB      |  |
+                    |  |           | |  ~40 MB    | |               |  |
+                    |  +-----------+ +------------+ +---------------+  |
+                    +--------------------------------------------------+
+
+
+                    +--------------------------------------------------+
+   What stays       |             Model on Disk                        |
+   on disk          |       (mmap - OS pages in layers                 |
+   (via mmap)       |        as needed, ~1 at a time)                  |
+                    +--------------------------------------------------+
+```
+
+## Past Releases
+
+<table><tr><td><b>v1.0-rc3</b></td></tr></table>
 
 PicoLM on standard attention models (llama 2 & Co., Mistral Nemo,
 Fimbulvetr, you know, models with soul and of consequence) is <a
@@ -109,75 +243,7 @@ Testing and tooling
 Visualization
 - Reworked the theme: position-indexed activation grid, per-request reset with relative column indexing, rewind detection after ring wrap, bucket-specific scale calibration, auto-rederive when activations drift.
 
-## What all this is
-
-The original PicoLM was a clever proof-of-concept: mmap a GGUF, stream layers through 45MB of RAM, call it a day. Noble effort, but it was missing basically everything you need to actually use an LLM. So [I](http://gabucino.hu) went in and added hundreds of commits across quantization acceleration, model support, HTTP server, GPU backends, and cross-platform fixes.
-
-Since then, progress has been steady. The main goals are (beyond satisfying
-curiosity on what Qwen-3.6-27B can and can't do):
-
-- **First, portability.** The only good software is one that runs (and is tested) on everything from the last 50 years. PicoLM runs from 32-bit MS-DOS through Raspberry Pi, MIPS/OpenWRT, AMD ROCm (MI50 tested), Metal (if someone bothers), to RTX 4090 or DGX Spark.
-- **Second, speed.** Compete with llama.cpp in as many areas as possible, achieve "self-hosting" of Qwen-3.6-27B with comparable speed. 100% emphasis on CPU and GPU optimizations. Reaching ik_llama.cpp speeds is impossible, of course, courtesy of 40k lines of matmul engine. Work needs to be done on prefill (prompt processing). As far as token generation is concerned, it's already there, and in some cases outpaces llama.cpp.
-- **Third: model support.** Slopped and benchmaxxed 2023+ models aren't priorities, except Qwen 3.6-27B which is a first-tier model that PicoLM supports (both CPU and GPU, between Q1_0 and f16). Exceptions are made for small models like Gemma-3/4n and sorts, fitting the project profile. Fimbulvetr (SOLAR-10.7b finetune) is also tier 1, and Miqu-70B is known to work. Original Mistral Nemo is planned (needs tokenizer support), and DeepSeek V3-0325 is also on TODO, later versions not at all. Qwen MoE and SSM architecture in place, tested with Qwen 3.6-31B-A3B (which is a dumb model btw but whatever). And if someone finally leaks LaMDA...
-
-PicoLM doesn't preload weights in RAM, therefore doesn't have a hard RAM requirement like llama.cpp. This has the disadvantage of not being able to reorder tensors to col-major, but this is the niche we're in. Support for transposing tensors on-disk (breaking file compatibility) is on the table. The `--prefault` option preloads all weights for faster first reply, when enough RAM is available.
-
-In low-memory environments, to avoid weights needlessly being rotated round-robin to/from the RAM by the OS, PicoLM has a `--mem` option which does a `mlock()`/`VirtualLock()` on the most important weights (explicit MoE support too), keeping them in the RAM at all times, while only the rest is being streamed. Very measurable speed increase.
-
-Per-layer activation heatmap, viewable over the built-in VNC server, with no speed loss. Looks cool. Also can enable/disable/reorder layers with the pointer, though the Basilisk probably won't be very approving of this. Think about the future, Eckhardt! More visualizations planned, even console ANSI.
-
-## Who develops this
-
-This was someone's Claude vibeslop originally, but I started to tinker with it and it grew. Now it's Qwen vibeslop. I'm Gabucino, member of the original MPlayer team from 25 years ago (which was very closely related to ffmpeg).
-
-**What was added since the upstream baseline:**
-
-| Category | Details |
-|----------|---------|
-| **Quantization** | Q8_0, Q4_K, Q4_0, Q4_1, Q2_K, Q3_K, Q5_K, Q6_K, Q8_K, Q4_0_8_8, Q4_0_4_8, Q4_0_4_4, Q1_0, Q2_0, F16, BF16, F32 |
-| **SIMD: x86** | AVX-512/VNNI/AVX2/AVX/SSSE3/SSE (fp16x16, vec_dot, rmsnorm, RoPE, attention, all quants, SSM, sgemm) |
-| **SIMD: ARM** | NEON (RoPE, FP16 HW convert, Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/Q3_K/Q2_0/Q1_0 vec_dot, attention, SSM kernels), DotProd, i8mm (Q4_0_4_4, Q4_0_4_8, ARMv8.2+ SDOT) |
-| **GPU** | CUDA/HIP IMMA Tensor Core GEMM (m16n8k32, W16 shared-memory staged), FA2 prefill, warp-group scalar attention, Split-K decode, device-native SSM/attention/RMSNorm/RoPE, all quants Q1_0..Q8_0, Metal SSM kernels |
-| **Models** | Llama 1/2/3, GPT-2, Qwen2, Qwen3 (non-uniform head_dim), Qwen3.5/3.6 (SSM/Mamba hybrid), Gemma-3n (AltUp/Laurel) |
-| **Scale** | Tested up to 70B parameters (miqu-70b) |
-| **HTTP server** | OpenAI API (`/v1/completions`, `/v1/chat/completions`, `/v1/models`), llama.cpp-compatible (`/completion`, `/props`), `/tokenize`, `/detokenize`, `/health`, streaming, persistent model/KV cache |
-| **Threading** | Persistent thread pool (gen-counter barrier), physical core auto-detect, big.LITTLE awareness, GQA grouped attention, tiled/blocked attention for prefill, batched GEMV |
-| **Platform** | Linux (AVX-512/VNNI, ARM NEON, RISC-V), Windows 7-11 (SRWLOCK, MinGW, VirtualLock, `--mem`), Mac OS/X 10.4-10.6, MS-DOS, PPC/Altivec, Android, FreeBSD, OSF/1 Tru64, iPhoneOS |
-| **KV cache** | F16, Q8_0, Q4_0, TQ4, TQ3, Walsh-Hadamard rotation (`-khad`/`-vhad`), persistent with prefix matching |
-| **Misc** | 64KB FP16 lookup table, `--mem` mlock, `--prefault`, `--daemon`, `-pf` chat template, `--json` grammar, VNC visualization server, GGUF split-file loader, `sgemm` tiled GEMM |
-
-**What it will never have**
-
-- CMake
-- Jinja
-- CoC
-- Rust
-- JS
-- 41%
-
----
-
-```
-                    +--------------------------------------------------+
-   What goes        |         45 MB Runtime RAM                        |
-   in RAM           |  +-----------+ +------------+ +---------------+  |
-                    |  | Buffers   | | FP16 KV    | | Tokenizer     |  |
-                    |  |  1.2 MB   | | Cache      | |   4.5 MB      |  |
-                    |  |           | |  ~40 MB    | |               |  |
-                    |  +-----------+ +------------+ +---------------+  |
-                    +--------------------------------------------------+
-
-
-                    +--------------------------------------------------+
-   What stays       |             Model on Disk                        |
-   on disk          |       (mmap - OS pages in layers                 |
-   (via mmap)       |        as needed, ~1 at a time)                  |
-                    +--------------------------------------------------+
-```
-
-## Past Releases
-
-<table><tr><td><b>v1.0-rc2</b> ("Yura Kana")</td><td align="right"><img src="yura_kana.jpg" width="80" alt="Yura Kana"></td></tr></table>
+<table><tr><td><b>v1.0-rc2</b></td></tr></table>
 
 - RoPE scaling: linear, YaRN, and LongRoPE methods. Pre-computed cos/sin tables modified per GGUF rope.scaling metadata (freq_scale, ext_factor, attn_factor, beta_fast/slow), enabling extended context beyond model defaults
 - Sliding window attention (SWA), model-independent with unit tests
