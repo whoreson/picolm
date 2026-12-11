@@ -53,6 +53,10 @@
 #define INFINITY (1.0f/0.0f)
 #endif
 
+#ifndef _WIN32
+#include <sys/types.h>
+#endif
+
 /* Per-phase timing for the batched prefill, enabled with
  * PICOLM_DSV41_PF_PROF=1. Accumulates across layers and prints one table at
  * the end of the outermost call. Cheap enough (a few clock_gettime calls per
@@ -615,7 +619,7 @@ static void dsv41_pf_selftest(const model_config_t *c, int nt)
         fprintf(stderr,
             "FATAL: DSV41 prefill layout mismatch: carve=%zu floats, walk=%zu "
             "(off by %+zd). dsv41_pf_floats() and dsv41_pf_bind() disagree.\n",
-            want, got, (ssize_t)got - (ssize_t)want);
+            want, got, (ptrdiff_t)got - (ptrdiff_t)want);
         abort();
     }
 }
@@ -699,7 +703,7 @@ static void dsv41_scratch_selftest(const model_config_t *c)
             "FATAL: DSV41 scratch layout mismatch: carve=%zu floats, walk=%zu "
             "(off by %+zd). dsv41_scratch_size() and dsv41_scratch_bind() "
             "disagree -- fix both, they must describe the same arena.\n",
-            want, got, (ssize_t)got - (ssize_t)want);
+            want, got, (ptrdiff_t)got - (ptrdiff_t)want);
         abort();
     }
 }
@@ -1126,7 +1130,8 @@ static void dsv41_moe_ffn(const model_t *m, const layer_weights_t *lw,
 
     /* Top-K selection */
     {
-        char vit[ne];
+        char vit[256];
+        assert(ne <= 256);
         memset(vit, 0, ne);
         for (int k = 0; k < nused; k++) {
             float b = -1e30f; int bi = -1;
@@ -2665,7 +2670,7 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
         /* cur = hc_pre(x, pre_prev), or x[stream 0] on the first layer.
          * NOTE the V4.1 lag: the ATTENTION sub-layer collapses with the
          * PREVIOUS layer's ffn pre-mix (identity copy on layer 0). */
-        PFP_T(hc_pre, ({
+        PFP_T(hc_pre, do {
             if (l == 0) {
                 for (int t = 0; t < nt; t++)
                     memcpy(A.cur + (size_t)t*D, A.x + (size_t)t*S*D, (size_t)D * sizeof(float));
@@ -2675,10 +2680,10 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
             for (int t = 0; t < nt; t++)
                 rmsnorm_weighted(A.cur + (size_t)t*D, (const float *)lw->attn_norm, D,
                                  c->rms_norm_eps);
-        }));
+        } while(0));
 
         /* --- batched projections: qr, q, kv --- */
-        PFP_T(qproj, ({
+        PFP_T(qproj, do {
             if (nt == 1) {
                 matmul(A.qr, A.cur, dlw->attn_q_a, D, ql, dlw->type_attn_q_a);
             } else {
@@ -2695,7 +2700,7 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
             }
             for (int t = 0; t < nt; t++)
                 rmsnorm_weighted(A.kv + (size_t)t*hd, dlw->attn_kv_a_norm, hd, c->rms_norm_eps);
-        }));
+        } while(0));
 
         /* tail-rope q and kv per token (absolute position drives the angle) */
         const double _trope = prof ? dsv41_pf_now() : 0.0;
@@ -2786,10 +2791,10 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
         dsv41_pf_tap("attn_out", l, A.attn, D, start_pos, nt, D);
 
         /* x = hc_post(attn_out, residual, attn post, attn comb) */
-        PFP_T(hc_post, ({
+        PFP_T(hc_post, do {
             dsv41_pf_hc_post(A.attn, A.res, A.post, A.comb, A.x, nt, S, D);
             memcpy(A.res, A.x, NT*S*D * sizeof(float));
-        }));
+        } while(0));
 
         /* ============ FFN sub-layer ============ */
         /* ffn_mix from the post-attention streams; its pre is the lag vector
@@ -2804,12 +2809,12 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
         dsv41_pf_tap("hc_ffn_pre", l, A.pre_prev, S, start_pos, nt, S);
 
         /* cur = hc_pre(x, apre) -- THIS layer's attention pre-mix (V4.1 lag) */
-        PFP_T(hc_pre, ({
+        PFP_T(hc_pre, do {
             dsv41_pf_hc_pre(A.x, A.apre, A.cur, nt, S, D);
             for (int t = 0; t < nt; t++)
                 rmsnorm_weighted(A.cur + (size_t)t*D, (const float *)lw->post_attn_norm,
                                  D, c->rms_norm_eps);
-        }));
+        } while(0));
 
         dsv41_pf_tap("ffn_norm", l, A.cur, D, start_pos, nt, D);
         if (!dsv41_noffn()) {
@@ -2819,10 +2824,10 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
         }
 
         dsv41_pf_tap("ffn_out", l, A.ffn, D, start_pos, nt, D);
-        PFP_T(hc_post, ({
+        PFP_T(hc_post, do {
             dsv41_pf_hc_post(A.ffn, A.res, A.post, A.comb, A.x, nt, S, D);
             memcpy(A.res, A.x, NT*S*D * sizeof(float));
-        }));
+        } while(0));
 
 #ifdef PICOLM_VIZ
         /* Push the whole batch's mean-reduced activations, one column per
