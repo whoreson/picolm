@@ -306,13 +306,62 @@ float *model_forward_dsv41(const model_t *m, int token, int pos, run_state_t *s,
  * this and nothing else, so the carve and the walk cannot drift apart. */
 size_t dsv41_scratch_size(const model_config_t *c);
 /* Persistent DSV4.1 caches (compressed KV rows and the compressor rings),
- * in floats. dsv41_comp_row_wide()/dsv41_comp_cap() are internal to
- * model_deepseek41.c; these two are what allocate_run_state() needs. */
-size_t dsv41_comp_floats (const model_config_t *c);
-size_t dsv41_state_floats(const model_config_t *c);
+ * in floats, plus the per-layer geometry they are derived from. Defined in
+ * model_dsv41_state.c together with the checkpoint code, because the same
+ * functions decide both what allocate_run_state() carves and what a
+ * checkpoint has to carry. */
+int    dsv41_comp_row_wide(const model_config_t *c, int il);
+int    dsv41_comp_cap     (const model_config_t *c, int il);
+size_t dsv41_comp_floats  (const model_config_t *c);
+size_t dsv41_state_floats (const model_config_t *c);
+size_t dsv41_raw_floats   (const model_config_t *c);
 size_t dsv41_engram_floats(const model_config_t *c);
 /* Bind the persistent caches at `base`; returns the floats consumed. */
 size_t dsv41_cache_bind(const model_config_t *c, run_state_t *s, float *base);
+
+/* ---- DSV4.1 recurrent (per-sequence) state ---------------------------------
+ *
+ * V4.1 is a HYBRID: every attention layer reads a sliding-window ring of raw
+ * keys PLUS the rows of a compressor that pools every `ratio` tokens. That
+ * compressor is a true recurrence, so unlike plain/MLA KV its contents are NOT
+ * positional and must be checkpointed before a rewind:
+ *
+ *   - dsv41_comp_state_kv/_score are a ring indexed by `pos % ratio`. It
+ *     accumulates one block over `ratio` forward calls and is only pooled when
+ *     the block completes, so after a rewind into the middle of a block it
+ *     still holds rows built from the tokens that were discarded -- and the
+ *     next token appended to that block pools against them.
+ *   - dsv41_kv_raw is the sliding-window key ring, indexed `pos % n_swa`. A
+ *     slot is overwritten every n_swa positions, so after any rewind it can
+ *     hold a key from a position past the rewind point -- and the window
+ *     [pos-n_swa+1, pos] reads that slot. Concretely with n_swa=128: rewind
+ *     from 200 to 7, the window is 0..7, and slot 3 holds position 195.
+ *     (10 MB for V4.1: 40 layers x 128 x 512.) It is fully positional in
+ *     VALUE but not in TIME, which is the distinction that matters here.
+ *   - dsv41_hist is the Engram n-gram ring, indexed by `pos % DSV41_HIST_LEN`
+ *     (64), i.e. SHORTER than the KV window (128): a rewind of >64 tokens
+ *     leaves discarded tokens visible to the next n-gram hash.
+ *   - dsv41_comp_csa/_hca rows are only *read* for index < (pos+1)/ratio, but
+ *     the row AT the rewind point is rebuilt from the ring, so restoring the
+ *     ring is what makes it correct. The stores themselves are deliberately
+ *     not copied: they are O(ctx * layers) (40 MB at ctx 8192) and every row
+ *     that can be observed is recomputed before it is read.
+ *
+ * /kv/ds4/ds4.c:17344 states the same requirement for the GPU engine:
+ * "The small state tensors are compressor frontiers for the next compressed
+ * row, so they must be snapshotted with the row counters whenever a checkpoint
+ * is saved or partially rewound." llama.cpp keeps a whole
+ * llama_dsv4_comp_state object per compressor (CSA, HCA and LID) for the same
+ * reason (src/llama-kv-cache-dsv4.{h,cpp}).
+ *
+ * The payload is POSITION-INDEPENDENT (the ring sizes depend only on the model
+ * geometry, not on how far the sequence has got), matching the
+ * model_recurrent_state_* contract in model.h. ~10 MB for V4.1, dominated by
+ * the raw key ring. */
+size_t dsv41_recurrent_size   (const model_t *m);
+size_t dsv41_recurrent_save   (const model_t *m, uint8_t *buf, size_t buf_size);
+size_t dsv41_recurrent_restore(model_t *m, const uint8_t *buf, size_t buf_size);
+void   dsv41_recurrent_reset  (model_t *m);
 /* Batched-prefill arena (separate from the decode scratch arena). Sized for
  * dsv41_pf_max_tokens() tokens; dsv41_pf_floats() is the only sizer. */
 int    dsv41_pf_max_tokens(void);

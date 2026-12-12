@@ -28,6 +28,7 @@ test_r8_simd
 
 # unit-test binaries built by `make test-*` (keep the .c sources)
 test_bmulti_chunk
+test_dsv41_recurrent
 test_f16
 test_single_matmul
 test_vk_matmul

@@ -324,53 +324,6 @@ typedef struct {
  * an indexer (the index K is packed into the same row, as in
  * deepseek41.cpp: [comp | ik] -> cpy_k, 40 + 128 bytes wide for V4.1).
  * ================================================================ */
-static int dsv41_comp_row_wide(const model_config_t *c, int il)
-{
-    int w = c->head_dim;
-    if (c->dsv41_topk_src[il] == il) w += c->dsv41_idx_dim;
-    return w;
-}
-
-/* Rows a layer's compressed store must hold for a given context length. */
-static int dsv41_comp_cap(const model_config_t *c, int il)
-{
-    const int ratio = c->dsv41_compress_ratios[il];
-    if (ratio <= 0) return 0;
-    int ctx = c->max_seq_len > 0 ? c->max_seq_len : 4096;
-    return ctx / ratio + 2;
-}
-
-/* Total floats for the two compressed stores. CSA and HCA are separate
- * buffers (different ratios => different capacities), and a layer only owns
- * storage if it is its own kv source. */
-size_t dsv41_comp_floats(const model_config_t *c)
-{
-    size_t total = 0;
-    for (int il = 0; il < c->n_layers; il++) {
-        if (c->dsv41_kv_src[il] != il) continue;   /* consumer: reads the source */
-        const int cap = dsv41_comp_cap(c, il);
-        if (!cap) continue;
-        total += (size_t)cap * dsv41_comp_row_wide(c, il);
-    }
-    return total;
-}
-
-/* Compressor state: one ring per kv-owning layer. */
-size_t dsv41_state_floats(const model_config_t *c)
-{
-    size_t total = 0;
-    for (int il = 0; il < c->n_layers; il++) {
-        if (c->dsv41_kv_src[il] != il) continue;
-        const int ratio = c->dsv41_compress_ratios[il];
-        if (ratio <= 0) continue;
-        const int coff  = (ratio == 4) ? 2 : 1;       /* V4 CSA = 4, V4.1 CSA = 2 */
-        const int width = coff * c->head_dim;
-        const int rows  = (ratio == 4) ? 2 * ratio : ratio;
-        total += (size_t)2 * rows * width;            /* kv + score rings */
-    }
-    return total;
-}
-
 /* Bind the persistent caches: CSA store, HCA store, then the two compressor
  * ring planes. Returns the floats consumed (must equal
  * dsv41_comp_floats() + dsv41_state_floats()). */

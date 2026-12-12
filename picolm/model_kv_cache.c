@@ -173,16 +173,27 @@ int kvcache_save_ex(const model_t *m, const char *path, int n_pos, const int *to
     /* Qwen4: the PLE conv history is appended behind the GDN state blob. */
     size_t ssm_sz = model_ssm_snapshot_size(m) + (c->is_qwen4 ? qwen4_extra_state_size(m) : 0);
     size_t glm5_sz = model_glm5_snapshot_size(m, n_pos);
-    /* Version 6: split glm5_sz into lo/hi uint32_t pair to handle models
-     * where the GLM-5 state exceeds 4 GB (e.g. GLM-5 with 193K context
-     * produces ~4.5 GB of MLA latent cache). */
-    int version = glm5_sz > 0 ? 6 : 4;
+    /* Recurrent blob for architectures that are neither SSM-shaped nor GLM-5:
+     * today that is DeepSeek-V4.1, whose compressor rings and Engram n-gram
+     * ring are a live recurrence and are NOT reconstructible from position.
+     * Without this a --cache reload continued from a compressor that belonged
+     * to a later position (see picolm.c's "KV cache: ... restored SSM
+     * checkpoint" path, which is only reachable when this size is non-zero).
+     * Small and position-independent (28 KB for V4.1), so it is written as a
+     * plain trailing blob rather than streamed per layer. */
+    size_t rec_sz = (c->has_ssm || glm5_sz > 0 || ssm_sz > 0) ? 0
+                                                             : model_recurrent_state_size(m);
+    /* Version 7: v6 plus header[15] = rec_sz. Version 6: split glm5_sz into
+     * lo/hi uint32_t pair to handle models where the GLM-5 state exceeds 4 GB
+     * (e.g. GLM-5 with 193K context produces ~4.5 GB of MLA latent cache). */
+    int version = rec_sz > 0 ? 7 : (glm5_sz > 0 ? 6 : 4);
 
-    /* Version 4: 13 uint32_t entries. Version 6 appends [13..14] = glm5
-     * state size split into lo/hi. Keep v4 at 13 words so files written
-     * for non-GLM5 models stay byte-compatible with readers that only know
-     * v4. */
-    uint32_t header[15] = {
+    /* Version 4: 13 uint32_t entries. Version 5/6 append [13..14] = glm5
+     * state size split into lo/hi. Version 7 appends [15] = the generic
+     * recurrent blob size. Keep earlier versions at their own word counts so
+     * files written for other architectures stay byte-compatible with readers
+     * that only know those versions. */
+    uint32_t header[16] = {
         KVCACHE_MAGIC | (uint32_t)version,
         (uint32_t)n_pos,
         (uint32_t)c->n_layers,
@@ -198,8 +209,9 @@ int kvcache_save_ex(const model_t *m, const char *path, int n_pos, const int *to
         (uint32_t)n_pos,
         (uint32_t)(glm5_sz & 0xFFFFFFFF),
         (uint32_t)(glm5_sz >> 32),
+        (uint32_t)rec_sz,
     };
-    size_t header_words = (version >= 5) ? 15 : 13;
+    size_t header_words = (version >= 7) ? 16 : (version >= 5) ? 15 : 13;
     memcpy(buf + buf_off, header, header_words * sizeof(uint32_t));
     buf_off += header_words * sizeof(uint32_t);
 
@@ -354,6 +366,34 @@ int kvcache_save_ex(const model_t *m, const char *path, int n_pos, const int *to
         free(glm5_buf);
     }
 
+    /* Generic recurrent blob (v7): DeepSeek-V4.1's compressor rings + Engram
+     * n-gram ring. Trailing, so a reader that does not know v7 simply never
+     * reaches it. */
+    if (rec_sz > 0) {
+        uint8_t *rbuf = (uint8_t *)malloc(rec_sz);
+        if (!rbuf) {
+            fprintf(stderr, "kvcache_save: recurrent state OOM (%lu bytes)\n",
+                    (unsigned long)rec_sz);
+            _kv_close(fd); return -1;
+        }
+        if (model_recurrent_state_save(m, rbuf, rec_sz) != rec_sz) {
+            fprintf(stderr, "kvcache_save: recurrent state short save (%lu bytes)\n",
+                    (unsigned long)rec_sz);
+            free(rbuf); _kv_close(fd); return -1;
+        }
+        const uint8_t *src = rbuf;
+        size_t sz = rec_sz;
+        while (sz > 0) {
+            size_t chunk = sz < buf_size ? sz : buf_size;
+            if (buf_off + chunk > buf_size) { if (_kv_flush(fd, buf, &buf_off)) { free(rbuf); return -1; } }
+            memcpy(buf + buf_off, src, chunk);
+            buf_off += chunk;
+            src += chunk;
+            sz -= chunk;
+        }
+        free(rbuf);
+    }
+
     if (_kv_flush(fd, buf, &buf_off)) { if (out_errno) *out_errno = _kv_errno; return -1; }
     _kv_close(fd);
     fprintf(stderr, "\nKV cache saved: %d positions to %s\n", n_pos, path);
@@ -393,7 +433,7 @@ int kvcache_load(model_t *m, const char *path, int **tokens_out) {
     size_t buf_pos = 0;
     size_t file_offset = 0;  /* tracks file offset of the start of current buffer load */
 
-    uint32_t header[15];
+    uint32_t header[16];
     int version = 4;
 
     /* Try v6/v5/v4: all start with 13 common words; v5 appends 1 word
@@ -407,9 +447,11 @@ int kvcache_load(model_t *m, const char *path, int **tokens_out) {
     buf_pos += sizeof(uint32_t) * 13;
     header[13] = 0;
     header[14] = 0;
+    header[15] = 0;
 
     if ((header[0] & 0xFFFFFFF0) != KVCACHE_MAGIC ||
-        ((header[0] & 0xF) != 4 && (header[0] & 0xF) != 5 && (header[0] & 0xF) != 6)) {
+        ((header[0] & 0xF) != 4 && (header[0] & 0xF) != 5 && (header[0] & 0xF) != 6 &&
+         (header[0] & 0xF) != 7)) {
         /* Fall back to v3 (9 entries) */
         #ifdef _WIN32
         if (_lseeki64(fd, 0, SEEK_SET) < 0) { _kv_close(fd); return 0; }
@@ -460,7 +502,7 @@ int kvcache_load(model_t *m, const char *path, int **tokens_out) {
         fprintf(stderr, "kvcache_load: invalid magic\n");
         _kv_close(fd); return 0;
     }
-    if (version == 4) version = (int)(header[0] & 0xF);   /* 4, 5, or 6 */
+    if (version == 4) version = (int)(header[0] & 0xF);   /* 4, 5, 6 or 7 */
 
     int n_pos = (int)header[1];
     int file_layers = (int)header[2];
@@ -491,6 +533,17 @@ int kvcache_load(model_t *m, const char *path, int **tokens_out) {
             glm5_sz_from_file = (size_t)header[13];
         }
         has_glm5 = 1;
+    }
+    if (version >= 7) {
+        if (_kv_ensure(fd, buf, buf_size, sizeof(uint32_t), &buf_avail, &buf_pos, &file_offset)) {
+            free(*tokens_out); *tokens_out = NULL; _kv_close(fd); return 0;
+        }
+        memcpy(&header[15], buf + buf_pos, sizeof(uint32_t));
+        buf_pos += sizeof(uint32_t);
+        /* A v7 file only carries an SSM/GLM-5 blob in a model that has one;
+         * clear the GLM-5 flag so the per-layer KDA walk is not attempted on a
+         * file that has no KDA section. */
+        has_glm5 = (glm5_sz_from_file > 0) ? 1 : 0;
     }
 
     if (file_layers != c->n_layers || file_n_kv_heads != c->n_kv_heads ||
@@ -696,10 +749,55 @@ int kvcache_load(model_t *m, const char *path, int **tokens_out) {
         }
     }
 
+    /* Generic recurrent blob (v7): DeepSeek-V4.1's compressor rings + Engram
+     * ring, written by kvcache_save_ex() behind everything else. */
+    const size_t rec_sz = (version >= 7) ? (size_t)header[15] : 0;
+    if (rec_sz > 0) {
+        const size_t expect = model_recurrent_state_size(m);
+        if (expect == 0) {
+            fprintf(stderr, "kvcache_load: file carries %lu bytes of recurrent state "
+                    "but this model has none\n", (unsigned long)rec_sz);
+            free(*tokens_out); *tokens_out = NULL; _kv_close(fd); return 0;
+        }
+        if (expect != rec_sz) {
+            fprintf(stderr, "kvcache_load: recurrent state size mismatch "
+                    "(file %lu vs expected %lu)\n",
+                    (unsigned long)rec_sz, (unsigned long)expect);
+            free(*tokens_out); *tokens_out = NULL; _kv_close(fd); return 0;
+        }
+        uint8_t *rbuf = (uint8_t *)malloc(rec_sz);
+        if (!rbuf) {
+            fprintf(stderr, "kvcache_load: recurrent state OOM (%lu bytes)\n",
+                    (unsigned long)rec_sz);
+            free(*tokens_out); *tokens_out = NULL; _kv_close(fd); return 0;
+        }
+        size_t remain = rec_sz; uint8_t *dst = rbuf;
+        while (remain > 0) {
+            size_t need = remain < buf_size ? remain : buf_size;
+            if (_kv_ensure(fd, buf, buf_size, need, &buf_avail, &buf_pos, &file_offset)) {
+                free(rbuf); free(*tokens_out); *tokens_out = NULL; _kv_close(fd); return 0;
+            }
+            size_t copy = need < remain ? need : remain;
+            memcpy(dst, buf + buf_pos, copy);
+            dst += copy; buf_pos += copy; remain -= copy;
+        }
+        size_t got = model_recurrent_state_restore(m, rbuf, rec_sz);
+        free(rbuf);
+        if (got != rec_sz) {
+            fprintf(stderr, "kvcache_load: recurrent state restore incomplete (%lu/%lu)\n",
+                    (unsigned long)got, (unsigned long)rec_sz);
+            free(*tokens_out); *tokens_out = NULL; _kv_close(fd); return 0;
+        }
+    }
+
     _kv_close(fd);
     fprintf(stderr, "\nKV cache loaded: %d positions from %s", n_pos, path);
     if (has_ssm && header[10] > 0) {
         fprintf(stderr, " + SSM state (%.1f MB)", (double)(size_t)header[10] / (1024.0 * 1024.0));
+    }
+    if (version >= 7 && header[15] > 0) {
+        fprintf(stderr, " + recurrent state (%.3f MB)",
+                (double)(size_t)header[15] / (1024.0 * 1024.0));
     }
     if (has_glm5) {
         size_t glm5_display = (version >= 6)
