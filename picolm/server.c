@@ -2344,7 +2344,7 @@ static void handle_slots_post(SOCKET sock, const char *body) {
                  * snapshot taken from the middle of the state blob.  Read the
                  * full 14 words and derive sizeof(header) from the version.
                  */
-                uint32_t header[15];
+                uint32_t header[16];
                 memset(header, 0, sizeof(header));
 #ifdef _WIN32
                 ssize_t hdr_read = (ssize_t)_read(fd, (char *)header, 13 * sizeof(uint32_t));
@@ -2373,6 +2373,20 @@ static void handle_slots_post(SOCKET sock, const char *body) {
                                 hdr_read = 15 * sizeof(uint32_t);
                             }
                         }
+                        /* v7 adds a 16th word: the generic recurrent blob size
+                         * (DeepSeek-V4.1's rings). Not reading it leaves
+                         * header[15] at 0, so the blob is left out of kv_end
+                         * and the checkpoint seek lands inside it. */
+                        if (ver >= 7) {
+#ifdef _WIN32
+                            ssize_t extra3 = (ssize_t)_read(fd, (char *)&header[15], sizeof(uint32_t));
+#else
+                            ssize_t extra3 = read(fd, &header[15], sizeof(uint32_t));
+#endif
+                            if (extra3 == (ssize_t)sizeof(uint32_t)) {
+                                hdr_read = 16 * sizeof(uint32_t);
+                            }
+                        }
                     } else {
                         header[13] = 0;
                     }
@@ -2380,8 +2394,15 @@ static void handle_slots_post(SOCKET sock, const char *body) {
                 if (hdr_read >= (ssize_t)(13 * sizeof(uint32_t))) {
                     uint32_t ver = header[0] & 0xF;
                     /* Number of header words actually present on disk.
-                     * v4: 13, v5: 14, v6: 15 */
-                    off_t hdr_bytes = (off_t)((ver >= 6 ? 15 : (ver >= 5 ? 14 : 13)) * sizeof(uint32_t));
+                     * v4: 13, v5: 14, v6: 15, v7: 16.
+                     *
+                     * This MUST track model_kv_cache.c's header_words, or every
+                     * offset below is wrong by whole words and the checkpoint
+                     * magic lands in the middle of the payload -- reported as
+                     * "No SSM checkpoint section found ... magic=<garbage>",
+                     * which reads like a corrupt file and is a reader bug. */
+                    off_t hdr_bytes = (off_t)((ver >= 7 ? 16 : (ver >= 6 ? 15 : (ver >= 5 ? 14 : 13)))
+                                              * sizeof(uint32_t));
                     int file_n_pos = (int)header[1];
                     int file_layers = (int)header[2];
                     int file_n_kv_heads = (int)header[3];
@@ -2400,15 +2421,33 @@ static void handle_slots_post(SOCKET sock, const char *body) {
                         kv_end += (off_t)file_layers;
                     }
 
-                    /* KV data: only attention layers */
+                    /* KV data. The FILE says how many layers carry a generic
+                     * GQA K/V in header[11] (kv_layer_count), so use that
+                     * rather than re-counting the bitmap: several
+                     * architectures zero their row sizes (DeepSeek-V3 MLA,
+                     * DeepSeek-V4.1 raw ring + CSA/HCA) while the generic
+                     * layer map can still be populated, and a reader that
+                     * re-derived the count from the bitmap would then skip
+                     * bytes the writer never wrote and land the checkpoint
+                     * seek in the middle of the payload. header[11] is written
+                     * by kvcache_save_ex() from s->kv_layer_count, i.e. it
+                     * describes exactly what follows, for every architecture. */
                     int n_gqa_elements = file_n_kv_heads * file_head_dim;
                     size_t pos_stride_k = kv_stride_from_type(kv_type_k, n_gqa_elements);
                     size_t pos_stride_v = kv_stride_from_type(kv_type_v, n_gqa_elements);
-                    int attn_layers;
+                    int attn_layers = file_layers;
                     if (ver >= 4) {
-                        /* Read layer bitmap to count attention layers */
+                        attn_layers = (int)header[11];
+                        if (attn_layers < 0 || attn_layers > file_layers) {
+                            fprintf(stderr, "\n[server] slot file declares %d kv layers "
+                                            "for %d layers; ignoring and using the bitmap\n",
+                                    attn_layers, file_layers);
+                            attn_layers = -1;
+                        }
+                    }
+                    if (attn_layers < 0) {
                         uint8_t *layer_map = (uint8_t *)alloca(file_layers);
-                        #ifdef _WIN32
+#ifdef _WIN32
                         _lseeki64(fd, hdr_bytes + (file_n_pos > 0 ? (off_t)file_n_pos * (off_t)sizeof(uint32_t) : 0), SEEK_SET);
 #else
                         lseek(fd, hdr_bytes + (file_n_pos > 0 ? (off_t)file_n_pos * (off_t)sizeof(uint32_t) : 0), SEEK_SET);
@@ -2419,12 +2458,8 @@ static void handle_slots_post(SOCKET sock, const char *body) {
                         read(fd, layer_map, file_layers);
 #endif
                         attn_layers = 0;
-                        for (int l = 0; l < file_layers; l++) {
+                        for (int l = 0; l < file_layers; l++)
                             if (layer_map[l]) attn_layers++;
-                        }
-                    } else {
-                        /* v2/v3: all layers are attention */
-                        attn_layers = file_layers;
                     }
                     /* Reset file position to beginning (we lseek'd for bitmap read) */
 #ifdef _WIN32
@@ -2468,6 +2503,17 @@ static void handle_slots_post(SOCKET sock, const char *body) {
                         if (glm5_sz > 0) {
                             kv_end += (off_t)glm5_sz;
                         }
+                    }
+                    /* Recurrent state blob (v7): DeepSeek-V4.1's raw key ring,
+                     * compressor rings and Engram ring. kvcache_save_ex()
+                     * streams it after the GLM-5 section and before the
+                     * checkpoint section, so leaving it out of kv_end seeks the
+                     * checkpoint reader into the middle of the blob. A V4.1
+                     * model reports has_ssm=0 and has no GLM-5 state, so
+                     * neither branch above covers it. */
+                    if (ver >= 7) {
+                        const uint32_t rec_sz = header[15];
+                        if (rec_sz > 0) kv_end += (off_t)rec_sz;
                     }
 
                     /* Sanity-check the offset we are about to seek to. If it

@@ -1224,9 +1224,20 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
     {
         int kv_ord = 0;
         for (int l = 0; l < c->n_layers; l++) {
-            if ((c->has_ssm && !m->weights.layers[l].is_attn_layer) || c->is_glm5) {
-                /* SSM-hybrid non-attention layers and GLM-5 (KDA/MLA keep
-                 * their own state, not the standard KV cache) */
+            if ((c->has_ssm && !m->weights.layers[l].is_attn_layer) || c->is_glm5 ||
+                c->is_deepseek2 || c->is_deepseek41) {
+                /* SSM-hybrid non-attention layers, GLM-5 (KDA/MLA), DeepSeek-V3
+                 * (MLA latent) and DeepSeek-V4.1 (raw ring + CSA/HCA) keep
+                 * their own state, not the standard GQA KV cache.
+                 *
+                 * the two DeepSeek arms matter for more than memory: the row
+                 * sizes below are zeroed for them (kv_row_size_k/v = 0), so if
+                 * the map still claimed these layers had a generic K/V the
+                 * writer would emit 0 bytes per position while a reader that
+                 * re-derives the stride from (n_kv_heads, head_dim, kv_type)
+                 * would skip n_heads*head_dim*2 bytes -- and every offset after
+                 * the KV section (checkpoints, slots) would be wrong. Keep the
+                 * map and the row sizes consistent. */
                 s->kv_layer_map[l] = 0;
                 s->kv_layer_ordinal[l] = -1;
             } else {
