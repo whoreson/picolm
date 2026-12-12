@@ -1258,6 +1258,8 @@ static void dsv41_moe_ffn(const model_t *m, const layer_weights_t *lw,
         pwb[e] = probs[e] + (bias ? bias[e] : 0);
     }
 
+    if (dsv41_tap("moelogit", il)) dsv41_tap_f("moelogit", il, qprobe_target_pos(), logit, ne);
+
     /* Top-K selection.
      *
      * This used a `char vit[ne]` visited array, which is a VLA (no MSVC) and
@@ -2464,6 +2466,11 @@ static void dsv41_pf_moe(const model_t *m, const layer_weights_t *lw,
             probs[e] = dsv41_sqrt_softplus(logit[e]);
             pwb[e]   = probs[e] + (bias ? bias[e] : 0.0f);
         }
+        if (qprobe_enabled() && start_pos_global + t == qprobe_target_pos() &&
+            dsv41_tap("moelogit", il)) {
+            char tn[40]; snprintf(tn, sizeof tn, "moelogit-%d", il);
+            qprobe_named(tn, logit, ne, qprobe_target_pos());
+        }
         for (int k = 0; k < AK; k++) {
             float bv = -1e30f; int bi = -1;
             for (int e = 0; e < ne; e++) {
@@ -2482,6 +2489,18 @@ static void dsv41_pf_moe(const model_t *m, const layer_weights_t *lw,
         for (int k = 0; k < AK; k++) {
             wts_all[t*AK+k] *= scale;
             count[sel_all[t*AK+k]]++;
+        }
+        if (dsv41_tap("moesel", il) || dsv41_tap("moew", il)) {
+            for (int k = 0; k < AK; k++) {
+                char tn[40];
+                snprintf(tn, sizeof tn, "moesel%d-%d", k, il);
+                float sv = (float)sel_all[t*AK+k];
+                if (qprobe_enabled() && start_pos_global + t == qprobe_target_pos()) {
+                    qprobe_named(tn, &sv, 1, qprobe_target_pos());
+                    snprintf(tn, sizeof tn, "moew%d-%d", k, il);
+                    qprobe_named(tn, &wts_all[t*AK+k], 1, qprobe_target_pos());
+                }
+            }
         }
     }
 
