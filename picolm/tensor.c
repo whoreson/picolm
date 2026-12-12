@@ -6187,11 +6187,25 @@ typedef struct {
  * the smaller block_q8_0, so the hardcoded size over-allocated by ~8x -- harmless
  * in itself, but it also meant qtype_act_format() was never consulted here and
  * those types could not participate at all. Everything that sizes or strides the
- * scratch now goes through this one function, so the two cannot drift apart. */
+ * scratch now goes through this one function, so the two cannot drift apart.
+ *
+ * It MUST mirror quant_activations_ex() term for term, including the separate
+ * per-block float delta plane that sits after the blocks in the Q8_0 layout.
+ * It did not (blocks only), and the consequence was a heap overflow rather than
+ * a crash at the point of the error: quant_activations_ex() only mallocs its
+ * own buffer when `total > scratch_size`, so with the deltas unaccounted for a
+ * job's `total` still fitted inside the sum of the rounded-up slices, took
+ * `scratch` as its buffer, and then wrote its delta plane straight over the
+ * NEXT job's blocks (and past the end of the allocation for the last job).
+ * That surfaced as `free(): invalid next size` inside this file's own
+ * realloc block, one MoE layer later -- i.e. as a mysterious abort far from
+ * the bug. Sizes here are per job; the caller rounds each up to 64 bytes. */
 static size_t bmulti_act_bytes(gguf_type_t qtype, int n_batch, int n)
 {
     switch (qtype_act_format(qtype)) {
-    case ACT_FMT_Q8_0: return (size_t)n_batch * (size_t)(n / 32)  * sizeof(block_q8_0);
+    case ACT_FMT_Q8_0:
+        /* blocks, then one float delta per 32-value block (qb.dbuf) */
+        return (size_t)n_batch * (size_t)(n / 32)  * (sizeof(block_q8_0) + sizeof(float));
     case ACT_FMT_Q8_K: return (size_t)n_batch * (size_t)(n / 256) * sizeof(block_q8_K);
     case ACT_FMT_Q8_2: return (size_t)n_batch * (size_t)(n / 32)  * sizeof(block_q8_2);
     default:           return 0;   /* F32: no table GEMM, never reaches here */
@@ -6290,8 +6304,18 @@ static void bmulti_quant_task(int j, void *p) {
     const mm_bjob_t *J = &c->jobs[j];
     const size_t sz = bmulti_act_bytes(J->qtype, J->n_batch, J->n);
     quant_buf_t qb = quant_activations_ex(J->qtype, J->x, J->n_batch, J->n, c->qbase + c->q_off[j], sz, 1);
+    /* `owned` means quant_activations_ex() did NOT fit in the slice we handed
+     * it and allocated its own buffer. That is a sizing bug in
+     * bmulti_act_bytes() -- and one that used to be silent, because the job's
+     * own total did fit while its delta plane overran the next slice. Treat it
+     * as a hard failure so the caller recomputes the layer through the proven
+     * path instead of returning corrupted activations. */
     if (!qb.qbuf || qb.owned) {      /* must have used our slice (it fits exactly) */
         if (qb.qbuf && qb.owned) free(qb.qbuf);
+        if (getenv("PICOLM_BMULTI_DBG"))
+            fprintf(stderr, "[bmulti] job %d qtype=%d fmt=%d nb=%d n=%d owned=%d -> failed\n",
+                    j, (int)J->qtype, (int)qtype_act_format(J->qtype), J->n_batch, J->n,
+                    qb.qbuf ? (int)qb.owned : -1);
         c->failed = 1;
         return;
     }
@@ -6373,13 +6397,27 @@ int tensor_matmul_batch_multi(const mm_bjob_t *jobs, int n_jobs) {
         c.t_nr  = (int *)malloc(n_tasks * sizeof(int));
         cap_tasks = (c.t_job && c.t_r0 && c.t_nr) ? n_tasks : 0;
     }
-    if (q_total > c.scratch_cap) {
+    /* qbase is 64-byte ALIGNED UP from c.scratch, so the usable window is
+     * [qbase, qbase + q_total) and qbase can be as much as 63 bytes past
+     * c.scratch. The capacity test must account for that shift.
+     *
+     * It did not: the buffer was allocated at `q_total + 64` and the growth
+     * test was a bare `q_total > scratch_cap`. That leaves only 64 - shift
+     * usable bytes of headroom, so a later call whose q_total was within 64 of
+     * the previous one skipped the realloc while its slices ended up to
+     * `shift` bytes past the end of the allocation --
+     *   q_total = 578880, shift = 48, alloc_end = scratch + 578928,
+     *   last slice ends at qbase + q_total = scratch + 578928 ... +48.
+     * Measured live: the last slice ended 48 bytes past alloc_end. That is a
+     * heap smash whose only visible symptom is `free(): invalid next size`
+     * inside this very function, one MoE layer later. */
+    if (q_total + 64 > c.scratch_cap) {
         free(c.scratch);
         c.scratch = (char *)malloc(q_total + 64);
         c.scratch_cap = c.scratch ? q_total + 64 : 0;
     }
     if (!cap_jobs || !cap_tasks || !c.scratch_cap || (size_t)n_jobs > cap_jobs || n_tasks > cap_tasks ||
-        q_total > c.scratch_cap) return 0;
+        q_total + 64 > c.scratch_cap) return 0;
 
     /* 64-byte-align the scratch base, then hand each job a 64-byte-aligned slice */
     c.qbase = (char *)(((uintptr_t)c.scratch + 63) & ~(uintptr_t)63);
@@ -6397,8 +6435,38 @@ int tensor_matmul_batch_multi(const mm_bjob_t *jobs, int n_jobs) {
         }
     }
     c.n_tasks = t;
+    /* PICOLM_BMULTI_CANARY=1: put a canary in the unused tail of every slice,
+     * so an activation-quantisation overflow is reported by the call that
+     * caused it instead of by glibc one realloc later ("free(): invalid next
+     * size"), which is how the bmulti_act_bytes() deltas bug presented. The
+     * tail is empty by construction (each slice is rounded up to 64 bytes and
+     * is written only up to act_bytes), so skipping slices with no slack keeps
+     * this from colliding with the next slice's first block. */
+    const int canary = getenv("PICOLM_BMULTI_CANARY") != NULL;
+    if (canary) {
+        for (int j = 0; j < n_jobs; j++) {
+            const size_t ab = bmulti_act_bytes(jobs[j].qtype, jobs[j].n_batch, jobs[j].n);
+            const size_t slack = ((ab + 63) & ~(size_t)63) - ab;
+            if (slack) memset(c.qbase + c.q_off[j] + ab, 0xA5, slack);
+        }
+    }
     tensor_parallel_for_dyn(n_jobs, bmulti_quant_task, &c);
     if (!c.failed) tensor_parallel_for_dyn(c.n_tasks, bmulti_gemm_task, &c);
+    if (canary && !c.failed) {
+        for (int j = 0; j < n_jobs; j++) {
+            const size_t ab = bmulti_act_bytes(jobs[j].qtype, jobs[j].n_batch, jobs[j].n);
+            const size_t slack = ((ab + 63) & ~(size_t)63) - ab;
+            const unsigned char *k = (const unsigned char *)(c.qbase + c.q_off[j] + ab);
+            for (size_t b = 0; b < slack; b++)
+                if (k[b] != 0xA5) {
+                    fprintf(stderr, "ERROR: BMULTI activation slice overrun: job %d/%d "
+                            "qtype=%d n_batch=%d n=%d d=%d wrote past %zu bytes\n",
+                            j, n_jobs, (int)jobs[j].qtype, jobs[j].n_batch,
+                            jobs[j].n, jobs[j].d, ab);
+                    abort();
+                }
+        }
+    }
 
     /* One-time per-type cross-check against matmul_batch. Runs AFTER the
      * dispatch, so it compares the real output this build produced. On failure

@@ -152,6 +152,26 @@ static void qp_hc_mean(float *dst, const float *x, int S, int D) {
     }
 }
 
+/* Number of positions the per-layer RoPE tables hold.
+ *
+ * These used to be a hard 256, and both builders stopped at `p < 256` while
+ * dsv41_rope_tail() indexed cos[pos*half + i] with no bound at all. Past
+ * position 255 that is an out-of-bounds READ of the scratch arena: the rotation
+ * silently becomes whatever floats happen to sit after the table. The model
+ * keeps generating grammatical text for a while (the corruption is a smooth
+ * rotation of a 64-dim tail and the model is very redundant) and then collapses
+ * into word salad -- the signature that made this look like a slow accumulation
+ * problem. Size the tables from the context and fill every position used.
+ *
+ * NOTE: this is invisible to the 5-token oracle gate (all positions < 256), so
+ * it can only be caught by generating well past 256 tokens. */
+static int dsv41_rope_pos_cap(const model_config_t *c)
+{
+    int cap = (int)c->max_seq_len;
+    if (cap < 256) cap = 256;
+    return cap;
+}
+
 static int dsv41_dbg(void)        {static int c=-1;if(c<0)c=getenv("PICOLM_DSV41_DBG")?1:0;return c;}
 static int dsv41_noattn(void)     {static int c=-1;if(c<0)c=getenv("PICOLM_DSV41_NOATTN")?1:0;return c;}
 static int dsv41_noffn(void)      {static int c=-1;if(c<0)c=getenv("PICOLM_DSV41_NOFFN")?1:0;return c;}
@@ -267,8 +287,8 @@ typedef struct {
     float *attn_woa;        /* [og*ol] grouped output projection             */
     float *attn_mass;       /* [nh*4] softmax mass diag [sink,raw,comp,denom] */
     float *moe;             /* MoE staging (see dsv41_moe_floats())          */
-    float *rope_cos;        /* [(rdim/2)*256]                                */
-    float *rope_sin;        /* [(rdim/2)*256]                                */
+    float *rope_cos;        /* [(rdim/2)*cap], cap from the context         */
+    float *rope_sin;        /* [(rdim/2)*cap]                               */
     float *qp;              /* [D] qprobe stream-mean buffer                 */
     float *attn_scores;     /* [nh][dsv41_scores_floats()] per-head scores   */
     float *comp_scratch;    /* compressor: kv_cur[w] sc_cur[w] pooled[hd] ik[] */
@@ -585,7 +605,7 @@ size_t dsv41_pf_floats(const model_config_t *c, int nt)
     const size_t S = (size_t)c->dsv41_hc, D = (size_t)c->n_embd;
     const size_t nh_hd = (size_t)c->n_heads * c->head_dim;
     const size_t NT = (size_t)nt;
-    const size_t rope = (size_t)(c->rope_dim / 2) * 256;
+    const size_t rope = (size_t)(c->rope_dim / 2) * dsv41_rope_pos_cap(c);
     const size_t ogd = (size_t)(c->n_heads / (c->dsv41_o_groups > 0 ? c->dsv41_o_groups : 1))
                      * c->head_dim;
     /* x + res are 2*S*D; cur + attn + ffn are THREE D-wide rows. */
@@ -612,7 +632,7 @@ static size_t dsv41_pf_bind(const model_config_t *c, float *base, int nt, dsv41_
     const size_t S = (size_t)c->dsv41_hc, D = (size_t)c->n_embd;
     const size_t nh_hd = (size_t)c->n_heads * c->head_dim;
     const size_t NT = (size_t)nt;
-    const size_t rope = (size_t)(c->rope_dim / 2) * 256;
+    const size_t rope = (size_t)(c->rope_dim / 2) * dsv41_rope_pos_cap(c);
     const size_t ogd = (size_t)(c->n_heads / (c->dsv41_o_groups > 0 ? c->dsv41_o_groups : 1))
                      * c->head_dim;
     const size_t MM = (size_t)(2 + c->dsv41_hc) * c->dsv41_hc;
@@ -672,7 +692,7 @@ static void dsv41_pf_selftest(const model_config_t *c, int nt)
 size_t dsv41_scratch_size(const model_config_t *c)
 {
     const size_t S = (size_t)c->dsv41_hc, D = (size_t)c->n_embd;
-    const size_t rope = (size_t)(c->rope_dim / 2) * 256;
+    const size_t rope = (size_t)(c->rope_dim / 2) * dsv41_rope_pos_cap(c);
     return S*D + (2 + S)*S          /* hc_mixes                    */
          + S + S + S*S              /* mix_pre/post/comb           */
          + S                        /* attn_pre (this layer)       */
@@ -705,7 +725,7 @@ size_t dsv41_scratch_size(const model_config_t *c)
 static size_t dsv41_scratch_bind(const model_config_t *c, float *base, dsv41_scratch_t *L)
 {
     const size_t S = (size_t)c->dsv41_hc, D = (size_t)c->n_embd;
-    const size_t rope = (size_t)(c->rope_dim / 2) * 256;
+    const size_t rope = (size_t)(c->rope_dim / 2) * dsv41_rope_pos_cap(c);
     float *p = base;
 
     L->hc_scratch = p; p += S*D + (2 + S)*S;
@@ -2188,7 +2208,8 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
              * produces finite, plausibly-scaled logits, so it is silent. */
             const int half = c->rope_dim / 2;
             const float theta_scale = powf(fb, -2.0f / (float)c->rope_dim);
-            for (int p = 0; p <= pos && p < 256; p++) {
+            const int pcap = dsv41_rope_pos_cap(c);
+            for (int p = 0; p <= pos && p < pcap; p++) {
                 float theta = (float)p;
                 for (int i = 0; i < half; i++) {
                     rope_cos[p*half + i] = cosf(theta);
@@ -2950,7 +2971,8 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
                                           : (float)c->rope_freq_base;
             const int half = rdim / 2;
             const float theta_scale = powf(fb, -2.0f / (float)rdim);
-            for (int p = 0; p <= pos_hi && p < 256; p++) {
+            const int pcap = dsv41_rope_pos_cap(c);
+            for (int p = 0; p <= pos_hi && p < pcap; p++) {
                 float theta = (float)p;
                 for (int i = 0; i < half; i++) {
                     A.rope_cos[p*half + i] = cosf(theta);
