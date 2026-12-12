@@ -2021,13 +2021,6 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
         const layer_weights_t *lw = &m->weights.layers[l];
         const int ratio = c->dsv41_compress_ratios[l];
 
-        /* qprobe l%d_res_in: stream mean of the hc residual, BEFORE engram
-         * and hc_mix -- matches llama.cpp's build_hc_mean capture point. */
-        if (qp_at(pos)) {
-            qp_hc_mean(qp_buf, x, S, D);
-            qprobe_layer(l, "in", qp_buf, D, pos);
-        }
-
         /* Engram runs at the TOP of its layer, before the residual is
          * snapshotted (deepseek41.cpp:846-850). The n-gram hash needs this
          * token plus its (ngram-1) predecessors, so the caller keeps a
@@ -2044,6 +2037,25 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
             dsv41_engram_apply(m, l, pos, hist, n, x, L.engram);
             dsv41_tap_f("engram_out", l, pos, x, S * D);
             dsv41_check_nan_fmt("x_after_engram", l, x, S * D);
+        }
+
+        /* qprobe l%d_res_in: stream mean of the hc residual, captured AFTER
+         * engram and BEFORE hc_mix.
+         *
+         * This is llama.cpp's capture point and the ordering matters: in
+         * deepseek41.cpp:857 t_layer_inp[il] = build_hc_mean(inpL) sits
+         * immediately after `inpL = build_engram(...)`. Capturing BEFORE engram
+         * (which this used to do, with a comment asserting the opposite) makes
+         * every engram layer's input differ by exactly the engram injection --
+         * layers 1 and 14 here -- and the error then propagates through all
+         * following layers, so the whole table reads as "the model diverges
+         * everywhere" when the model is what it is and the HARNESS is wrong.
+         * Proof: the reference disagrees with ITSELF by cosim 0.7999 between
+         * l_out-0's stream mean and l1_res_in, which is the same number the
+         * comparator reported for ref-vs-PicoLM. */
+        if (qp_at(pos)) {
+            qp_hc_mean(qp_buf, x, S, D);
+            qprobe_layer(l, "in", qp_buf, D, pos);
         }
 
         /* === Attention sub-layer === */
@@ -2876,10 +2888,35 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
             }
         }
 
-        /* qprobe: the per-layer INPUT capture goes at the TOP of the layer,
-         * exactly where the per-token path emits it (before engram and before
-         * hc_mix), otherwise l%d_res_in means "the output of layer il" and
-         * every comparison is off by one layer. */
+        /* ---- Engram / PLE ------------------------------------------------
+         *
+         * This was MISSING from the batched prefill entirely: dsv41_engram_apply()
+         * was only ever called from the per-token decode path, so layers 1 and 14
+         * contributed no engram signal to a prefilled prompt while contributing it
+         * during generation. Verified by the logits being bit-identical with and
+         * without PICOLM_DSV41_NOENGRAM during prefill.
+         *
+         * Runs at the TOP of the layer, before the residual is snapshotted, as in
+         * deepseek41.cpp:849-852. The n-gram hash needs this token plus its
+         * (ngram-1) predecessors, which the caller has already recorded in
+         * s->dsv41_hist for the whole chunk. */
+        if (c->dsv41_n_ple_layers > 0 && !dsv41_noengram() && s->dsv41_hist) {
+            const int ngram = c->dsv41_ple_ngram;
+            for (int t = 0; t < nt; t++) {
+                int hist[8];
+                int nh_ = 0;
+                hist[nh_++] = tokens[t];
+                for (int b = 1; b < ngram; b++) {
+                    const int p = start_pos + t - b;
+                    hist[nh_++] = (p >= 0) ? s->dsv41_hist[p % DSV41_HIST_LEN] : -1;
+                }
+                dsv41_engram_apply(m, l, start_pos + t, hist, nh_,
+                                   A.x + (size_t)t*S*D, A.comp);
+            }
+        }
+
+        /* qprobe: the per-layer INPUT capture, AFTER engram and before hc_mix --
+         * the same point as the per-token path and as deepseek41.cpp:857. */
         if (qprobe_enabled()) {
             const int tq = qprobe_pos - start_pos;
             if (tq >= 0 && tq < nt) {

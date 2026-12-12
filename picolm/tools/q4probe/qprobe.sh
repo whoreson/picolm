@@ -48,11 +48,25 @@ done
 # ---- build the reference tool if needed, and refuse a stale lib -------------
 LIB=$(ls "$LCPP"/build/bin/libllama.so.1.* 2>/dev/null | sort -V | tail -1)
 [ -n "$LIB" ] || { echo "error: no libllama.so under $LCPP/build/bin" >&2; exit 2; }
+# qprobe_ref.c calls ggml_* directly (ggml_nelements, ggml_backend_tensor_get for
+# the -T tap), and current linkers no longer resolve those through libllama.so's
+# own dependencies: you get "undefined reference to ggml_backend_tensor_get ...
+# DSO missing from command line". List ggml explicitly.
+#
+# This was broken, and it is why a badly wrong DeepSeek-V4.1 port went unnoticed:
+# the one-command checker could not build its oracle, so nobody ran it. Keep this
+# build line working -- it is the gate, not a convenience.
+LIB_GGML=$(ls "$LCPP"/build/bin/libggml.so 2>/dev/null | head -1)
+LIB_GGML_BASE=$(ls "$LCPP"/build/bin/libggml-base.so 2>/dev/null | head -1)
+if [ -z "$LIB_GGML" ] || [ -z "$LIB_GGML_BASE" ]; then
+    echo "error: need libggml.so and libggml-base.so under $LCPP/build/bin" >&2
+    exit 2
+fi
 if [ ! -x "$REF_BIN" ] || [ "$DIR/qprobe_ref.c" -nt "$REF_BIN" ]; then
     echo "== building qprobe_ref" >&2
     cc -O2 -o "$REF_BIN" "$DIR/qprobe_ref.c" -I"$DIR" \
-       -I"$LCPP/include" -I"$LCPP/ggml/include" "$LIB" \
-       -Wl,-rpath,"$LCPP/build/bin" -lm || exit 2
+       -I"$LCPP/include" -I"$LCPP/ggml/include" "$LIB" "$LIB_GGML" "$LIB_GGML_BASE" \
+       -Wl,-rpath,"$LCPP/build/bin" -lm -lstdc++ || exit 2
 fi
 # qwen4exp is recent; if the lib predates the model file, the oracle is wrong.
 if [ "$LCPP/src/models/qwen4exp.cpp" -nt "$LIB" ]; then
