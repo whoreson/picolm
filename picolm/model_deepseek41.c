@@ -832,12 +832,102 @@ static void rmsnorm_weighted(float *x, const float *w, int d, float eps)
 
 /* ---- mHC mixes: compute pre[S], post[S], comb[S*S] ----
  * Formula identical to GLM-5; only the caller's schedule differs. */
+/* Sinkhorn for the hc combination matrix.
+ *
+ * `comb` is the FLAT reference layout: comb[dst + S*src], which is also the
+ * layout dsv41_hc_post() reads (`comb[src*S + dst]`). Every step below is a
+ * line-by-line transcription of the reference's fused CPU kernel
+ * (ggml/src/ggml-cpu/ops.cpp: ggml_compute_forward_dsv4_hc_comb_f32, which is
+ * what llama.cpp actually runs -- cparams.fused_dsv4_hc_comb defaults to true,
+ * so the decomposed ggml graph in deepseek4.cpp is NOT the path to copy) and of
+ * ds4.c:hc_split_sinkhorn_one():
+ *
+ *   1. for each src: softmax over dst, then c = c*inv_sum + eps
+ *   2. norm_cols : for each dst, divide by (eps + sum over src)
+ *   3. (iters-1) x { norm_rows: divide by (eps + sum over dst);
+ *                    norm_cols: divide by (eps + sum over src) }
+ *
+ * Reductions seed the accumulator with eps and there is no epsilon added per
+ * element. Four things have been wrong here before and each one produced a
+ * tiny, plausible-looking error that mHC's 19 passes then amplified:
+ *   - eps added to every element as well as to the divisor (uniform shrink),
+ *   - the softmax taken over src instead of dst,
+ *   - the first normalisation applied on the wrong axis,
+ *   - the alternating loop run as (col,row) instead of (row,col) -- which looks
+ *     symmetric, is not, and is why the transposed variant below had to go.
+ * The transposed variant (indexing c[src + S*dst] with softmax over src) is
+ * numerically a different operator: the first pass and the eps placement break
+ * the symmetry. */
+static void dsv41_hc_sinkhorn(float *comb, int S, int iters, float eps)
+{
+    int dst, src, it;
+
+    for (src = 0; src < S; src++) {
+        float *c = comb + src*S;
+        float mx = c[0];
+        for (dst = 1; dst < S; dst++) if (c[dst] > mx) mx = c[dst];
+        float sm = 0.0f;
+        for (dst = 0; dst < S; dst++) { c[dst] = expf(c[dst] - mx); sm += c[dst]; }
+        const float inv = 1.0f / sm;
+        for (dst = 0; dst < S; dst++) c[dst] = c[dst] * inv + eps;
+    }
+
+    /* norm_cols: for each dst, sum over src */
+    for (dst = 0; dst < S; dst++) {
+        float sm = eps;
+        for (src = 0; src < S; src++) sm += comb[dst + src*S];
+        const float inv = 1.0f / sm;
+        for (src = 0; src < S; src++) comb[dst + src*S] *= inv;
+    }
+
+    for (it = 1; it < iters; it++) {
+        /* norm_rows: for each src, sum over dst */
+        for (src = 0; src < S; src++) {
+            float *c = comb + src*S;
+            float sm = eps;
+            for (dst = 0; dst < S; dst++) sm += c[dst];
+            const float inv = 1.0f / sm;
+            for (dst = 0; dst < S; dst++) c[dst] *= inv;
+        }
+        /* norm_cols */
+        for (dst = 0; dst < S; dst++) {
+            float sm = eps;
+            for (src = 0; src < S; src++) sm += comb[dst + src*S];
+            const float inv = 1.0f / sm;
+            for (src = 0; src < S; src++) comb[dst + src*S] *= inv;
+        }
+    }
+}
+
+/* forward */
+static void dsv41_hc_mixes_ex(const model_t *m,
+    const void *fn, gguf_type_t fn_type,
+    const float *base, const float *scale,
+    const float *x, float *out_pre, float *out_post, float *out_comb,
+    float *scratch, int il, int pos, const char *side);
+
 static void dsv41_hc_mixes(const model_t *m,
     const void *fn, gguf_type_t fn_type,
     const float *base, const float *scale,
     const float *x, /* [S][D] */
     float *out_pre, float *out_post, float *out_comb,
     float *scratch)
+{
+    dsv41_hc_mixes_ex(m, fn, fn_type, base, scale, x,
+                      out_pre, out_post, out_comb, scratch, -1, -1, "?");
+}
+
+/* Same, with the tap identity, so the raw hc_mixes matmul output can be dumped
+ * and diffed against the reference's own `hc_mixes` tap. Without this the only
+ * observable was the post-affine pre/post/comb, which conflates "the projection
+ * is wrong" (rmsnorm or matmul) with "the affine/sinkhorn is wrong" -- and the
+ * two have completely different causes. */
+static void dsv41_hc_mixes_ex(const model_t *m,
+    const void *fn, gguf_type_t fn_type,
+    const float *base, const float *scale,
+    const float *x, /* [S][D] */
+    float *out_pre, float *out_post, float *out_comb,
+    float *scratch, int il, int pos, const char *side)
 {
     const model_config_t *c = &m->config;
     const int S = c->dsv41_hc, D = c->n_embd, M = (2 + S) * S;
@@ -882,44 +972,30 @@ static void dsv41_hc_mixes(const model_t *m,
     for (int i = 0; i < S*S; i++)
         out_comb[i] = mm[2*S + i] * scale[2] + base[2*S + i];
 
-    /* Sinkhorn */
-    /* Sinkhorn, transcribed from ds4.c hc_split_sinkhorn_one():
-     *   c[dst][src] (index src + dst*S)
-     *   row softmax over src, then c = c/sum + eps
-     *   column normalisation with 1/(sum + eps)          <- eps in the DENOMINATOR
-     *   then (iters-1) alternating (col, row) passes
-     * An earlier version added eps to each element and ALSO included eps in the
-     * sum, so every normalisation step divided by eps more than it should --
-     * a small, uniform shrink of the combination matrix on every iteration. */
-    for (int dst = 0; dst < S; dst++) {
-        float *row = out_comb + dst*S;
-        float mx = row[0];
-        for (int src = 1; src < S; src++) if (row[src] > mx) mx = row[src];
-        float sm = 0;
-        for (int src = 0; src < S; src++) { row[src] = expf(row[src] - mx); sm += row[src]; }
-        const float inv = 1.0f / sm;
-        for (int src = 0; src < S; src++) row[src] = row[src] * inv + c->dsv41_hc_eps;
+    /* Taps go AFTER the affine: emitted before it they reported the previous
+     * call's out_pre/out_post/out_comb (the buffers are shared scratch), which
+     * made every mix vector look "one sub-layer ahead" and cost a long detour
+     * through the weights. mm[] is written by this call, so it is safe earlier;
+     * the derived vectors are not. */
+    if (side && side[0] != '?') {
+        char nm[48];
+        snprintf(nm, sizeof nm, "hc_scale_%s", side);
+        dsv41_tap_f(nm, il, pos, scale, 3);
+        snprintf(nm, sizeof nm, "hc_base_%s", side);
+        dsv41_tap_f(nm, il, pos, base, M);
+        snprintf(nm, sizeof nm, "hc_mm_%s", side);
+        dsv41_tap_f(nm, il, pos, mm, M);
+        snprintf(nm, sizeof nm, "hc_flat_%s", side);
+        dsv41_tap_f(nm, il, pos, flat, S * D);
+        snprintf(nm, sizeof nm, "hc_pre_%s", side);
+        dsv41_tap_f(nm, il, pos, out_pre, S);
+        snprintf(nm, sizeof nm, "hc_post_%s", side);
+        dsv41_tap_f(nm, il, pos, out_post, S);
+        snprintf(nm, sizeof nm, "hc_comb_%s", side);
+        dsv41_tap_f(nm, il, pos, out_comb, S * S);
     }
-    for (int src = 0; src < S; src++) {
-        float sm = 0.0f;
-        for (int dst = 0; dst < S; dst++) sm += out_comb[src + dst*S];
-        const float inv = 1.0f / (sm + c->dsv41_hc_eps);
-        for (int dst = 0; dst < S; dst++) out_comb[src + dst*S] *= inv;
-    }
-    for (int it = 1; it < c->dsv41_hc_iters; it++) {
-        for (int dst = 0; dst < S; dst++) {
-            float sm = 0.0f;
-            for (int src = 0; src < S; src++) sm += out_comb[src + dst*S];
-            const float inv = 1.0f / (sm + c->dsv41_hc_eps);
-            for (int src = 0; src < S; src++) out_comb[src + dst*S] *= inv;
-        }
-        for (int src = 0; src < S; src++) {
-            float sm = 0.0f;
-            for (int dst = 0; dst < S; dst++) sm += out_comb[src + dst*S];
-            const float inv = 1.0f / (sm + c->dsv41_hc_eps);
-            for (int dst = 0; dst < S; dst++) out_comb[src + dst*S] *= inv;
-        }
-    }
+
+    dsv41_hc_sinkhorn(out_comb, S, c->dsv41_hc_iters, c->dsv41_hc_eps);
 }
 
 /* cur[d] = sum_s pre[s] * x[s][d] */
@@ -2037,6 +2113,23 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
             dsv41_engram_apply(m, l, pos, hist, n, x, L.engram);
             dsv41_tap_f("engram_out", l, pos, x, S * D);
             dsv41_check_nan_fmt("x_after_engram", l, x, S * D);
+
+            /* The reference takes its residual snapshot AFTER Engram:
+             *   deepseek41.cpp:851-857
+             *     inpL = build_engram(...);
+             *     residual = inpL;              <-- HERE
+             *     attn_mix = build_hc_mixes(inpL, ...)
+             *     inpL = build_hc_post(cur, residual, attn_mix.post, attn_mix.comb)
+             * The residual used by THIS layer's attention hc_post therefore
+             * already contains the Engram injection. Refreshing it only at the
+             * end of each sub-layer (below) leaves it holding the PRE-Engram
+             * streams on engram layers, so hc_post mixes the attention output
+             * into the wrong residual: streams 0 and 1 come out ~0.9 and ~0.47
+             * correlated with the reference while streams 2 and 3 are exact
+             * (their comb weight on the changed streams is tiny). The stream
+             * MEAN is barely affected, which is why l%d_res_in read 1.00000 and
+             * hid this for a whole session. */
+            memcpy(residual, x, (size_t)S * D * sizeof(float));
         }
 
         /* qprobe l%d_res_in: stream mean of the hc residual, captured AFTER
@@ -2061,9 +2154,9 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
         /* === Attention sub-layer === */
         dsv41_check_nan_fmt("x_at_start_of_attn", l, x, S * D);
         /* 1. Compute hc_mixes for attn */
-        PDP_T(hc_mix, dsv41_hc_mixes(m, dlw->hc_attn_fn, dlw->type_hc_attn_fn,
+        PDP_T(hc_mix, dsv41_hc_mixes_ex(m, dlw->hc_attn_fn, dlw->type_hc_attn_fn,
             dlw->hc_attn_base, dlw->hc_attn_scale,
-            x, hc_mix_pre, hc_mix_post, hc_mix_comb, hc_scratch));
+            x, hc_mix_pre, hc_mix_post, hc_mix_comb, hc_scratch, l, pos, "attn"));
 
         /* Save attn_pre for FFN sub-layer (V4.1 LAG) */
         memcpy(saved_attn_pre, hc_mix_pre, S * sizeof(float));
@@ -2184,16 +2277,18 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
 
         /* 6. hc_post: x = hc_post(attn_out, residual, attn_post, attn_comb) */
         PDP_T(hcpost, ({
+            dsv41_tap_f("res_attn", l, pos, residual, S * D);
             dsv41_hc_post(attn_out, residual, hc_mix_post, hc_mix_comb, x, S, D);
             dsv41_check_nan("x_attn_post", x, S * D);
+            dsv41_tap_f("x_attn_post", l, pos, x, S * D);
             memcpy(residual, x, S * D * sizeof(float));
         }));
 
         /* === FFN sub-layer === */
         /* 1. Compute hc_mixes for FFN */
-        PDP_T(hc_mix, dsv41_hc_mixes(m, dlw->hc_ffn_fn, dlw->type_hc_ffn_fn,
+        PDP_T(hc_mix, dsv41_hc_mixes_ex(m, dlw->hc_ffn_fn, dlw->type_hc_ffn_fn,
             dlw->hc_ffn_base, dlw->hc_ffn_scale,
-            x, hc_mix_pre, hc_mix_post, hc_mix_comb, hc_scratch));
+            x, hc_mix_pre, hc_mix_post, hc_mix_comb, hc_scratch, l, pos, "ffn"));
 
         /* Save FFN pre for NEXT layer's attn */
         memcpy(pre_prev_buf, hc_mix_pre, S * sizeof(float));
@@ -2672,49 +2767,7 @@ static void dsv41_pf_hc_mixes(const model_t *m,
         for (int i = 0; i < S*S; i++)
             out_comb[i] = mm[2*S + i] * scale[2] + base[2*S + i];
 
-        /* Sinkhorn, transcribed to be IDENTICAL to dsv41_hc_mixes():
-         *   c[dst][src] stored at [src + dst*S]
-         *   row softmax over src, then c = c/sum + eps
-         *   one column pass with 1/(sum + eps)      <- eps in the DENOMINATOR
-         *   then (iters-1) alternating (col, row) passes
-         *
-         * The INDEXING matters. The decode path's column pass sums over dst for
-         * a fixed src and writes [src + dst*S]; a batched transcription with the
-         * transpose (sum over src for a fixed dst, writing [src*S + dst]) looks
-         * symmetric and is not. Getting it wrong produced a comb matrix off by
-         * ~1e-3, which surfaced as a 5% error on layer 1's residual input while
-         * layer 0's own attn/ffn outputs matched the reference to 1e-7 -- the
-         * most confusing signature possible, and the reason the prefill had to
-         * be gated to one window. */
-        for (int dst = 0; dst < S; dst++) {
-            float *row = out_comb + dst*S;
-            float mx = row[0];
-            for (int src = 1; src < S; src++) if (row[src] > mx) mx = row[src];
-            float sm = 0.0f;
-            for (int src = 0; src < S; src++) { row[src] = expf(row[src] - mx); sm += row[src]; }
-            const float inv = 1.0f / sm;
-            for (int src = 0; src < S; src++) row[src] = row[src] * inv + c->dsv41_hc_eps;
-        }
-        for (int src = 0; src < S; src++) {
-            float sm = 0.0f;
-            for (int dst = 0; dst < S; dst++) sm += out_comb[src + dst*S];
-            const float inv = 1.0f / (sm + c->dsv41_hc_eps);
-            for (int dst = 0; dst < S; dst++) out_comb[src + dst*S] *= inv;
-        }
-        for (int it = 1; it < c->dsv41_hc_iters; it++) {
-            for (int dst = 0; dst < S; dst++) {
-                float sm = 0.0f;
-                for (int src = 0; src < S; src++) sm += out_comb[src + dst*S];
-                const float inv = 1.0f / (sm + c->dsv41_hc_eps);
-                for (int src = 0; src < S; src++) out_comb[src + dst*S] *= inv;
-            }
-            for (int src = 0; src < S; src++) {
-                float sm = 0.0f;
-                for (int dst = 0; dst < S; dst++) sm += out_comb[src + dst*S];
-                const float inv = 1.0f / (sm + c->dsv41_hc_eps);
-                for (int dst = 0; dst < S; dst++) out_comb[src + dst*S] *= inv;
-            }
-        }
+        dsv41_hc_sinkhorn(out_comb, S, c->dsv41_hc_iters, c->dsv41_hc_eps);
     }
 }
 
@@ -2913,6 +2966,10 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
                 dsv41_engram_apply(m, l, start_pos + t, hist, nh_,
                                    A.x + (size_t)t*S*D, A.comp);
             }
+            /* Same as the per-token path: the reference snapshots `residual`
+             * AFTER Engram (deepseek41.cpp:851-857), so this layer's attention
+             * hc_post must mix into the post-Engram streams. */
+            memcpy(A.res, A.x, NT*S*D * sizeof(float));
         }
 
         /* qprobe: the per-layer INPUT capture, AFTER engram and before hc_mix --
