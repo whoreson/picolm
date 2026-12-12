@@ -36,7 +36,7 @@
 #include "model_internal.h"
 #include "tensor.h"
 #include "quant.h"
-#include "qprobe.h"
+#include "tools/q4probe/qprobe.h"
 #include <math.h>
 #include <string.h>
 #include <stdlib.h>
@@ -49,9 +49,17 @@
 #include "viz.h"
 #endif
 
+/* Portable substitutes, matching the convention from c3d3d57 / model_qwen4.c:
+ * old libm (Tru64 GCC 3.3, DOS, MSVC < 2013) has no isinf()/isfinite(), and
+ * <math.h> is not required to define INFINITY. */
 #ifndef INFINITY
 #define INFINITY (1.0f/0.0f)
 #endif
+#ifndef NAN
+#define NAN (0.0f/0.0f)
+#endif
+/* x != x is true only for NaN; x - x != 0 is true for NaN and +-Inf. */
+#define DSV41_ISINF(x)  (!((x) == (x)) || ((x) - (x)) != 0.0f)
 
 /* Per-phase timing for the batched prefill, enabled with
  * PICOLM_DSV41_PF_PROF=1. Accumulates across layers and prints one table at
@@ -121,6 +129,17 @@ void dsv41_dec_prof_dump(void)
     const double _t0 = dprof ? dsv41_pf_now() : 0.0; \
     expr; \
     if (dprof) g_dec_prof.acc += dsv41_pf_now() - _t0; } while (0)
+/* Bracketing form of PDP_T for a multi-statement timed region. MSVC has no GNU
+ * statement expressions, so `PDP_T(acc, ({ ... }))` does not compile there:
+ *     PDP_T_BEGIN(acc);  ...statements...  PDP_T_END(acc);
+ * BEGIN declares the timer variable, so a second region for the same
+ * accumulator in one scope needs the tagged spelling:
+ *     PDP_T_BEGIN_b(tag, acc);  ...  PDP_T_END_b(tag, acc);
+ */
+#define PDP_T_BEGIN(acc)     const double acc##_t0_ = dprof ? dsv41_pf_now() : 0.0;
+#define PDP_T_END(acc)       do { if (dprof) g_dec_prof.acc += dsv41_pf_now() - acc##_t0_; } while (0)
+#define PDP_T_BEGIN_b(tag, acc) const double tag##_##acc##_t0_ = dprof ? dsv41_pf_now() : 0.0;
+#define PDP_T_END_b(tag, acc)   do { if (dprof) g_dec_prof.acc += dsv41_pf_now() - tag##_##acc##_t0_; } while (0)
 
 /* qprobe: optional dump hook (PICOLM_QPROBE=/path). Zero cost when unset.
  * Same contract as model_qwen4.c: qprobe_layer(l,"in",...) emits the
@@ -236,7 +255,7 @@ static int dsv41_has_nan(void) {static int c=-1;if(c<0)c=getenv("PICOLM_DSV41_NA
 static void dsv41_check_nan(const char *tag, const float *v, int n) {
     if (!dsv41_has_nan()) return;
     for (int i = 0; i < n; i++) {
-        if (isnan(v[i]) || isinf(v[i])) {
+        if (DSV41_ISINF(v[i]) || isnan(v[i])) {
             fprintf(stderr, "DSV41 NaN/Inf at %s[%d] = %f\n", tag, i, v[i]);
             abort();
         }
@@ -247,7 +266,7 @@ static void dsv41_check_nan_fmt(const char *tag, int il, const float *v, int n) 
     char buf[128];
     snprintf(buf, sizeof(buf), "%s(il=%d)", tag, il);
     for (int i = 0; i < n; i++) {
-        if (isnan(v[i]) || isinf(v[i])) {
+        if (DSV41_ISINF(v[i]) || isnan(v[i])) {
             fprintf(stderr, "DSV41 NaN/Inf at %s[%d] = %f\n", buf, i, v[i]);
             abort();
         }
@@ -681,9 +700,9 @@ static void dsv41_pf_selftest(const model_config_t *c, int nt)
     const size_t got  = dsv41_pf_bind(c, (float *)0, nt, &probe);
     if (want != got) {
         fprintf(stderr,
-            "FATAL: DSV41 prefill layout mismatch: carve=%zu floats, walk=%zu "
-            "(off by %+td). dsv41_pf_floats() and dsv41_pf_bind() disagree.\n",
-            want, got, (ptrdiff_t)got - (ptrdiff_t)want);
+            "FATAL: DSV41 prefill layout mismatch: carve=%lu floats, walk=%lu "
+            "(off by %+ld). dsv41_pf_floats() and dsv41_pf_bind() disagree.\n",
+            (unsigned long)want, (unsigned long)got, (long)got - (long)want);
         abort();
     }
 }
@@ -762,22 +781,23 @@ static void dsv41_scratch_selftest(const model_config_t *c)
     done = 1;
     if (getenv("PICOLM_DSV41_LAYOUT")) {
         const size_t S = (size_t)c->dsv41_hc, D = (size_t)c->n_embd;
-        fprintf(stderr, "[dsv41 layout] S=%zu D=%zu ql=%d nh=%d hd=%d og=%d ol=%d "
-                        "ne=%d nu=%d ff=%d rdim=%d  scratch=%zu floats "
-                        "(moe=%zu, S*D=%zu)\n",
-                S, D, c->dsv41_q_lora, c->n_heads, c->head_dim, c->dsv41_o_groups,
-                c->dsv41_o_lora, c->n_expert, c->n_expert_used, c->n_ff_exp,
-                c->rope_dim, dsv41_scratch_size(c), dsv41_moe_floats(c), S*D);
+        fprintf(stderr, "[dsv41 layout] S=%lu D=%lu ql=%d nh=%d hd=%d og=%d ol=%d "
+                        "ne=%d nu=%d ff=%d rdim=%d  scratch=%lu floats "
+                        "(moe=%lu, S*D=%lu)\n",
+                (unsigned long)S, (unsigned long)D, c->dsv41_q_lora, c->n_heads, c->head_dim,
+                c->dsv41_o_groups, c->dsv41_o_lora, c->n_expert, c->n_expert_used,
+                c->n_ff_exp, c->rope_dim, (unsigned long)dsv41_scratch_size(c),
+                (unsigned long)dsv41_moe_floats(c), (unsigned long)(S*D));
     }
     dsv41_scratch_t probe;
     size_t want = dsv41_scratch_size(c);
     size_t got  = dsv41_scratch_bind(c, (float *)0, &probe);  /* pointer math only */
     if (want != got) {
         fprintf(stderr,
-            "FATAL: DSV41 scratch layout mismatch: carve=%zu floats, walk=%zu "
-            "(off by %+td). dsv41_scratch_size() and dsv41_scratch_bind() "
+            "FATAL: DSV41 scratch layout mismatch: carve=%lu floats, walk=%lu "
+            "(off by %+ld). dsv41_scratch_size() and dsv41_scratch_bind() "
             "disagree -- fix both, they must describe the same arena.\n",
-            want, got, (ptrdiff_t)got - (ptrdiff_t)want);
+            (unsigned long)want, (unsigned long)got, (long)got - (long)want);
         abort();
     }
 }
@@ -965,7 +985,7 @@ static void dsv41_hc_mixes_ex(const model_t *m,
     if (dsv41_has_nan()) {
         /* Check flat first (before matmul) */
         for (int i = 0; i < S*D; i++) {
-            if (isnan(flat[i]) || isinf(flat[i])) {
+            if (DSV41_ISINF(flat[i]) || isnan(flat[i])) {
                 fprintf(stderr, "DSV41 hc_mixes NaN: flat[%d] = %f (before matmul, fn=%p fn_type=%d)\n",
                     i, flat[i], fn, fn_type);
                 abort();
@@ -973,7 +993,7 @@ static void dsv41_hc_mixes_ex(const model_t *m,
         }
         /* Check matmul output */
         for (int i = 0; i < M; i++) {
-            if (isnan(mm[i]) || isinf(mm[i])) {
+            if (DSV41_ISINF(mm[i]) || isnan(mm[i])) {
                 fprintf(stderr, "DSV41 hc_mixes NaN: mm[%d] = %f (fn=%p fn_type=%d)\n",
                     i, mm[i], fn, fn_type);
                 abort();
@@ -1045,22 +1065,22 @@ static void dsv41_hc_post(const float *a, const float *res,
     }
     if (dsv41_has_nan()) {
         for (int i = 0; i < S; i++) {
-            if (isnan(post[i]) || isinf(post[i])) {
+            if (DSV41_ISINF(post[i]) || isnan(post[i])) {
                 fprintf(stderr, "DSV41 hc_post NaN: post[%d] = %f\n", i, post[i]); abort();
             }
         }
         for (int j = 0; j < S; j++) for (int i = 0; i < S; i++) {
-            if (isnan(comb[j*S+i]) || isinf(comb[j*S+i])) {
+            if (DSV41_ISINF(comb[j*S+i]) || isnan(comb[j*S+i])) {
                 fprintf(stderr, "DSV41 hc_post NaN: comb[%d*%d+%d] = %f\n", j, S, i, comb[j*S+i]); abort();
             }
         }
         for (int d = 0; d < D; d++) {
-            if (isnan(a[d]) || isinf(a[d])) {
+            if (DSV41_ISINF(a[d]) || isnan(a[d])) {
                 fprintf(stderr, "DSV41 hc_post NaN: a[%d] = %f\n", d, a[d]); abort();
             }
         }
         for (int j = 0; j < S; j++) for (int d = 0; d < D; d++) {
-            if (isnan(res[j*D+d]) || isinf(res[j*D+d])) {
+            if (DSV41_ISINF(res[j*D+d]) || isnan(res[j*D+d])) {
                 fprintf(stderr, "DSV41 hc_post NaN: res[%d*%d+%d] = %f\n", j, D, d, res[j*D+d]); abort();
             }
         }
@@ -2011,7 +2031,8 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
      * real pointers, so a mis-carved s->dsv41_scratch base is caught too. */
     if (L.total != dsv41_scratch_size(c)) {
         fprintf(stderr, "FATAL: DSV41 scratch bind out of range "
-                        "(walk=%zu, size=%zu)\n", L.total, dsv41_scratch_size(c));
+                        "(walk=%lu, size=%lu)\n",
+                (unsigned long)L.total, (unsigned long)dsv41_scratch_size(c));
         abort();
     }
 
@@ -2186,7 +2207,8 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
         dsv41_tap_f("hc_attn_mix", l, pos, hc_mix_pre, S);
         dsv41_tap_f("hc_attn_comb", l, pos, hc_mix_comb, S * S);
         /* 2. cur = hc_pre(x, pre_prev) or x[stream 0] for layer 0 */
-        PDP_T(hc_pre, ({
+        PDP_T_BEGIN(hc_pre);
+        {
             if (has_pre_prev) {
                 dsv41_hc_pre(x, pre_prev_buf, cur, S, D);
             } else {
@@ -2194,7 +2216,8 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
             }
             /* 3. rmsnorm(cur, attn_norm) */
             rmsnorm_weighted(cur, (const float *)lw->attn_norm, D, c->rms_norm_eps);
-        }));
+        }
+        PDP_T_END(hc_pre);
         dsv41_tap_f("attn_norm", l, pos, cur, D);
 
     /* 4. Build RoPE tables for this layer */
@@ -2299,13 +2322,15 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
         }
 
         /* 6. hc_post: x = hc_post(attn_out, residual, attn_post, attn_comb) */
-        PDP_T(hcpost, ({
+        PDP_T_BEGIN(hcpost);
+        {
             dsv41_tap_f("res_attn", l, pos, residual, S * D);
             dsv41_hc_post(attn_out, residual, hc_mix_post, hc_mix_comb, x, S, D);
             dsv41_check_nan("x_attn_post", x, S * D);
             dsv41_tap_f("x_attn_post", l, pos, x, S * D);
             memcpy(residual, x, S * D * sizeof(float));
-        }));
+        }
+        PDP_T_END(hcpost);
 
         /* === FFN sub-layer === */
         /* 1. Compute hc_mixes for FFN */
@@ -2318,11 +2343,13 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
         has_pre_prev = 1;
 
         /* 2. cur = hc_pre(x, saved_attn_pre) -- V4.1 LAG */
-        PDP_T(hc_pre, ({
+        PDP_T_BEGIN_b(p2, hc_pre);
+        {
             dsv41_hc_pre(x, saved_attn_pre, cur, S, D);
             /* 3. rmsnorm(cur, ffn_norm) */
             rmsnorm_weighted(cur, (const float *)lw->post_attn_norm, D, c->rms_norm_eps);
-        }));
+        }
+        PDP_T_END_b(p2, hc_pre);
         dsv41_tap_f("hc_ffn_cur", l, pos, cur, D);
         dsv41_tap_f("ffn_norm", l, pos, cur, D);
 
@@ -2344,11 +2371,13 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
         /* 5. hc_post */
         dsv41_check_nan("residual_before_ffn_post", residual, S * D);
         dsv41_check_nan("ffn_out_before_hc_post", ffn_out, D);
-        PDP_T(hcpost, ({
+        PDP_T_BEGIN_b(s2, hcpost);
+        {
             dsv41_hc_post(ffn_out, residual, hc_mix_post, hc_mix_comb, x, S, D);
             dsv41_check_nan("x_ffn_post", x, S * D);
             memcpy(residual, x, S * D * sizeof(float));
-        }));
+        }
+        PDP_T_END_b(s2, hcpost);
         dsv41_tap_f("x_ffn_post", l, pos, x, S * D);
         dsv41_tap_f("hc_post_mix", l, pos, hc_mix_post, S);
         dsv41_tap_f("hc_comb", l, pos, hc_mix_comb, S * S);
@@ -2888,8 +2917,8 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
     dsv41_pf_arena_t A;
     dsv41_pf_bind(c, s->dsv41_pf, nt, &A);
     if (A.total != dsv41_pf_floats(c, nt)) {
-        fprintf(stderr, "FATAL: DSV41 prefill bind out of range (walk=%zu, size=%zu)\n",
-                A.total, dsv41_pf_floats(c, nt));
+        fprintf(stderr, "FATAL: DSV41 prefill bind out of range (walk=%lu, size=%lu)\n",
+                (unsigned long)A.total, (unsigned long)dsv41_pf_floats(c, nt));
         abort();
     }
 

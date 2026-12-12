@@ -6460,9 +6460,9 @@ int tensor_matmul_batch_multi(const mm_bjob_t *jobs, int n_jobs) {
             for (size_t b = 0; b < slack; b++)
                 if (k[b] != 0xA5) {
                     fprintf(stderr, "ERROR: BMULTI activation slice overrun: job %d/%d "
-                            "qtype=%d n_batch=%d n=%d d=%d wrote past %zu bytes\n",
+                            "qtype=%d n_batch=%d n=%d d=%d wrote past %lu bytes\n",
                             j, n_jobs, (int)jobs[j].qtype, jobs[j].n_batch,
-                            jobs[j].n, jobs[j].d, ab);
+                            jobs[j].n, jobs[j].d, (unsigned long) ab);
                     abort();
                 }
         }

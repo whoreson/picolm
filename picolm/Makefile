@@ -309,7 +309,7 @@ model_gemma3n.o: model_gemma3n.c  model.h quant.h tensor.h model_internal.h
 model_glm5.o: model_glm5.c  model.h quant.h tensor.h model_internal.h
 model_deepseek2.o: model_deepseek2.c  model.h quant.h tensor.h model_internal.h
 model_deepseek41.o: model_deepseek41.c  model.h quant.h tensor.h model_internal.h tools/q4probe/qprobe.h
-	$(CC) $(CFLAGS) -Itools/q4probe -c -o model_deepseek41.o model_deepseek41.c
+	$(CC) $(CFLAGS) -c -o model_deepseek41.o model_deepseek41.c
 model_sensenova.o: model_sensenova.c  model.h quant.h tensor.h model_internal.h
 model_qwen4.o: model_qwen4.c  model.h quant.h tensor.h model_internal.h tools/q4probe/qprobe.h
 	$(CC) $(CFLAGS) -c -o model_qwen4.o model_qwen4.c
