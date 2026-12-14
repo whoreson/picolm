@@ -122,6 +122,11 @@ static void gemv_q6_0(const void *w, const void *a, int n, float *out, int nrows
     *out = vec_dot_q6_0_q8_0(w, a, n);
 }
 
+static void gemv_mxfp4(const void *w, const void *a, int n, float *out, int nrows) {
+    (void)nrows;
+    *out = vec_dot_mxfp4_q8_0(w, a, n);
+}
+
 static void gemv_iq2_k(const void *w, const void *a, int n, float *out, int nrows) {
     (void)nrows;
     *out = vec_dot_iq2_k_q8_k(w, a, n);
@@ -445,6 +450,25 @@ PICOLM_ALIGNED8 const type_info_t type_info_table[] = {
         .rows_per_block = 1,
         .fn_gemv = gemv_q6_0,
         .fn_gemm = NULL,
+        .has_qgemm_d = 0,
+        .fn_dequant_single = NULL,
+        .needs_qx = 1,
+        .use_repacked = 0,
+        .has_dual_scalar_path = 0,
+    },
+    /* MXFP4 (GGUF type 39): plain, Q8_0 activations. E8M0 byte scale + E2M1
+     * LUT nibbles, 17 bytes per 32 values. Same family as Q4_0/IQ4_NL. */
+    [GGUF_TYPE_MXFP4] = {
+        .act_fmt = ACT_FMT_Q8_0,
+        .rows_per_block = 1,
+        .fn_gemv = gemv_mxfp4,
+        /* Table GEMM: sgemm_mxfp4_q8_0_table -> picolm_sgemm_d (AVX2/F16C
+         * QGEMM tiles with an E8M0 delta loader). has_qgemm_d stays 0 so the
+         * picolm_sgemm_d fast-path gates (which assume a NEON kernel and a
+         * different delta layout) do not fire on builds without one; the
+         * GEMM_table path handles it, and on builds where picolm_sgemm_d
+         * cannot run MXFP4 the table call site is compiled out anyway. */
+        .fn_gemm = sgemm_mxfp4_q8_0_table,
         .has_qgemm_d = 0,
         .fn_dequant_single = NULL,
         .needs_qx = 1,

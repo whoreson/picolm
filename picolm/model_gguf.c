@@ -666,9 +666,9 @@ const char *gguf_type_name(uint32_t type) {
         case 34: return "q4i_0_8_8";
         case 35: return "tq1_0";
         case 36: return "tq2_0";
-        case 37: return "mxfp4";
+        case 37: return "mxfp4";  /* historical/mislabelled: real MXFP4 is 39 */
         case 38: return "q8_4";
-        case 39: return "q3_0";
+        case 39: return "mxfp4";  /* GGML_TYPE_MXFP4 (mainline & ik_llama) */
         case 40: return "nvfp4";  /* GGML_TYPE_NVFP4 (mainline, not in ik branch) */
         case 41: return "q1_0";  /* GGML_TYPE_Q1_0_G128 (Bonsai) / GGML_TYPE_Q1_0 (mainline) */
         case 42: return "q2_0";  /* GGML_TYPE_Q2_0 */
@@ -1162,6 +1162,7 @@ int model_dump_tensor(const char *path, const char *spec) {
             case GGUF_TYPE_IQ6_K: bpr = n / 256 * sizeof(block_iq6_k); break;
             case GGUF_TYPE_Q6_0: bpr = n / 32 * sizeof(block_q6_0); break;
             case GGUF_TYPE_IQ4_NL: bpr = n / 32 * sizeof(block_iq4_nl); break;
+            case GGUF_TYPE_MXFP4:  bpr = n / 32 * sizeof(block_mxfp4); break;
             case GGUF_TYPE_Q2_0: bpr = n / 128 * sizeof(block_q2_0); break;
             case GGUF_TYPE_Q1_0: bpr = n / 128 * sizeof(block_q1_0); break;
             case GGUF_TYPE_IQ3_XXS:   bpr = n / 256 * sizeof(block_iq3_xxs); break;

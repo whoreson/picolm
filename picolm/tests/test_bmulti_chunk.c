@@ -81,7 +81,7 @@ static size_t block_bytes_of(gguf_type_t t, int n)
      * for the ones we care about because it reads the real block struct). */
     switch (t) {
     case GGUF_TYPE_Q8_0: case GGUF_TYPE_Q4_0: case GGUF_TYPE_Q5_0:
-    case GGUF_TYPE_Q5_1: case GGUF_TYPE_IQ4_NL:
+    case GGUF_TYPE_Q5_1: case GGUF_TYPE_IQ4_NL: case GGUF_TYPE_MXFP4:
         return (rb % (size_t)(n / 32) == 0) ? rb / (size_t)(n / 32) : rb;
     case GGUF_TYPE_Q1_0: {  /* 128 values/block */
         return (rb % (size_t)(n / 128) == 0) ? rb / (size_t)(n / 128) : rb;
@@ -114,6 +114,12 @@ static void stomp_block_scales(uint8_t *blk, size_t bb, gguf_type_t t)
         return;
     case GGUF_TYPE_Q6_K:
         if (bb >= 210) memcpy(blk + 208, &k_scale_half, 2);
+        return;
+    case GGUF_TYPE_MXFP4:
+        /* 17-byte block: one E8M0 byte `e` at offset 0, then 16 nibble bytes.
+         * E8M0 is an exponent, not an fp16 word -- 0x2C00 would set e=0 (2^-128)
+         * and stomp a nibble. Pick e=120 -> 2^-8, a sane scale. */
+        if (bb >= 17) blk[0] = 120;
         return;
     default:
         break;
@@ -336,6 +342,7 @@ int main(void)
          * logical-row stride is not row * row_size, so the chunked call this
          * test performs cannot express them. */
         { "iq4_nl",  GGUF_TYPE_IQ4_NL  },
+        { "mxfp4",   GGUF_TYPE_MXFP4   },   /* DeepSeek-V4.1 down experiments */
         { "q8_0",    GGUF_TYPE_Q8_0    },
         { "q4_0",    GGUF_TYPE_Q4_0    },
         { NULL, 0 }

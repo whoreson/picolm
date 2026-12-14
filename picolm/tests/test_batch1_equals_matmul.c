@@ -42,12 +42,14 @@ static unsigned rnd(void) {
 static const gguf_type_t types[] = {
     GGUF_TYPE_Q8_0, GGUF_TYPE_Q4_0, GGUF_TYPE_Q4_K, GGUF_TYPE_Q6_K,
     GGUF_TYPE_IQ4_NL, GGUF_TYPE_IQ6_K, GGUF_TYPE_IQ4_XS, GGUF_TYPE_IQ2_K,
+    GGUF_TYPE_MXFP4,
 };
 static const char *type_names[] = {
     "Q8_0", "Q4_0", "Q4_K", "Q6_K", "IQ4_NL", "IQ6_K", "IQ4_XS", "IQ2_K",
+    "MXFP4",
 };
 /* Activation block sizes; the input dim must be a multiple of these. */
-static const int type_kblock[] = { 32, 32, 256, 256, 32, 256, 256, 256 };
+static const int type_kblock[] = { 32, 32, 256, 256, 32, 256, 256, 256, 32 };
 
 int main(int argc, char **argv) {
     fp16_table_init();

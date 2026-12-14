@@ -6151,6 +6151,7 @@ int tensor_matmul_batch_multi_ok(gguf_type_t qtype, int n, int d) {
     case GGUF_TYPE_Q4_0:
     case GGUF_TYPE_Q5_0:
     case GGUF_TYPE_IQ4_NL:
+    case GGUF_TYPE_MXFP4:  /* verified (make check-bmulti-chunk); DeepSeek-V4.1 experts (down) */
     case GGUF_TYPE_Q4_K:
         return 1;
     default:

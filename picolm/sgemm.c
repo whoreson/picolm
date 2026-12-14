@@ -2581,6 +2581,18 @@ static __m256i qg_iq4nl_qs(const block_iq4_nl *b) {
     return _mm256_insertf128_si256(_mm256_castsi128_si256(lo), hi, 1);
 }
 
+/* Load MXFP4 qs (LUT-based dequant via VPSHUFB on kvalues_mxfp4).
+ * Same nibble layout as Q4_0/IQ4_NL; the block's E8M0 scale is applied
+ * separately by QG_DA4_MXFP4 (see the QGEMM tile macros). */
+static __m256i qg_mxfp4_qs(const block_mxfp4 *b) {
+    const __m128i fp4lut = _mm_loadu_si128((const __m128i *)kvalues_mxfp4);
+    const __m128i mask4 = _mm_set1_epi8(15);
+    __m128i x = _mm_loadu_si128((const __m128i *)b->qs);
+    __m128i lo = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, x));
+    __m128i hi = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, _mm_srli_epi16(x, 4)));
+    return _mm256_insertf128_si256(_mm256_castsi128_si256(lo), hi, 1);
+}
+
 /* Load Q5_0 qs (nibble + 5th bit extraction) */
 static __m256i qg_q5_qs(const block_q5_0 *b) {
     __m128i x = _mm_loadu_si128((const __m128i *)b->qs);
@@ -2607,19 +2619,37 @@ static __m256i qg_q5_qs(const block_q5_0 *b) {
     return _mm256_sub_epi8(_mm256_or_si256(xs, qhbits), _mm256_set1_epi8(16));
 }
 
-/* Compute one 4(weight rows) x 2(activation rows) tile at (ii,jj).
- * Shared by the main tiled loop and both tail loops below so there is
- * exactly one place that implements the actual math -- tiling logic
- * changes can't silently diverge from it again. */
-#define QGEMM_TILE_4x2(load_qs_fn, blk_t, A, lda, B, ldb, B_d, ldb_d, C, ldc, ii, jj, k_blocks) do { \
+/* Weight-delta loaders for the AVX2 QGEMM tiles.
+ * QG_DA4: 4 weight rows' deltas as __m128 (lane r = row ii+r).
+ * QG_DA1: 1 weight row's delta as float.
+ * Default is the FP16 d field shared by Q8_0/Q4_0/Q5_0/IQ4_NL. MXFP4's block
+ * holds an E8M0 byte instead, so it overrides these (QG_DA4_MXFP4/QG_DA1_MXFP4)
+ * and the MXFP4 tiles read that. */
+#define QG_DA4(A, lda, ii, l) _mm_cvtph_ps(_mm_set_epi64x(0, qg_pack4_d( \
+    *QG_D_PTR((A)+(lda)*((ii)+0)+(l)), *QG_D_PTR((A)+(lda)*((ii)+1)+(l)), \
+    *QG_D_PTR((A)+(lda)*((ii)+2)+(l)), *QG_D_PTR((A)+(lda)*((ii)+3)+(l)))))
+#define QG_DA1(A, lda, ii, l) fp16_to_fp32(*QG_D_PTR((A)+(lda)*(ii)+(l)))
+
+/* MXFP4 variants: ``e`` is the uint8_t E8M0 scale exponent at the head of the
+ * 17-byte block. The four-row delta vector is built scalar from the four bytes
+ * (only 4 byte->float decodes per k-step, negligible next to 4x32 MACs). */
+#define QG_DA4_MXFP4(A, lda, ii, l) \
+    _mm_set_ps(picolm_e8m0_to_fp32_half((A)[(lda)*((ii)+3)+(l)].e), \
+               picolm_e8m0_to_fp32_half((A)[(lda)*((ii)+2)+(l)].e), \
+               picolm_e8m0_to_fp32_half((A)[(lda)*((ii)+1)+(l)].e), \
+               picolm_e8m0_to_fp32_half((A)[(lda)*((ii)+0)+(l)].e))
+#define QG_DA1_MXFP4(A, lda, ii, l) picolm_e8m0_to_fp32_half((A)[(lda)*(ii)+(l)].e)
+
+/* Tile-macro variants: QGEMM_TILE_* read the weight delta through QG_DA4/QG_DA1.
+ * To support a block type with a non-FP16 delta (MXFP4) these macros are
+ * instantiated through QGEMM_D_IMPL_DA/QGEMM_D4_IMPL_DA with alternate
+ * DA-loaders (QG_DA4_MXFP4/QG_DA1_MXFP4); the default QGEMM_D_IMPL /
+ * QGEMM_D4_IMPL macros keep the FP16 d-field family unchanged. */
+#define QGEMM_TILE_4x2_DA(load_qs_fn, blk_t, da4, da1, A, lda, B, ldb, B_d, ldb_d, C, ldc, ii, jj, k_blocks) do { \
     __m256 Cv[2][4];                                                            \
     for (int r=0;r<2;r++) for (int c=0;c<4;c++) Cv[r][c]=_mm256_setzero_ps();    \
     for (int64_t l = 0; l < (k_blocks); ++l) {                                  \
-        uint64_t ad = qg_pack4_d(*QG_D_PTR((A)+(lda)*((ii)+0)+l),                \
-                                 *QG_D_PTR((A)+(lda)*((ii)+1)+l),               \
-                                 *QG_D_PTR((A)+(lda)*((ii)+2)+l),               \
-                                 *QG_D_PTR((A)+(lda)*((ii)+3)+l));              \
-        __m128 da = _mm_cvtph_ps(_mm_set_epi64x(0, ad));                        \
+        __m128 da = da4(A, lda, ii, l);                                         \
         __m256i a0 = load_qs_fn((A)+(lda)*((ii)+0)+l);                          \
         __m256i a1 = load_qs_fn((A)+(lda)*((ii)+1)+l);                          \
         __m256i a2 = load_qs_fn((A)+(lda)*((ii)+2)+l);                          \
@@ -2653,17 +2683,15 @@ static __m256i qg_q5_qs(const block_q5_0 *b) {
         for (int64_t ir=0;ir<4;++ir)                                            \
             (C)[(ldc)*((jj)+jr)+((ii)+ir)]=q8_hsum_f32(Cv[jr][ir]);              \
 } while (0)
+#define QGEMM_TILE_4x2(load_qs_fn, blk_t, A, lda, B, ldb, B_d, ldb_d, C, ldc, ii, jj, k_blocks) \
+    QGEMM_TILE_4x2_DA(load_qs_fn, blk_t, QG_DA4, QG_DA1, A, lda, B, ldb, B_d, ldb_d, C, ldc, ii, jj, k_blocks)
 
 /* 4x4 tile: 4 weight rows x 4 activation rows. Matches llama.cpp gemm4xN<4>. */
-#define QGEMM_TILE_4x4(load_qs_fn, blk_t, A, lda, B, ldb, B_d, ldb_d, C, ldc, ii, jj, k_blocks) do { \
+#define QGEMM_TILE_4x4_DA(load_qs_fn, blk_t, da4, da1, A, lda, B, ldb, B_d, ldb_d, C, ldc, ii, jj, k_blocks) do { \
     __m256 Cv[4][4];                                                           \
     for (int r=0;r<4;r++) for (int c=0;c<4;c++) Cv[r][c]=_mm256_setzero_ps();   \
     for (int64_t l = 0; l < (k_blocks); ++l) {                                 \
-        uint64_t ad = qg_pack4_d(*QG_D_PTR((A)+(lda)*((ii)+0)+l),               \
-                                 *QG_D_PTR((A)+(lda)*((ii)+1)+l),              \
-                                 *QG_D_PTR((A)+(lda)*((ii)+2)+l),              \
-                                 *QG_D_PTR((A)+(lda)*((ii)+3)+l));             \
-        __m128 da = _mm_cvtph_ps(_mm_set_epi64x(0, ad));                       \
+        __m128 da = da4(A, lda, ii, l);                                         \
         __m256i a0 = load_qs_fn((A)+(lda)*((ii)+0)+l);                         \
         __m256i a1 = load_qs_fn((A)+(lda)*((ii)+1)+l);                         \
         __m256i a2 = load_qs_fn((A)+(lda)*((ii)+2)+l);                         \
@@ -2687,14 +2715,16 @@ static __m256i qg_q5_qs(const block_q5_0 *b) {
         for (int64_t ir=0;ir<4;++ir)                                              \
             (C)[(ldc)*((jj)+jr)+((ii)+ir)]=q8_hsum_f32(Cv[jr][ir]);                \
 } while (0)
+#define QGEMM_TILE_4x4(load_qs_fn, blk_t, A, lda, B, ldb, B_d, ldb_d, C, ldc, ii, jj, k_blocks) \
+    QGEMM_TILE_4x4_DA(load_qs_fn, blk_t, QG_DA4, QG_DA1, A, lda, B, ldb, B_d, ldb_d, C, ldc, ii, jj, k_blocks)
 
 /* Scalar-ish fallback for a single weight row x single activation column,
  * used only in the rare m%4 tail (kept simple and correct, not fast --
  * it runs on at most 3 rows out of m). */
-#define QGEMM_CELL_1x1(load_qs_fn, blk_t, A, lda, B, ldb, B_d, ldb_d, C, ldc, ii, jj, k_blocks) do { \
+#define QGEMM_CELL_1x1_DA(load_qs_fn, blk_t, da4, da1, A, lda, B, ldb, B_d, ldb_d, C, ldc, ii, jj, k_blocks) do { \
     __m256 acc = _mm256_setzero_ps();                                           \
     for (int64_t l = 0; l < (k_blocks); ++l) {                                  \
-        float da = fp16_to_fp32(*QG_D_PTR((A)+(lda)*(ii)+l));                    \
+        float da = da1(A, lda, ii, l);                                          \
         float db = (B_d)[(ldb_d)*(jj) + l];                                     \
         __m256i a = load_qs_fn((A)+(lda)*(ii)+l);                               \
         __m256i b = qg_q8_qs((B) + (ldb)*(jj) + l);                             \
@@ -2703,21 +2733,19 @@ static __m256i qg_q5_qs(const block_q5_0 *b) {
     }                                                                            \
     (C)[(ldc)*(jj)+(ii)] = q8_hsum_f32(acc);                                    \
 } while (0)
+#define QGEMM_CELL_1x1(load_qs_fn, blk_t, A, lda, B, ldb, B_d, ldb_d, C, ldc, ii, jj, k_blocks) \
+    QGEMM_CELL_1x1_DA(load_qs_fn, blk_t, QG_DA4, QG_DA1, A, lda, B, ldb, B_d, ldb_d, C, ldc, ii, jj, k_blocks)
 
 /* 4(weight rows) x N(activation rows, N=1..3) tail tile.
  * Vectorized over weight rows (4 at a time via CV accumulators),
  * but handles variable activation row count for the n%4 tail.
  * This is ~100x faster than QGEMM_CELL_1x1 for the n-tail case
  * because it reuses weight data across all leftover activation rows. */
-#define QGEMM_TILE_4xN(load_qs_fn, blk_t, A, lda, B, ldb, B_d, ldb_d, C, ldc, ii, jj, n_tail, k_blocks) do { \
+#define QGEMM_TILE_4xN_DA(load_qs_fn, blk_t, da4, da1, A, lda, B, ldb, B_d, ldb_d, C, ldc, ii, jj, n_tail, k_blocks) do { \
     __m256 Cv[4][4]; /* Cv[jr][ir], jr=0..n_tail-1, ir=0..3 */                \
     for (int jr=0;jr<(n_tail);jr++) for (int c=0;c<4;c++) Cv[jr][c]=_mm256_setzero_ps(); \
     for (int64_t l = 0; l < (k_blocks); ++l) {                                 \
-        uint64_t ad = qg_pack4_d(*QG_D_PTR((A)+(lda)*((ii)+0)+l),               \
-                                 *QG_D_PTR((A)+(lda)*((ii)+1)+l),              \
-                                 *QG_D_PTR((A)+(lda)*((ii)+2)+l),              \
-                                 *QG_D_PTR((A)+(lda)*((ii)+3)+l));             \
-        __m128 da = _mm_cvtph_ps(_mm_set_epi64x(0, ad));                       \
+        __m128 da = da4(A, lda, ii, l);                                         \
         __m256i a0 = load_qs_fn((A)+(lda)*((ii)+0)+l);                         \
         __m256i a1 = load_qs_fn((A)+(lda)*((ii)+1)+l);                         \
         __m256i a2 = load_qs_fn((A)+(lda)*((ii)+2)+l);                         \
@@ -2741,6 +2769,8 @@ static __m256i qg_q5_qs(const block_q5_0 *b) {
         for (int64_t ir=0;ir<4;++ir)                                              \
             (C)[(ldc)*((jj)+jr)+((ii)+ir)]=q8_hsum_f32(Cv[jr][ir]);                \
 } while (0)
+#define QGEMM_TILE_4xN(load_qs_fn, blk_t, A, lda, B, ldb, B_d, ldb_d, C, ldc, ii, jj, n_tail, k_blocks) \
+    QGEMM_TILE_4xN_DA(load_qs_fn, blk_t, QG_DA4, QG_DA1, A, lda, B, ldb, B_d, ldb_d, C, ldc, ii, jj, n_tail, k_blocks)
 
 /* mnpack-style tiling: main body is a flat grid of ytiles x xtiles 4x2
  * tiles, split evenly across [0,nth) by flat tile index -- no bloc_pos,
@@ -2749,7 +2779,7 @@ static __m256i qg_q5_qs(const block_q5_0 *b) {
  * m%4 and n%2 tails (m, n need not be multiples of 4/2) are handled by
  * ith==0 alone after the main body's barrier-free completion; they are
  * a tiny fraction of total work and not worth splitting further. */
-#define QGEMM_D_IMPL(load_qs_fn, blk_t)                                         \
+#define QGEMM_D_IMPL_DA(load_qs_fn, blk_t, da4, da1)                           \
 static void sgemm_##load_qs_fn##_d(int m, int n, int k_blocks,                   \
                                    const blk_t *A, int lda,                     \
                                    const block_q8_0 *B, int ldb,                \
@@ -2771,10 +2801,10 @@ static void sgemm_##load_qs_fn##_d(int m, int n, int k_blocks,                  
               int64_t ii = (job / xtiles_ext) * 4;  /* weight rows */           \
               int64_t xt = job % xtiles_ext;                                    \
               if (xt < xtiles) {                                                \
-                  QGEMM_TILE_4x2(load_qs_fn, blk_t, A, lda, B, ldb, B_d, ldb_d, \
+                  QGEMM_TILE_4x2_DA(load_qs_fn, blk_t, da4, da1, A, lda, B, ldb, B_d, ldb_d, \
                                  C, ldc, ii, xt * 2, k_blocks);                  \
               } else {                                                          \
-                  QGEMM_TILE_4xN(load_qs_fn, blk_t, A, lda, B, ldb, B_d, ldb_d, \
+                  QGEMM_TILE_4xN_DA(load_qs_fn, blk_t, da4, da1, A, lda, B, ldb, B_d, ldb_d, \
                                  C, ldc, ii, xtiles * 2, n_tail, k_blocks);      \
               }                                                                  \
           }                                                                      \
@@ -2784,23 +2814,27 @@ static void sgemm_##load_qs_fn##_d(int m, int n, int k_blocks,                  
         /* m-tail: leftover weight rows when m%4 != 0, all n columns. */        \
         for (int64_t ii = ytiles * 4; ii < m; ++ii) {                           \
             for (int64_t jj = 0; jj < n; ++jj) {                                \
-                QGEMM_CELL_1x1(load_qs_fn, blk_t, A, lda, B, ldb, B_d, ldb_d,    \
+                QGEMM_CELL_1x1_DA(load_qs_fn, blk_t, da4, da1, A, lda, B, ldb, B_d, ldb_d,    \
                                C, ldc, ii, jj, k_blocks);                        \
             }                                                                    \
         }                                                                        \
     }                                                                            \
 }
 
+#define QGEMM_D_IMPL(load_qs_fn, blk_t) \
+    QGEMM_D_IMPL_DA(load_qs_fn, blk_t, QG_DA4, QG_DA1)
+
 QGEMM_D_IMPL(qg_q8_qs, block_q8_0)
 QGEMM_D_IMPL(qg_q4_qs, block_q4_0)
 QGEMM_D_IMPL(qg_q5_qs, block_q5_0)
 QGEMM_D_IMPL(qg_iq4nl_qs, block_iq4_nl)
+QGEMM_D_IMPL_DA(qg_mxfp4_qs, block_mxfp4, QG_DA4_MXFP4, QG_DA1_MXFP4)
 
 /* RN=4 variant: 4x4 tiles. Uses x-major traversal (llama.cpp style):
  * iterate over xtiles (activation columns) first within each job,
  * then ytiles (weight rows). This keeps weight data in cache across
  * consecutive tiles, which is optimal when m >> n (typical prefill shape). */
-#define QGEMM_D4_IMPL(load_qs_fn, blk_t)                                       \
+#define QGEMM_D4_IMPL_DA(load_qs_fn, blk_t, da4, da1)                          \
 static void sgemm_##load_qs_fn##_d4(int m, int n, int k_blocks,                 \
                                     const blk_t *A, int lda,                    \
                                     const block_q8_0 *B, int ldb,               \
@@ -2824,10 +2858,10 @@ static void sgemm_##load_qs_fn##_d4(int m, int n, int k_blocks,                 
               int64_t ii = (job / xtiles_ext) * 4;  /* weight rows */           \
               int64_t xt = job % xtiles_ext;                                    \
               if (xt < xtiles) {                                                \
-                  QGEMM_TILE_4x4(load_qs_fn, blk_t, A, lda, B, ldb, B_d, ldb_d, \
+                  QGEMM_TILE_4x4_DA(load_qs_fn, blk_t, da4, da1, A, lda, B, ldb, B_d, ldb_d, \
                                  C, ldc, ii, xt * 4, k_blocks);                  \
               } else {                                                          \
-                  QGEMM_TILE_4xN(load_qs_fn, blk_t, A, lda, B, ldb, B_d, ldb_d, \
+                  QGEMM_TILE_4xN_DA(load_qs_fn, blk_t, da4, da1, A, lda, B, ldb, B_d, ldb_d, \
                                  C, ldc, ii, xtiles * 4, n_tail, k_blocks);      \
               }                                                                  \
           }                                                                      \
@@ -2837,17 +2871,21 @@ static void sgemm_##load_qs_fn##_d4(int m, int n, int k_blocks,                 
         /* m-tail: leftover weight rows when m%4 != 0, all n columns. */        \
         for (int64_t ii = ytiles * 4; ii < m; ++ii) {                           \
             for (int64_t jj = 0; jj < n; ++jj) {                                \
-                QGEMM_CELL_1x1(load_qs_fn, blk_t, A, lda, B, ldb, B_d, ldb_d,    \
+                QGEMM_CELL_1x1_DA(load_qs_fn, blk_t, da4, da1, A, lda, B, ldb, B_d, ldb_d,    \
                                C, ldc, ii, jj, k_blocks);                        \
             }                                                                    \
         }                                                                        \
     }                                                                            \
 }
 
+#define QGEMM_D4_IMPL(load_qs_fn, blk_t) \
+    QGEMM_D4_IMPL_DA(load_qs_fn, blk_t, QG_DA4, QG_DA1)
+
 QGEMM_D4_IMPL(qg_q8_qs, block_q8_0)
 QGEMM_D4_IMPL(qg_q4_qs, block_q4_0)
 QGEMM_D4_IMPL(qg_q5_qs, block_q5_0)
 QGEMM_D4_IMPL(qg_iq4nl_qs, block_iq4_nl)
+QGEMM_D4_IMPL_DA(qg_mxfp4_qs, block_mxfp4, QG_DA4_MXFP4, QG_DA1_MXFP4)
 
 /* ============================================================
  * Q4_K x Q8_K tiled GEMM (AVX2)
@@ -3622,6 +3660,13 @@ int picolm_sgemm_d(int m, int n, int k_blocks,
     } else if (Atype == GGUF_TYPE_IQ4_NL) {
         if (n >= 4) { sgemm_qg_iq4nl_qs_d4(m, n, k_blocks, (const block_iq4_nl*)A, lda, B, ldb, B_d, ldb_d, C, ldc, ith, nth); return 1; }
         sgemm_qg_iq4nl_qs_d(m, n, k_blocks, (const block_iq4_nl*)A, lda, B, ldb, B_d, ldb_d, C, ldc, ith, nth);
+        return 1;
+    } else if (Atype == GGUF_TYPE_MXFP4) {
+        /* MXFP4 weights (17-byte blocks, E8M0 scale byte) x Q8_0 activations.
+         * Uses the same AVX2 QGEMM tiles as Q4_0/IQ4_NL but with the E8M0
+         * delta loader (QG_DA4_MXFP4) and the kvalues_mxfp4 nibble LUT. */
+        if (n >= 4) { sgemm_qg_mxfp4_qs_d4(m, n, k_blocks, (const block_mxfp4*)A, lda, B, ldb, B_d, ldb_d, C, ldc, ith, nth); return 1; }
+        sgemm_qg_mxfp4_qs_d(m, n, k_blocks, (const block_mxfp4*)A, lda, B, ldb, B_d, ldb_d, C, ldc, ith, nth);
         return 1;
     }
 #elif defined(__ARM_NEON)

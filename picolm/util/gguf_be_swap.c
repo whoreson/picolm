@@ -14,6 +14,9 @@
  * Types handled: F16, BF16, Q8_0, Q4_0, IQ4_NL, Q4_1, Q2_0, Q1_0,
  *   Q4_0_4_4, Q4_0_8_8, Q4_K, Q5_K, Q6_K, Q3_K, Q2_K, Q5_0, Q5_1
  *
+ * MXFP4 (GGUF type 39) needs no swap: its block is a 1-byte E8M0 scale
+ * followed by 16 nibble bytes, so it is endian-independent and is skipped.
+ *
  * Compile: cc -O2 -o gguf_be_swap gguf_be_swap.c -lm
  */
 #define _GNU_SOURCE

@@ -814,6 +814,8 @@ typedef enum {
     GGUF_TYPE_Q1_0       = 41,  /* 1-bit sign + scale, 128 values/block */
     GGUF_TYPE_Q2_0       = 42,  /* 2-bit values + scale, 128 values/block */
     GGUF_TYPE_Q6_0       = 133, /* 6-bit values + FP16 scale, 32 values/block (legacy GGML) */
+    GGUF_TYPE_MXFP4      = 39,  /* MXFP4: E8M0 byte scale + 16 bytes of E2M1 nibbles (32 values/block).
+                                 * Same type id in mainline llama.cpp and ik_llama.cpp. */
     GGUF_TYPE_Q4_0_R8    = 202, /* 8-row interleaved Q4_0 (GGUF type 202, llama.cpp ik branch) */
     /* TODO(type-ids): 203 is not ik_llama's id for Q8_0_R8 -- ggml.h says
      * GGML_TYPE_Q8_0_R8 = 208 (203 is unused there). model_gguf.c papers over
@@ -877,6 +879,7 @@ static inline act_fmt_t qtype_act_format(gguf_type_t qtype) {
     case GGUF_TYPE_Q1_0:
     case GGUF_TYPE_IQ4_NL:
     case GGUF_TYPE_IQ4_NL_R4:
+    case GGUF_TYPE_MXFP4:
     case GGUF_TYPE_Q4_0_4_4:
     case GGUF_TYPE_Q4_0_4_8:
     case GGUF_TYPE_Q4_0_8_8:
@@ -1260,6 +1263,41 @@ typedef char __compiletime_assert_iq4_nl_size[(sizeof(block_iq4_nl) == sizeof(bl
 /* IQ4_NL dequantization lookup table (16 entries, int8) */
 /* Derived from llama.cpp ggml-common.h GGML_TABLE_BEGIN(int8_t, kvalues_iq4nl, 16) */
 extern const int8_t kvalues_iq4nl[16];
+
+/* MXFP4 block (GGUF type 39): 32 weights.
+ * Layout (mainline ggml-common.h block_mxfp4, ik_llama.cpp identical):
+ *   e:        E8M0 scale exponent (uint8). Scale = 2^(e-128) = e8m0_to_fp32_half(e)
+ *   qs[16]:   nibble bytes; low nibble = value j, high nibble = value j+16
+ * Values are E2M1 (FP4) doubled: kvalues_mxfp4[nibble] (0..12 and 0..-12).
+ * Dequant: val = d * kvalues_mxfp4[nibble] where d = e8m0_to_fp32_half(e).
+ * Note the scale is a byte exponent, NOT an FP16 field like Q4_0/IQ4_NL. */
+#pragma pack(push, 1)
+typedef struct PICOLM_PACKED_ATTR {
+    uint8_t e;           /* E8M0 scale */
+    uint8_t qs[16];      /* E2M1 nibbles: low = j, high = j+16 */
+} block_mxfp4;           /* 17 bytes */
+#pragma pack(pop)
+#if !defined(_MSC_VER)
+typedef char __compiletime_assert_mxfp4_size[(sizeof(block_mxfp4) == 17) ? 1 : -1] __attribute__((unused));
+#endif
+
+/* E2M1 FP4 values, doubled (matches llama.cpp kvalues_fp4 / kvalues_mxfp4) */
+extern const int8_t kvalues_mxfp4[16];
+
+/* Decode an E8M0 byte scale: 2^(e-128), returned as *0.5 (matches the doubled
+ * kvalues_mxfp4 table). e=0 -> 2^-128, e=127 -> 0.5, e=255 -> NaN (clamped
+ * here to a large value to stay finite like llama.cpp's helper). */
+static inline float picolm_e8m0_to_fp32_half(uint8_t e) {
+    uint32_t bits;
+    if (e < 2) {
+        bits = 0x00200000u << e;   /* 2^-128 (e=0), 2^-127 (e=1) */
+    } else {
+        bits = (uint32_t)(e - 1) << 23;  /* 0.5 * 2^(e-127) = 2^(e-128) */
+    }
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
 
 /* IQ4_NL_R4 block (GGUF type 220): 4-row interleaved IQ4_NL.
  * Identical layout to block_q4_0x4 (72 bytes = 4*18), but dequant uses
@@ -1743,6 +1781,7 @@ void dequantize_row_q4_0_8_8_single(const block_q4_0x8 *x, float *dst, int n, in
  * declaration -- which silently truncates float results. */
 void dequantize_row_q5_0(const void *src, float *dst, int n);
 void dequantize_row_iq4_nl(const void *src, float *dst, int n);
+void dequantize_row_mxfp4(const void *src, float *dst, int n);
 void dequantize_row_f16(const void *src, float *dst, int n);
 void dequantize_row_f32(const void *src, float *dst, int n);
 
@@ -1835,6 +1874,10 @@ float vec_dot_q4_1_q8_0(const void *src_q4, const void *src_q8, int n);
 float vec_dot_iq4_nl_q8_0(const void *src_iq4, const void *src_q8, int n);
 /* IQ4_NL * F32 dot product: fused dequant + dot (scalar fallback) */
 float vec_dot_iq4_nl_f32(const void *src_iq4, const float *x, int n);
+/* MXFP4 * Q8_0 dot product (AVX512/AVX2/AVX/NEON/scalar) */
+float vec_dot_mxfp4_q8_0(const void *src_mxfp4, const void *src_q8, int n);
+/* MXFP4 * F32 dot product: fused dequant + dot (scalar fallback) */
+float vec_dot_mxfp4_f32(const void *src_mxfp4, const float *x, int n);
 /* IQ4_XS dequantize: convert IQ4_XS bytes to float32 */
 void dequantize_row_iq4_xs(const void *src, float *dst, int n);
 /* IQ4_XS x Q8_K SIMD GEMV kernels (sgemm_iq4_xs.c) */

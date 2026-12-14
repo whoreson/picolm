@@ -16,6 +16,14 @@ const int8_t kvalues_iq4nl[16] = {
       1,   13,   25,  38,  53,  69,  89, 113,
 };
 
+/* MXFP4 E2M1 values, doubled (llama.cpp kvalues_fp4 / ik_llama kvalues_mxfp4).
+ * Entry n corresponds to nibble n: bit3 = sign, bits2..1 = exponent, bit0 = mant.
+ * The doubled values combine with picolm_e8m0_to_fp32_half() (which is 0.5*2^(e-127))
+ * so that d * nibble_v equals the true E2M1 float. */
+const int8_t kvalues_mxfp4[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+};
+
 /* ================================================================
  * IQ2_K non-linear values table (8 entries, int8)
  * Derived from llama.cpp ggml-common.h GGML_TABLE_BEGIN(int8_t, iq2nl_values, 8)
@@ -683,6 +691,25 @@ void dequantize_row_iq4_nl(const void *src, float *dst, int n) {
     }
 }
 
+/* Dequantize MXFP4 (GGUF type 39): val = e8m0_to_fp32_half(e) * kvalues_mxfp4[nibble]
+ * Same nibble layout as Q4_0/IQ4_NL (low = j, high = j+16), but the block
+ * header is a single E8M0 byte instead of an FP16 delta, and the LUT holds
+ * E2M1 FP4 values doubled. */
+void dequantize_row_mxfp4(const void *src, float *dst, int n) {
+    const block_mxfp4 *blocks = (const block_mxfp4 *)src;
+    int nb = n / 32;
+
+    for (int i = 0; i < nb; i++) {
+        float d = picolm_e8m0_to_fp32_half(blocks[i].e);
+        const uint8_t *qs = blocks[i].qs;
+        float *dp = dst + i * 32;
+        for (int j = 0; j < 16; j++) {
+            dp[j]      = d * (float)kvalues_mxfp4[qs[j] & 0xF];
+            dp[j + 16] = d * (float)kvalues_mxfp4[qs[j] >> 4];
+        }
+    }
+}
+
 /* Dequantize IQ4_NL_R4: 4-row interleaved, single row.
  * Same interleaving pattern as Q4_0_4_4 (blocklen=4), but uses non-linear
  * LUT instead of signed nibble extraction. No XOR with 0x88.
@@ -1060,6 +1087,7 @@ void dequantize_row(const void *src, float *dst, int n, gguf_type_t type) {
         case GGUF_TYPE_Q2_0:     dequantize_row_q2_0(src, dst, n); break;
         case GGUF_TYPE_Q6_0:     dequantize_row_q6_0(src, dst, n); break;
         case GGUF_TYPE_IQ4_NL:   dequantize_row_iq4_nl(src, dst, n); break;
+        case GGUF_TYPE_MXFP4:    dequantize_row_mxfp4(src, dst, n); break;
         case GGUF_TYPE_IQ4_NL_R4: dequantize_row_iq4_nl_r4(src, dst, n); break;
         case GGUF_TYPE_IQ4_XS:   dequantize_row_iq4_xs(src, dst, n); break;
 case GGUF_TYPE_Q4_0_R8:  dequantize_row_q4_0_r8(src, dst, n); break;
@@ -1125,6 +1153,7 @@ int gguf_type_block_size(gguf_type_t type) {
         case GGUF_TYPE_Q4_0:  return 32;
         case GGUF_TYPE_Q4_1:  return 32;
         case GGUF_TYPE_IQ4_NL: return 32;
+        case GGUF_TYPE_MXFP4:  return 32;
         case GGUF_TYPE_IQ4_NL_R4: return 32;  /* same as IQ4_NL: 32 values per row per block */
         case GGUF_TYPE_IQ4_XS: return QK_K;    /* 256 values per block */
         case GGUF_TYPE_IQ2_K:    return 256;  /* QK_K values per row */
@@ -1179,6 +1208,7 @@ int gguf_type_quant_size(gguf_type_t type) {
         case GGUF_TYPE_Q4_0:  return 18;
         case GGUF_TYPE_Q4_1:  return 20;
         case GGUF_TYPE_IQ4_NL: return 18;  /* same layout as Q4_0 */
+        case GGUF_TYPE_MXFP4:  return (int)sizeof(block_mxfp4);  /* 17: E8M0 byte + 16 nibble bytes */
         case GGUF_TYPE_IQ4_NL_R4: return (int)sizeof(block_iq4_nl_r4);  /* 72: 4 rows interleaved */
         case GGUF_TYPE_IQ4_XS: return (int)sizeof(block_iq4_xs);  /* 136: single row */
         case GGUF_TYPE_IQ2_K:    return (int)sizeof(block_iq2_k);  /* 76: single row */
@@ -4629,6 +4659,167 @@ void iq4_nl_row_to_q8_0_shadow(const void *iq4_row, void *q8_row_out, int n) {
 }
 
 /* ================================================================
+ * vec_dot_mxfp4_q8_0: MXFP4 weights x Q8_0 input (int8 MAC)
+ *
+ * MXFP4: 17 bytes per 32 values (uint8_t E8M0 scale + 16 nibble bytes).
+ * Q8_0:  34 bytes per 32 values (uint16_t FP16 d + int8 qs[32]).
+ * Same nibble layout as Q4_0/IQ4_NL; values come from the E2M1 LUT
+ * kvalues_mxfp4[], scale is e8m0_to_fp32_half(e) (not an FP16 field).
+ * Ported from llama.cpp ggml_vec_dot_mxfp4_q8_0 / ggml_vec_dot_mxfp4_q8_0_generic.
+ * ================================================================ */
+float vec_dot_mxfp4_q8_0(const void *vx, const void *wy, int n) {
+    const block_mxfp4 *x = (const block_mxfp4 *)vx;
+    const block_q8_0 *y = (const block_q8_0 *)wy;
+    int nb = n / 32;
+    int ib = 0;
+    float sumf = 0;
+
+#if defined(PICOLM_AVX512)
+    /* AVX-512: 2 blocks per iteration (64 values), VPSHUFB LUT + VNNI dot */
+    {
+        __m512 acc = _mm512_setzero_ps();
+        const __m128i fp4lut = _mm_loadu_si128((const __m128i *)kvalues_mxfp4);
+        const __m128i mask4 = _mm_set1_epi8(15);
+
+        for (; ib + 1 < nb; ib += 2) {
+            const __m128i qs0 = _mm_loadu_si128((const __m128i *)x[ib].qs);
+            const __m128i qx0_lo = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, qs0));
+            const __m128i qx0_hi = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, _mm_srli_epi16(qs0, 4)));
+            const __m256i qx0 = _mm256_insertf128_si256(_mm256_castsi128_si256(qx0_lo), qx0_hi, 1);
+
+            const __m128i qs1 = _mm_loadu_si128((const __m128i *)x[ib + 1].qs);
+            const __m128i qx1_lo = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, qs1));
+            const __m128i qx1_hi = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, _mm_srli_epi16(qs1, 4)));
+            const __m256i qx1 = _mm256_insertf128_si256(_mm256_castsi128_si256(qx1_lo), qx1_hi, 1);
+
+            const __m512i qx = _mm512_inserti64x4(_mm512_castsi256_si512(qx0), qx1, 1);
+            const __m256i qy0 = _mm256_loadu_si256((const __m256i *)y[ib].qs);
+            const __m256i qy1 = _mm256_loadu_si256((const __m256i *)y[ib + 1].qs);
+            const __m512i qy = _mm512_inserti64x4(_mm512_castsi256_si512(qy0), qy1, 1);
+
+            const __m512 f = _mm512_cvtepi32_ps(mul_sum_i8_pairs_avx512(qx, qy));
+            float d0 = fp16_to_fp32_lookup(y[ib].d)     * picolm_e8m0_to_fp32_half(x[ib].e);
+            float d1 = fp16_to_fp32_lookup(y[ib + 1].d) * picolm_e8m0_to_fp32_half(x[ib + 1].e);
+            const __m512 dvec = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(d0)),
+                                                     _mm256_set1_ps(d1), 1);
+            acc = _mm512_fmadd_ps(f, dvec, acc);
+        }
+        sumf = _mm512_reduce_add_ps(acc);
+    }
+
+#elif defined(PICOLM_AVX2)
+    {
+        __m256 acc = _mm256_setzero_ps();
+        const __m128i fp4lut = _mm_loadu_si128((const __m128i *)kvalues_mxfp4);
+        const __m128i mask4 = _mm_set1_epi8(15);
+
+        for (; ib < nb; ++ib) {
+            const __m256 d = _mm256_set1_ps(
+                fp16_to_fp32_lookup(y[ib].d) * picolm_e8m0_to_fp32_half(x[ib].e));
+            const __m128i qs = _mm_loadu_si128((const __m128i *)x[ib].qs);
+            const __m128i qx_lo = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, qs));
+            const __m128i qx_hi = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, _mm_srli_epi16(qs, 4)));
+            const __m256i qx = _mm256_insertf128_si256(_mm256_castsi128_si256(qx_lo), qx_hi, 1);
+            const __m256i qy = _mm256_loadu_si256((const __m256i *)y[ib].qs);
+            acc = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(qx, qy), acc);
+        }
+        sumf = hsum_avx(acc);
+    }
+
+#elif defined(PICOLM_AVX)
+    {
+        __m256 accum = _mm256_setzero_ps();
+        const __m128i mask4 = _mm_set1_epi8(15);
+        const __m128i fp4lut = _mm_loadu_si128((const __m128i *)kvalues_mxfp4);
+
+        for (; ib + 1 < nb; ib += 2) {
+            const __m128i qs1 = _mm_loadu_si128((const __m128i *)x[ib].qs);
+            const __m128i qx1_lo = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, qs1));
+            const __m128i qx1_hi = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, _mm_srli_epi16(qs1, 4)));
+            const __m128i q81_0 = _mm_loadu_si128((const __m128i *)y[ib].qs);
+            const __m128i q81_1 = _mm_loadu_si128((const __m128i *)y[ib].qs + 1);
+            const __m128i p16_1_0 = mul_add_epi8_sse(qx1_lo, q81_0);
+            const __m128i p16_1_1 = mul_add_epi8_sse(qx1_hi, q81_1);
+            const __m128i qs2 = _mm_loadu_si128((const __m128i *)x[ib + 1].qs);
+            const __m128i qx2_lo = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, qs2));
+            const __m128i qx2_hi = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, _mm_srli_epi16(qs2, 4)));
+            const __m128i q82_0 = _mm_loadu_si128((const __m128i *)y[ib + 1].qs);
+            const __m128i q82_1 = _mm_loadu_si128((const __m128i *)y[ib + 1].qs + 1);
+            const __m128i p16_2_0 = mul_add_epi8_sse(qx2_lo, q82_0);
+            const __m128i p16_2_1 = mul_add_epi8_sse(qx2_hi, q82_1);
+            const __m128i p_1 = _mm_add_epi16(p16_1_0, p16_1_1);
+            const __m128i p_2 = _mm_add_epi16(p16_2_0, p16_2_1);
+            __m256 p = sum_i16_pairs_float(p_2, p_1);
+            float d0 = fp16_to_fp32_lookup(y[ib].d)     * picolm_e8m0_to_fp32_half(x[ib].e);
+            float d1 = fp16_to_fp32_lookup(y[ib + 1].d) * picolm_e8m0_to_fp32_half(x[ib + 1].e);
+            __m256 deltas = _mm256_set_m128(_mm_set1_ps(d1), _mm_set1_ps(d0));
+            accum = _mm256_add_ps(_mm256_mul_ps(deltas, p), accum);
+        }
+        sumf = hsum_avx(accum);
+    }
+
+#elif defined(PICOLM_NEON)
+    {
+        const uint8x16_t fp4lut = vld1q_u8((const uint8_t *)kvalues_mxfp4);
+        for (; ib + 1 < nb; ib += 2) {
+            float d0 = fp16_to_fp32_lookup(y[ib + 0].d) * picolm_e8m0_to_fp32_half(x[ib + 0].e);
+            float d1 = fp16_to_fp32_lookup(y[ib + 1].d) * picolm_e8m0_to_fp32_half(x[ib + 1].e);
+            {
+                const uint8x16_t qx = vld1q_u8(x[ib].qs);
+                const uint8x16_t qx_lo = vandq_u8(vdupq_n_u8(0x0F), qx);
+                const uint8x16_t qx_hi = vshrq_n_u8(qx, 4);
+                const int8x16_t qy0 = vld1q_s8(y[ib].qs);
+                const int8x16_t qy1 = vld1q_s8(y[ib].qs + 16);
+                int8x16_t qxl = vreinterpretq_s8_u8(vqtbl1q_u8(fp4lut, qx_lo));
+                int8x16_t qxh = vreinterpretq_s8_u8(vqtbl1q_u8(fp4lut, qx_hi));
+                int16x8_t p0 = vmull_s8(vget_low_s8(qxl), vget_low_s8(qy0));
+                int16x8_t p1 = vmull_s8(vget_high_s8(qxl), vget_high_s8(qy0));
+                int16x8_t p2 = vmull_s8(vget_low_s8(qxh), vget_low_s8(qy1));
+                int16x8_t p3 = vmull_s8(vget_high_s8(qxh), vget_high_s8(qy1));
+                int32x4_t s = vaddq_s32(vaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1)),
+                                        vaddq_s32(vpaddlq_s16(p2), vpaddlq_s16(p3)));
+                sumf += d0 * (float)vaddvq_s32(s);
+            }
+            {
+                const uint8x16_t qx = vld1q_u8(x[ib + 1].qs);
+                const uint8x16_t qx_lo = vandq_u8(vdupq_n_u8(0x0F), qx);
+                const uint8x16_t qx_hi = vshrq_n_u8(qx, 4);
+                const int8x16_t qy0 = vld1q_s8(y[ib + 1].qs);
+                const int8x16_t qy1 = vld1q_s8(y[ib + 1].qs + 16);
+                int8x16_t qxl = vreinterpretq_s8_u8(vqtbl1q_u8(fp4lut, qx_lo));
+                int8x16_t qxh = vreinterpretq_s8_u8(vqtbl1q_u8(fp4lut, qx_hi));
+                int16x8_t p0 = vmull_s8(vget_low_s8(qxl), vget_low_s8(qy0));
+                int16x8_t p1 = vmull_s8(vget_high_s8(qxl), vget_high_s8(qy0));
+                int16x8_t p2 = vmull_s8(vget_low_s8(qxh), vget_low_s8(qy1));
+                int16x8_t p3 = vmull_s8(vget_high_s8(qxh), vget_high_s8(qy1));
+                int32x4_t s = vaddq_s32(vaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1)),
+                                        vaddq_s32(vpaddlq_s16(p2), vpaddlq_s16(p3)));
+                sumf += d1 * (float)vaddvq_s32(s);
+            }
+        }
+    }
+
+#else
+    /* Scalar fallback */
+#endif
+
+    for (; ib < nb; ++ib) {
+        const float d = fp16_to_fp32_lookup(y[ib].d) * picolm_e8m0_to_fp32_half(x[ib].e);
+        int sumi0 = 0;
+        int sumi1 = 0;
+        for (int j = 0; j < 16; ++j) {
+            const int v0 = kvalues_mxfp4[x[ib].qs[j] & 0x0F];
+            const int v1 = kvalues_mxfp4[x[ib].qs[j] >> 4];
+            sumi0 += v0 * y[ib].qs[j];
+            sumi1 += v1 * y[ib].qs[j + 16];
+        }
+        sumf += (float)(sumi0 + sumi1) * d;
+    }
+
+    return sumf;
+}
+
+/* ================================================================
  * vec_dot_iq4_xs_q8_k: IQ4_XS weights x Q8_K input (int8 MAC)
  *
  * IQ4_XS: 136 bytes per block (QK_K=256 values).
@@ -6239,6 +6430,28 @@ float vec_dot_iq4_nl_f32(const void *src, const float *x, int n) {
     return sumf;
 }
 
+/* vec_dot_mxfp4_f32: fused dequant + dot for MXFP4 x float32
+ * MXFP4: 17-byte blocks (E8M0 scale + 16 nibble bytes), same nibble layout
+ * as Q4_0/IQ4_NL, but LUT-based on E2M1 values and a byte exponent scale. */
+float vec_dot_mxfp4_f32(const void *src, const float *x, int n) {
+    const block_mxfp4 *blocks = (const block_mxfp4 *)src;
+    int nb = n / 32;
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; i++) {
+        float d = picolm_e8m0_to_fp32_half(blocks[i].e);
+        const uint8_t *qs = blocks[i].qs;
+        const float *xp = x + i * 32;
+        float block_sum = 0.0f;
+        for (int j = 0; j < 16; j++) {
+            block_sum += (float)kvalues_mxfp4[qs[j] & 0xF] * xp[j];
+            block_sum += (float)kvalues_mxfp4[qs[j] >> 4] * xp[j + 16];
+        }
+        sumf += d * block_sum;
+    }
+    return sumf;
+}
+
 /* vec_dot_q4_1_f32: fused dequant + dot for Q4_1 x float32
  * Q4_1 block: 16 bytes qs + 2 bytes d(FP16) + 2 bytes m(FP16) = 20 bytes for 32 values.
  *   vals[0..15]  = low  nibble of qs[0..15]  (unsigned, 0..15)
@@ -7840,6 +8053,7 @@ static PICOLM_TLS float q5_tmp[4096];
         case GGUF_TYPE_Q8_0: return vec_dot_q8_0_f32(src, x, n);
         case GGUF_TYPE_Q4_0: return vec_dot_q4_0_f32(src, x, n);
         case GGUF_TYPE_IQ4_NL: return vec_dot_iq4_nl_f32(src, x, n);
+        case GGUF_TYPE_MXFP4:  return vec_dot_mxfp4_f32(src, x, n);
         case GGUF_TYPE_IQ4_XS: return vec_dot_iq4_xs_f32(src, x, n);
         case GGUF_TYPE_Q4_1: return vec_dot_q4_1_f32(src, x, n);
         case GGUF_TYPE_Q5_0: return vec_dot_q5_0_f32(src, x, n);

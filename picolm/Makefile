@@ -870,6 +870,12 @@ check_iq_gemv: tests/check_iq_gemv.c quant.c $(SGEMM_SRCS)
 	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ tests/check_iq_gemv.c quant.c $(SGEMM_SRCS) \
 	    -lm -lpthread -fopenmp
 
+# Differential test for MXFP4 (GGUF type 39): dequant + vec_dot vs a scalar
+# oracle, all SIMD tiers. Synthetic blocks, no model file needed.
+check_mxfp4: tests/check_mxfp4.c quant.c $(SGEMM_SRCS)
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ tests/check_mxfp4.c quant.c $(SGEMM_SRCS) \
+	    -lm -lpthread -fopenmp
+
 # IQ1_M / IQ1_S: block-stride assert + dequant vs an independent reference +
 # the IQ1_M x Q8_K dot that every decode GEMV uses. IQ1_M (GGUF type 29) only
 # became loadable once the internal activation tags moved to PICOLM_ACT_*.

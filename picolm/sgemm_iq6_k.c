@@ -2185,6 +2185,7 @@ static int sgemm_q8fam_table(int nrows, int ncols, int k, const void *vx, const 
         case GGUF_TYPE_Q4_0:  dot = vec_dot_q4_0_q8_0; break;
         case GGUF_TYPE_Q5_0:  dot = vec_dot_q5_0_q8_0; break;
         case GGUF_TYPE_IQ4_NL: dot = vec_dot_iq4_nl_q8_0; break;
+        case GGUF_TYPE_MXFP4:  dot = vec_dot_mxfp4_q8_0; break;
         default: return 0;
         }
         if (!dot || w_row == 0) return 0;
@@ -2226,6 +2227,14 @@ int sgemm_q5_0_q8_0_table(int nrows, int ncols, int k, const void *vx, const voi
 int sgemm_iq4_nl_q8_0_table(int nrows, int ncols, int k, const void *vx, const void *vy,
                             float *out, size_t bs, int ith, int nth) {
     return sgemm_q8fam_table(nrows, ncols, k, vx, vy, out, bs, GGUF_TYPE_IQ4_NL, ith, nth);
+}
+/* MXFP4 (GGUF type 39): same Q8_0-activation family as Q4_0/IQ4_NL. The GEMM
+ * lives in picolm_sgemm_d (AVX2 QGEMM tiles with an E8M0 delta loader); on a
+ * build without it (scalar/AVX1) picolm_sgemm_d returns 0 and fn_gemm falls
+ * back to the per-column vec_dot_mxfp4_q8_0 loop below. */
+int sgemm_mxfp4_q8_0_table(int nrows, int ncols, int k, const void *vx, const void *vy,
+                           float *out, size_t bs, int ith, int nth) {
+    return sgemm_q8fam_table(nrows, ncols, k, vx, vy, out, bs, GGUF_TYPE_MXFP4, ith, nth);
 }
 
 /* Q4_K_R4 table fn_gemm: decode-once R8 (VNNI / AVX2) for big shapes, else the original 1x4 kernel. */

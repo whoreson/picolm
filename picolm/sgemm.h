@@ -106,6 +106,8 @@ int sgemm_q5_0_q8_0_table(int nrows, int ncols, int k, const void *vx, const voi
                           float *out, size_t bs, int ith, int nth);
 int sgemm_iq4_nl_q8_0_table(int nrows, int ncols, int k, const void *vx, const void *vy,
                             float *out, size_t bs, int ith, int nth);
+int sgemm_mxfp4_q8_0_table(int nrows, int ncols, int k, const void *vx, const void *vy,
+                           float *out, size_t bs, int ith, int nth);
 
 /* Q4_K x Q8_K GEMM (AVX2): C[n][m] = B[n][k] @ A^T[m][k]
  * m = weight rows (d), n = activation rows (n_batch)
