@@ -102,10 +102,19 @@ static int gpuDeviceSynchronize()
     return 0;
 }
 static int gpuSetDevice(int) { return 0; }
+static int gpuEventSynchronize(gpuEvent_t e)
+{
+    long g; { std::lock_guard<std::recursive_mutex> l(g_mu); g = g_events[(size_t)e].rec; }
+    if (g == 0) return 0;
+    mock_wait([e, g] { return g_events[(size_t)e].done >= g; }, "EventSynchronize");
+    return 0;
+}
 static int gpuStreamCreateWithFlags(gpuStream_t *s, int) { std::lock_guard<std::recursive_mutex> l(g_mu); g_streams.emplace_back(); *s = (int)g_streams.size() - 1; return 0; }
 static int gpuStreamDestroy(gpuStream_t) { return 0; }
 static int gpuEventCreateWithFlags(gpuEvent_t *e, int) { std::lock_guard<std::recursive_mutex> l(g_mu); g_events.emplace_back(); *e = (int)g_events.size() - 1; return 0; }
 static int gpuEventDestroy(gpuEvent_t) { return 0; }
+static int gpuEventCreate(gpuEvent_t *e) { return gpuEventCreateWithFlags(e, 0); }
+static int gpuEventElapsedTime(float *ms, gpuEvent_t, gpuEvent_t) { *ms = 0.25f; return 0; }
 static int gpuEventRecord(gpuEvent_t e, gpuStream_t s)
 {
     std::lock_guard<std::recursive_mutex> l(g_mu);
@@ -160,10 +169,12 @@ static void gpu_thread_start()
     });
 }
 static void gpu_thread_stop() { g_gpu_run = false; if (g_gpu_thread.joinable()) g_gpu_thread.join(); }
+static size_t g_dev_alloc_cap = (size_t)-1;           /* gpuMalloc refuses single allocations larger than this */
 static std::vector<void *> g_allocs;
 static int gpuMalloc(void **p, size_t n)
 {
     std::lock_guard<std::recursive_mutex> l(g_mu);
+    if (n > g_dev_alloc_cap) { *p = nullptr; return 2; }
     *p = malloc(n ? n : 1);
     memset(*p, 0xCD, n);                              /* uninitialised device memory must never be read */
     g_allocs.push_back(*p);
@@ -185,7 +196,8 @@ static int gpuFreeHost(void *p) {
     for (auto &b : g_host_blocks) if (b.first == p) { g_host_used -= b.second; b.first = nullptr; break; }
     free(p); return 0;
 }
-static int gpuMemGetInfo(size_t *f, size_t *t) { *f = (size_t)3 << 30; *t = (size_t)24 << 30; return 0; }
+static size_t g_mock_free = (size_t)3 << 30;         /* what cudaMemGetInfo reports as free */
+static int gpuMemGetInfo(size_t *f, size_t *t) { *f = g_mock_free; *t = (size_t)24 << 30; return 0; }
 static const char *gpuGetErrorString(int e) { return e ? "mock driver refusal" : "no error"; }
 static int gpuGetLastError() { return 0; }
 #ifdef _WIN32      /* build with -D_WIN32 to type-check the Windows-only diagnostic block */
@@ -209,6 +221,7 @@ static size_t g_kv_k_cap[1], g_kv_v_cap[1];
 static int g_kv_host_valid[1];
 
 #include "backend_kv_stream.h"
+#include "backend_kv_watermark.h"
 #include "backend_gpu_kvstream_state.h"
 
 /* ------------------------------------------------------------------ mock KV formats + kernels */
@@ -417,6 +430,7 @@ static void forward_pass(int start, int n, const char *what, bool defer = false)
     if (!defer) flush_pending();
 }
 
+static int g_budget_min = 0;               /* PICOLM_KV_STREAM_MIB=auto: allocate with KVS_BUDGET_MIN (no resident prefix), grow later */
 static int g_force_pageable = 0;           /* PICOLM_KV_STREAM_PAGEABLE=1 route */
 static int g_prepinned = 0;               /* mirror came from picolm_gpu_host_alloc: reg_bytes = 0 */
 static int setup(int kt, int vt, int R_tokens, int ubatch, int S, int W, int max_seq, int seed, int warp)
@@ -429,7 +443,8 @@ static int setup(int kt, int vt, int R_tokens, int ubatch, int S, int W, int max
     g_starve = (seed % 3 == 0) ? -1 : (seed % 3 == 1 ? 2 /* d2h */ : 1 /* h2d */);
     const int T = (ubatch + KVS_PAGE - 1) / KVS_PAGE + 1;
     const size_t per_tok = (M.kps + M.vps) * M.n_ord;
-    const size_t budget = per_tok * (size_t)T * KVS_PAGE + (M.kps + M.vps) * (size_t)S * W + per_tok * (size_t)R_tokens + 1;
+    const size_t budget = g_budget_min ? KVS_BUDGET_MIN : per_tok * (size_t)T * KVS_PAGE + (M.kps + M.vps) * (size_t)S * W + per_tok * (size_t)R_tokens + 1;
+    if (g_budget_min) R_tokens = 0;
     char b[32]; snprintf(b, sizeof b, "%d", S); setenv("PICOLM_KV_STREAM_SLOTS", b, 1); snprintf(b, sizeof b, "%d", W); setenv("PICOLM_KV_STREAM_WAVE", b, 1);
     memset(&g_kvs[0], 0, sizeof g_kvs[0]);
     g_pageable.clear();
@@ -482,6 +497,147 @@ static void run_scenario(const char *name, int kt, int vt, int R, int ubatch, in
     if (g_reg_live != 0) { printf("FAIL %s: %d host registrations leaked after free\n", name, g_reg_live); M.fails++; }
 }
 
+
+/* ---- /slots save + restore, exactly as server.c drives it --------------------------------------------------------
+ * save:    picolm_gpu_kv_flush_to_cpu(model->state.key_cache ...)  [the mirror itself]  -> kvcache_save reads the mirror
+ * restore: kvcache_load fills the mirror, then picolm_gpu_kv_upload_layer(...) per attention layer (host_rows == mirror)
+ * CLI:     picolm_gpu_kv_upload_from_cpu(separate CPU cache)  ->  kvs_upload_from_cpu
+ * The host mirror is deliberately trashed between save and restore, so a restore that does not really bring the SAVED
+ * rows back to the device (or hands attention a stale resident/tail copy) produces wrong output. */
+static std::vector<float> g_snapk[8], g_snapv[8];
+static void check_saved_rows(const std::vector<uint8_t> &sk, const std::vector<uint8_t> &sv, int ord, int P, const char *what)
+{
+    for (int t = 0; t < P; t++) for (int h = 0; h < M.n_kv; h++) for (int d = 0; d < M.hd; d++) {
+        const float gk = load_el(&sk[(size_t)t * M.kps + h * M.khs], M.kt, d), gv = load_el(&sv[(size_t)t * M.vps + h * M.vhs], M.vt, d);
+        if (gk != g_snapk[ord][(size_t)t * M.kv_dim + h * M.hd + d] || gv != g_snapv[ord][(size_t)t * M.kv_dim + h * M.hd + d]) {
+            if (M.fails < 8) printf("FAIL %s: saved row mismatch layer %d pos %d head %d dim %d\n", what, ord, t, h, d);
+            M.fails++; return;
+        }
+    }
+}
+static void run_slot_scenario(const char *name, int kt, int vt, int R, int ubatch, int S, int W, int seed, int warp)
+{
+    const int f0 = M.fails;
+    if (!setup(kt, vt, R, ubatch, S, W, 3072, seed, warp)) { M.fails++; return; }
+    const bool conc = g_kvs[0].pageable; if (conc) gpu_thread_start();
+    char what[160]; int pos = 0;
+    while (pos < 1800) { int n = std::min(ubatch, 1800 - pos); snprintf(what, sizeof what, "%s prefill", name); forward_pass(pos, n, what, g_rng() % 3 != 0); pos += n; }
+    flush_pending();
+    for (int i = 0; i < 6; i++) { snprintf(what, sizeof what, "%s decode", name); forward_pass(pos, 1, what); pos++; }
+    const int P = pos;                                                      /* the state we "save" */
+
+    /* ---- save: flush into the mirror itself (what /slots does), then read it out like kvcache_save ---- */
+    if (!kvs_flush_to_cpu(M.host_k.data(), M.host_v.data(), M.n_ord, M.max_seq, P, M.kps, M.vps, 0)) { printf("FAIL %s: flush_to_cpu(mirror) returned 0\n", name); M.fails++; }
+    std::vector<std::vector<uint8_t>> sk((size_t)M.n_ord), sv((size_t)M.n_ord);
+    for (int o = 0; o < M.n_ord; o++) {
+        g_snapk[o] = M.tk[(size_t)o]; g_snapv[o] = M.tv[(size_t)o];         /* what the saved rows must decode to */
+        sk[(size_t)o].assign(M.host_k.begin() + (size_t)o * M.max_seq * M.kps, M.host_k.begin() + ((size_t)o * M.max_seq + P) * M.kps);
+        sv[(size_t)o].assign(M.host_v.begin() + (size_t)o * M.max_seq * M.vps, M.host_v.begin() + ((size_t)o * M.max_seq + P) * M.vps);
+        check_saved_rows(sk[(size_t)o], sv[(size_t)o], o, P, name);
+    }
+    /* flush into a DIFFERENT cpu buffer must give the same bytes */
+    {   std::vector<uint8_t> ck((size_t)M.n_ord * M.max_seq * M.kps, 0), cv((size_t)M.n_ord * M.max_seq * M.vps, 0);
+        if (!kvs_flush_to_cpu(ck.data(), cv.data(), M.n_ord, M.max_seq, P, M.kps, M.vps, 0)) { printf("FAIL %s: flush_to_cpu(separate) returned 0\n", name); M.fails++; }
+        for (int o = 0; o < M.n_ord; o++) {
+            std::vector<uint8_t> a(ck.begin() + (size_t)o * M.max_seq * M.kps, ck.begin() + ((size_t)o * M.max_seq + P) * M.kps), b(cv.begin() + (size_t)o * M.max_seq * M.vps, cv.begin() + ((size_t)o * M.max_seq + P) * M.vps);
+            check_saved_rows(a, b, o, P, name);
+        }
+    }
+    /* more generation after the save (this is what the restore must discard) */
+    for (int i = 0; i < 30; i++) { snprintf(what, sizeof what, "%s decode-after-save", name); forward_pass(pos, 1, what); pos++; }
+
+    for (int variant = 0; variant < 3; variant++) {
+        /* trash the mirror, put the saved rows back (kvcache_load), reset the reference to the saved state */
+        kvs_drain_d2h(0);
+        std::fill(M.host_k.begin(), M.host_k.end(), (uint8_t)0xEE); std::fill(M.host_v.begin(), M.host_v.end(), (uint8_t)0xEE);
+        for (int o = 0; o < M.n_ord; o++) { M.tk[(size_t)o] = g_snapk[o]; M.tv[(size_t)o] = g_snapv[o]; }
+        std::vector<uint8_t> ck, cv;
+        if (variant < 2) {                                                  /* server: kvcache_load fills the mirror in place */
+            for (int o = 0; o < M.n_ord; o++) {
+                memcpy(&M.host_k[(size_t)o * M.max_seq * M.kps], sk[(size_t)o].data(), sk[(size_t)o].size());
+                memcpy(&M.host_v[(size_t)o * M.max_seq * M.vps], sv[(size_t)o].data(), sv[(size_t)o].size());
+            }
+            if (variant == 0)      /* /slots restore: picolm_gpu_kv_upload_layer(is_k, ao, n, mirror rows ...) per layer */
+                for (int o = 0; o < M.n_ord; o++) { kvs_host_rows_changed(0, o, 1, 0, P, &M.host_k[(size_t)o * M.max_seq * M.kps]); kvs_host_rows_changed(0, o, 0, 0, P, &M.host_v[(size_t)o * M.max_seq * M.vps]); }
+            else                   /* same bytes, upload_from_cpu(mirror pointers) */
+                kvs_upload_from_cpu(M.host_k.data(), M.host_v.data(), M.n_ord, M.max_seq, P, M.kps, M.vps, 0);
+        } else {                                                            /* CLI --cache: a separate CPU cache is uploaded */
+            ck.assign((size_t)M.n_ord * M.max_seq * M.kps, 0); cv.assign((size_t)M.n_ord * M.max_seq * M.vps, 0);
+            for (int o = 0; o < M.n_ord; o++) { memcpy(&ck[(size_t)o * M.max_seq * M.kps], sk[(size_t)o].data(), sk[(size_t)o].size()); memcpy(&cv[(size_t)o * M.max_seq * M.vps], sv[(size_t)o].data(), sv[(size_t)o].size()); }
+            kvs_upload_from_cpu(ck.data(), cv.data(), M.n_ord, M.max_seq, P, M.kps, M.vps, 0);
+        }
+        gpuDeviceSynchronize();
+        pos = P;
+        for (int i = 0; i < 5; i++) { snprintf(what, sizeof what, "%s after-restore v%d", name, variant); forward_pass(pos, 1, what); pos++; }
+        /* and a prefill chunk on top of the restored state (straddles page boundaries) */
+        snprintf(what, sizeof what, "%s restore-prefill v%d", name, variant); forward_pass(pos, std::min(ubatch, 400), what, true); pos += std::min(ubatch, 400);
+        flush_pending();
+    }
+    gpuDeviceSynchronize();
+    if (conc) gpu_thread_stop();
+    printf("%-34s R=%-5d S=%d W=%-5d  slot save/restore x3 paths   %s\n", name, R, S, W, M.fails == f0 ? "ok" : "FAIL");
+    kvs_free(0);
+}
+
+
+/* ---- resident prefix growth into leftover VRAM (picolm_gpu_kv_stream_grow), mid-session, with and without an
+ * allocation failure that forces the "halve the growth and retry" path ---- */
+static int expected_after_grow(int cur, int add, int cap_pages)      /* mirrors the halve-and-retry loop in picolm_gpu_kv_stream_grow */
+{
+    int p = cur + add;
+    while (p > cap_pages) { if (p <= cur) break; p = cur + (p - cur) / 2; }
+    return p;
+}
+static void run_grow_scenario(const char *name, int kt, int vt, int seed, int fail_big, int minimal = 0)
+{
+    const int f0 = M.fails; const int R0 = minimal ? 0 : 256, ubatch = 512;
+    g_budget_min = minimal;
+    if (!setup(kt, vt, R0, ubatch, 3, 1024, 3072, seed, 0)) { M.fails++; return; }
+    const bool conc = g_kvs[0].pageable; if (conc) gpu_thread_start();
+    char what[160]; int pos = 0;
+    while (pos < 1500) { int n = std::min(ubatch, 1500 - pos); snprintf(what, sizeof what, "%s prefill", name); forward_pass(pos, n, what, true); pos += n; }
+    flush_pending();
+    for (int i = 0; i < 4; i++) { snprintf(what, sizeof what, "%s decode", name); forward_pass(pos, 1, what); pos++; }
+    const size_t per_page = (M.kps + M.vps) * (size_t)M.n_ord * KVS_PAGE;
+    g_mock_free = per_page * 6 + ((size_t)1 << 20);                       /* room for 6 more pages beyond the 1 MiB margin */
+    if (fail_big) g_dev_alloc_cap = (size_t)4 * KVS_PAGE * M.n_ord * std::max(M.kps, M.vps);   /* K or V resident may be at most 4 pages: 7 requested -> must retry smaller */
+    const int ok = picolm_gpu_kv_stream_grow(0, (size_t)1 << 20);
+    g_dev_alloc_cap = (size_t)-1; g_mock_free = (size_t)3 << 30;
+    const int R1 = g_kvs[0].plan.R;
+    const int want_R = expected_after_grow(R0 / KVS_PAGE, 6, fail_big ? 4 : 1 << 20) * KVS_PAGE;
+    if (minimal && g_kvs[0].plan.bytes_resident != (size_t)R1 / KVS_PAGE * per_page) { printf("FAIL %s: resident bytes bookkeeping wrong\n", name); M.fails++; }
+    if (!ok || R1 != want_R) { printf("FAIL %s: grow ok=%d R %d -> %d (expected %d)\n", name, ok, R0, R1, want_R); M.fails++; }
+    for (int i = 0; i < 6; i++) { snprintf(what, sizeof what, "%s decode-after-grow", name); forward_pass(pos, 1, what); pos++; }
+    snprintf(what, sizeof what, "%s prefill-after-grow", name); forward_pass(pos, 400, what, true); pos += 400;
+    flush_pending();
+    pos = 600; for (int i = 0; i < 3; i++) { snprintf(what, sizeof what, "%s rewind-decode", name); forward_pass(pos, 1, what); pos++; }
+    gpuDeviceSynchronize(); if (conc) gpu_thread_stop();
+    printf("%-34s R %d -> %d  %s\n", name, R0, R1, M.fails == f0 ? "ok" : "FAIL");
+    g_budget_min = 0;
+    kvs_free(0);
+}
+
+
+/* grow with no spare VRAM: must be a loud no-op (R unchanged), not an error, and attention must keep working */
+static void run_nogrow_scenario(const char *name, int seed, int ndec = 4)
+{
+    const int f0 = M.fails;
+    if (!setup(0, 0, 256, 512, 3, 1024, 3072, seed, 0)) { M.fails++; return; }
+    const bool conc = g_kvs[0].pageable; if (conc) gpu_thread_start();
+    char what[160]; int pos = 0;
+    while (pos < 1200) { int n = std::min(512, 1200 - pos); snprintf(what, sizeof what, "%s prefill", name); forward_pass(pos, n, what, true); pos += n; }
+    flush_pending();
+    const int R0 = g_kvs[0].plan.R;
+    g_mock_free = (size_t)100 << 20;                                        /* below the 512 MiB margin */
+    const int ok = picolm_gpu_kv_stream_grow(0, (size_t)512 << 20);
+    g_mock_free = (size_t)3 << 30;
+    if (!ok || g_kvs[0].plan.R != R0) { printf("FAIL %s: no-spare grow changed R (%d -> %d) or failed\n", name, R0, g_kvs[0].plan.R); M.fails++; }
+    for (int i = 0; i < ndec; i++) { snprintf(what, sizeof what, "%s decode", name); forward_pass(pos, 1, what); pos++; }
+    gpuDeviceSynchronize(); if (conc) gpu_thread_stop();
+    printf("%-34s R stays %d  %s\n", name, R0, M.fails == f0 ? "ok" : "FAIL");
+    kvs_free(0);
+}
+
 static void test_pinned_alloc()
 {
     g_host_limit = (size_t)300 << 20; g_host_used = 0;
@@ -526,9 +682,45 @@ int main()
         run_scenario("pageable f16/f16 R=0 small W", 0, 0, 0,    512, 2, 256,  seed, 1);
         run_scenario("pageable int8 K + f16 V",      1, 0, 768,  256, 3, 512,  seed, 0);
     }
+    /* pageable without staging: (a) staging switched off, (b) the pinned bounce buffers cannot be allocated */
+    setenv("PICOLM_KV_STREAM_STAGE_THREADS", "0", 1);
+    run_scenario("pageable, staging off (driver copies)", 0, 0, 512, 512, 3, 1024, 41, 0);
+    unsetenv("PICOLM_KV_STREAM_STAGE_THREADS");
+    g_host_limit = 1024; g_host_used = 0;
+    run_scenario("pageable, bounce pin fails -> fallback", 1, 0, 256, 512, 3, 1024, 42, 1);
+    g_host_limit = (size_t)-1;
+    for (int th = 1; th <= 3; th += 2) {            /* 1 = no helper threads, 3 = more threads than most CI boxes have */
+        char b[8]; snprintf(b, sizeof b, "%d", th); setenv("PICOLM_KV_STREAM_STAGE_THREADS", b, 1);
+        run_scenario(th == 1 ? "pageable staged, 1 thread" : "pageable staged, 3 threads", 0, 1, 256, 512, 3, 1024, 50 + th, 0);
+    }
+    unsetenv("PICOLM_KV_STREAM_STAGE_THREADS");
     g_reg_mode = 0; g_force_pageable = 1; setenv("PICOLM_KV_STREAM_PAGEABLE", "1", 1);
     run_scenario("pageable via env, mixed warp",     0, 1, 256,  512, 4, 1024, 31, 1);
     unsetenv("PICOLM_KV_STREAM_PAGEABLE"); g_force_pageable = 0;
+    /* /slots save + restore on both mirror kinds */
+    g_reg_mode = 0;
+    if (!only_pageable) for (int seed = 1; seed <= 3; seed++) {
+        run_slot_scenario("slots pinned   f16/f16",       0, 0, 512, 512, 3, 1024, seed, 0);
+        run_slot_scenario("slots pinned   int8 K+f16 V",  1, 0, 256, 256, 3, 512,  seed, 1);
+    }
+    g_reg_mode = 2;
+    for (int seed = 1; seed <= 3; seed++) {
+        run_slot_scenario("slots pageable f16/f16",       0, 0, 512, 512, 3, 1024, seed, 0);
+        run_slot_scenario("slots pageable int8 K+f16 V",  1, 0, 256, 256, 3, 512,  seed, 1);
+    }
+    /* resident growth */
+    for (int seed = 1; seed <= 2; seed++) {
+        g_reg_mode = 0; if (!only_pageable) { run_grow_scenario("grow pinned   f16/f16", 0, 0, seed, 0); run_grow_scenario("grow pinned   retry smaller", 1, 0, seed, 1); }
+        g_reg_mode = 2; run_grow_scenario("grow pageable f16/f16", 0, 0, seed, 0); run_grow_scenario("grow pageable retry smaller", 0, 1, seed, 1);
+    }
+    g_reg_mode = 0; if (!only_pageable) run_nogrow_scenario("no spare VRAM: grow is a no-op", 1);
+    g_reg_mode = 2; run_nogrow_scenario("no spare VRAM, pageable", 2, 140);
+    /* auto: minimal arena (no resident prefix), everything cold until the grow step hands it the leftover VRAM */
+    for (int seed = 1; seed <= 2; seed++) {
+        g_reg_mode = 0; if (!only_pageable) { run_grow_scenario("auto pinned   min + grow", 0, 0, seed, 0, 1); run_grow_scenario("auto pinned   min + grow, retry", 1, 0, seed, 1, 1); }
+        g_reg_mode = 2; run_grow_scenario("auto pageable min + grow", 0, 1, seed, 0, 1); run_grow_scenario("auto pageable min + grow, retry", 1, 0, seed, 1, 1);
+    }
+    g_reg_mode = 0;
     setenv("PICOLM_KV_STREAM_POISON", "1", 1);
     run_scenario("poisoned (NaN) f16/f16",         0, 0, 512,  512, 3, 1024, 11, 0);
     printf("mock ops executed: %llu   worst rel err %.2e   %s\n", g_ops_run, M.worst, M.fails ? "FAILED" : "all ok");

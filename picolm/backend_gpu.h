@@ -460,6 +460,8 @@ int picolm_gpu_kv_store_dev_batched_strided(int is_k, int layer_ordinal, int sta
  * picolm_gpu_kv_stream_alloc means "already page-locked". */
 void *picolm_gpu_host_alloc(size_t bytes, int device);
 void picolm_gpu_host_free(void *p);
+/* After ALL other GPU buffers exist: grow the resident prefix into the VRAM that is still free (minus margin_bytes). */
+int picolm_gpu_kv_stream_grow(int device, size_t margin_bytes);
 int picolm_gpu_kv_stream_alloc(size_t budget, int n_ord, size_t row_k, size_t row_v, int max_seq, int ubatch,
                                void *host_k, void *host_v, void *reg_base, size_t reg_bytes, int device);
 #endif

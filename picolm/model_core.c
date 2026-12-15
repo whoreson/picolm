@@ -683,6 +683,7 @@ static size_t kv_head_stride(kv_cache_type_t kv_type, int head_dim) {
 #ifdef PICOLM_CUDA
 /* KV streaming wants the mirror page-locked from the start (cudaMallocHost) instead of registering a heap block:
  * set by the loader just before kv_mirror_ensure(); the pointer lets the teardown pick the matching free. */
+static int   g_kv_stream_auto = 0;     /* the streaming budget came from PICOLM_KV_STREAM_MIB=auto */
 static int   g_kv_mirror_pin_device = -1;
 static void *g_kv_mirror_pinned = NULL;
 #endif
@@ -2743,16 +2744,29 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                 for (int l = 0; l < c->n_layers; l++)
                                     if (m->weights.layers[l].is_attn_layer && c->n_swa_layer[l] > 0) swa_layer = 1;
                                 size_t budget = 0;
+                                size_t fb = 0, tb = 0;
+                                const int have_mem = picolm_gpu_mem_info(device, &fb, &tb);
+                                int auto_fits = 0;
                                 if (!strcmp(kvs_env, "auto")) {
-                                    size_t fb = 0, tb = 0;
+                                    /* auto: stream only if the whole cache would not fit next to the buffers that are still to be
+                                     * allocated (PICOLM_KV_STREAM_RESERVE_MIB, default 1536). Then start from the MINIMAL arena;
+                                     * the resident prefix is grown into the VRAM that is really left after everything is allocated. */
                                     const char *re = getenv("PICOLM_KV_STREAM_RESERVE_MIB");
                                     size_t rsv = (size_t)(re ? atoll(re) : 1536) << 20;
-                                    if (picolm_gpu_mem_info(device, &fb, &tb) && fb > rsv) budget = fb - rsv;
+                                    auto_fits = have_mem && fb > rsv && fb - rsv >= total_k + total_v;
+                                    budget = 1;      /* KVS_BUDGET_MIN */
                                 } else {
                                     budget = (size_t)atoll(kvs_env) << 20;
+                                    if (have_mem && budget > fb)
+                                        fprintf(stderr, "WARN: PICOLM_KV_STREAM_MIB=%s asks for more than the %.0f MiB of VRAM that is free now; "
+                                                        "Windows may silently spill buffers into system memory (slow). Use =auto, or less.\n",
+                                                kvs_env, fb / 1048576.0);
                                 }
                                 if (swa_layer) {
                                     fprintf(stderr, "INFO: KV streaming off: model has sliding-window attention layers\n");
+                                } else if (auto_fits) {
+                                    fprintf(stderr, "INFO: KV streaming not needed: the whole KV cache (%zu MB) fits in free VRAM (%.0f MiB)\n",
+                                            (total_k + total_v) >> 20, fb / 1048576.0);
                                 } else if (budget == 0) {
                                     fprintf(stderr, "INFO: KV streaming off: no VRAM budget (PICOLM_KV_STREAM_MIB=%s)\n", kvs_env);
                                 } else {
@@ -2769,7 +2783,7 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                                                             rs->kv_block,
                                                                             rs->kv_block == g_kv_mirror_pinned ? 0 : rs->kv_size,
                                                                             device);
-                                        if (rc == 1) kvs_mode = 1;
+                                        if (rc == 1) { kvs_mode = 1; g_kv_stream_auto = !strcmp(kvs_env, "auto"); }
                                         else if (rc == 2) fprintf(stderr, "INFO: KV streaming not needed: the whole KV cache fits in %.0f MiB\n", budget / 1048576.0);
                                         else fprintf(stderr, "INFO: KV streaming unavailable; using the normal KV cache\n");
                                     }
@@ -2777,7 +2791,13 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                             }
                         }
 #endif
-                        if (kvs_mode || picolm_gpu_kv_alloc(total_k, total_v, device)) {
+                        int kv_dev_ok = kvs_mode || picolm_gpu_kv_alloc(total_k, total_v, device);
+                        if (!kv_dev_ok) {
+                            fprintf(stderr, "INFO: device KV cache allocation failed (%zu MB K + %zu MB V did not fit in free VRAM)\n",
+                                    total_k / (1024*1024), total_v / (1024*1024));
+                            eligible = 0; el_reason = 17;
+                        }
+                        if (kv_dev_ok) {
                             /* Tell the cache how its rows are laid out. If the
                              * backend has no dequant path for these types it
                              * refuses, and we decline the GPU KV path below
@@ -3051,6 +3071,8 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                         else if (el_reason == 16) reason = "DeepSeek V4.1 not implemented by the GPU decode pipeline "
                                                            "(no MQA+compressed-KV / lightning-indexer / engram / "
                                                            "mHC 4-stream-with-lag kernels)";
+                        else if (el_reason == 17) reason = "the device KV cache did not fit in free VRAM: use PICOLM_KV_STREAM_MIB=auto "
+                                                           "(stream the cold part from host RAM), a smaller -c, or a smaller -ctk/-ctv";
                         else if (el_reason == 11) reason = "-ngl 0 needs weight streaming, which this backend/model does not provide "
                                                          "(use -ngl N>0, or leave -ngl unset)";
                         else if (el_reason >= 3) reason = "SSM config incompatible with GPU pipeline";
@@ -3168,6 +3190,16 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                             uploaded, attempted);
                 } else {
                     fprintf(stderr, "INFO: GPU weights uploaded (%d/%d tensors)\n", uploaded, attempted);
+#ifdef PICOLM_CUDA
+                    /* KV streaming with an `auto` budget was sized before the pipeline/batch/scratch buffers
+                     * existed (it had to reserve blind); everything is allocated now, so hand the leftover VRAM
+                     * to the resident prefix. PICOLM_KV_STREAM_MARGIN_MIB (default 512) is kept free for
+                     * buffers that are allocated lazily at run time. */
+                    if (g_kv_stream_auto && m->gpu.kv_active) {
+                        const char *mg = getenv("PICOLM_KV_STREAM_MARGIN_MIB");
+                        picolm_gpu_kv_stream_grow(device, (size_t)(mg ? atoll(mg) : 512) << 20);
+                    }
+#endif
                 }
                 int tgpu = 0;
                 for (int t = 0; t < 512; t++) {

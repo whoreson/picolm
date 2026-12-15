@@ -26,6 +26,10 @@ typedef struct {
     void *wk;                                    /* kvs_wk_t* (copy threads), pageable mode only */
     long copy_seq[KVS_EVR];                      /* H2D job number of the copy for wave k (pageable mode) */
     long st_ctr;                                 /* store counter -> ev_st ring */
+    /* pageable mode, H2D: waves are staged by a few threads into a small pinned bounce ring, then DMA'd at full PCIe speed */
+#define KVS_NB 8
+    uint8_t *bounce[KVS_NB]; int nb; size_t bounce_bytes; gpuEvent_t ev_bounce[KVS_NB]; int bounce_valid[KVS_NB]; long bounce_ctr;
+    void *pool; int stage_threads;
     long *slot_wt_seq;                           /* [2][ord][T] D2H job number that last read each tail slot (pageable mode) */
     int *wb_valid;                               /* [ord] ev_wb recorded at least once */
     int *tail_pg;                                /* [ord][T_pages] page held by each tail slot, -1 none */
@@ -35,6 +39,14 @@ typedef struct {
     float *wstate; size_t wstate_cap;            /* FA3 chained state */
     int poison;
     unsigned long long st_waves, st_h2d_bytes, st_d2h_bytes, st_refill_pages;
+    double ms_stage, ms_bounce_wait, ms_main_wait, ms_drain;   /* PICOLM_KV_STREAM_STATS timing */
+    unsigned long long bytes_staged;
+#define KVS_TM 2048
+    /* PICOLM_KV_STREAM_STATS: every 5th wave is timed on the GPU: tm_s* = how long the compute stream stalled waiting for the
+     * wave's copy (READY), tm_d* = how long the DMA of the wave itself took (excluding its wait for the ring slot) */
+    gpuEvent_t tm_sa[KVS_TM], tm_sb[KVS_TM], tm_da[KVS_TM], tm_db[KVS_TM]; size_t tm_bytes[KVS_TM]; int tm_n; int tm_of_wave[KVS_EVR];
+    int stats; unsigned long long passes, snap_waves, snap_h2d, snap_staged;         /* PICOLM_KV_STREAM_STATS: periodic rate lines */
+    double last_ms, snap_stage, snap_bounce, snap_main, snap_drain;
 } kvs_state_t;
 static kvs_state_t g_kvs[PICOLM_GPU_MAX_DEVICES];
 static inline int kvs_active(int device) { return device >= 0 && device < PICOLM_GPU_MAX_DEVICES && g_kvs[device].on; }

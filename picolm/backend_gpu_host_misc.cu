@@ -2423,21 +2423,9 @@ picolm_gpu_kv_flush_to_cpu(uint8_t *cpu_k, uint8_t *cpu_v,
     gpu_device_ctx_t *ctx = find_ctx(device);
     if (!ctx || !select_ctx(ctx)) return 0;
     if (!g_kv_k_dev[device] || !g_kv_v_dev[device]) return 0;
-    if (kvs_active(device)) return 0;                 /* streamed KV: only the _dev FA3 path can consume it */
     if (!cpu_k || !cpu_v) return 0;
     if (n_pos < 1 || n_pos > max_seq) n_pos = max_seq;
-    if (kvs_active(device)) {                         /* write-through: the host mirror already holds everything */
-        kvs_state_t *st = &g_kvs[device];
-        kvs_drain_d2h(device);
-        if (cpu_k != st->host_k || cpu_v != st->host_v) {
-            for (int o = 0; o < n_attn_ord && o < st->n_ord; o++) {
-                memcpy(cpu_k + (size_t)o * max_seq * row_sz_k, st->host_k + (size_t)o * st->max_seq * st->row_k, (size_t)n_pos * row_sz_k);
-                memcpy(cpu_v + (size_t)o * max_seq * row_sz_v, st->host_v + (size_t)o * st->max_seq * st->row_v, (size_t)n_pos * row_sz_v);
-            }
-        }
-        kvwm_commit(&g_kv_host_valid[device], n_pos);
-        return 1;
-    }
+    if (kvs_active(device)) return kvs_flush_to_cpu(cpu_k, cpu_v, n_attn_ord, max_seq, n_pos, row_sz_k, row_sz_v, device);
     /* One strided copy per cache: n_attn_ord rows of n_pos * row_sz bytes,
      * max_seq * row_sz apart on both sides. */
     const int flushed_ok = gpu_ok(gpuMemcpy2D(cpu_k, (size_t)max_seq * row_sz_k, g_kv_k_dev[device], (size_t)max_seq * row_sz_k,
@@ -2470,21 +2458,7 @@ picolm_gpu_kv_sync_host(uint8_t *cpu_k, uint8_t *cpu_v,
     if (!g_kv_k_dev[device] || !g_kv_v_dev[device]) return 0;
     if (!cpu_k || !cpu_v) return 0;
     int from = 0, to = 0;
-    if (kvs_active(device)) {
-        kvs_state_t *st = &g_kvs[device];
-        kvs_drain_d2h(device);
-        if (cpu_k != st->host_k || cpu_v != st->host_v) {
-            if (!kvwm_plan_sync(g_kv_host_valid[device], pos_to, max_seq, &from, &to)) return 1;
-            for (int o = 0; o < n_attn_ord && o < st->n_ord; o++) {
-                memcpy(cpu_k + ((size_t)o * max_seq + from) * row_sz_k, st->host_k + ((size_t)o * st->max_seq + from) * st->row_k, (size_t)(to - from) * row_sz_k);
-                memcpy(cpu_v + ((size_t)o * max_seq + from) * row_sz_v, st->host_v + ((size_t)o * st->max_seq + from) * st->row_v, (size_t)(to - from) * row_sz_v);
-            }
-            kvwm_commit(&g_kv_host_valid[device], to);
-        } else {
-            kvwm_commit(&g_kv_host_valid[device], pos_to < max_seq ? pos_to : max_seq);
-        }
-        return 1;
-    }
+    if (kvs_active(device)) return kvs_sync_host(cpu_k, cpu_v, n_attn_ord, max_seq, pos_to, row_sz_k, row_sz_v, device);
     if (!kvwm_plan_sync(g_kv_host_valid[device], pos_to, max_seq, &from, &to))
         return 1;                                     /* host mirror already current up to pos_to */
     const size_t off_k = (size_t)from * row_sz_k, off_v = (size_t)from * row_sz_v;
@@ -2510,17 +2484,7 @@ picolm_gpu_kv_upload_from_cpu(const uint8_t *cpu_k, const uint8_t *cpu_v,
     if (!g_kv_k_dev[device] || !g_kv_v_dev[device]) return 0;
     if (!cpu_k || !cpu_v) return 0;
     kv_note_write(device, 0);                         /* conservative: whole-layer H2D */
-    if (kvs_active(device)) {                         /* the CPU cache becomes the mirror's content; devices refill lazily */
-        kvs_state_t *st = &g_kvs[device];
-        kvs_drain_d2h(device);
-        if (cpu_k != st->host_k)
-            for (int o = 0; o < n_attn_ord && o < st->n_ord; o++) {
-                memcpy(st->host_k + (size_t)o * st->max_seq * st->row_k, cpu_k + (size_t)o * max_seq_len * row_sz_k, (size_t)n_pos * row_sz_k);
-                memcpy(st->host_v + (size_t)o * st->max_seq * st->row_v, cpu_v + (size_t)o * max_seq_len * row_sz_v, (size_t)n_pos * row_sz_v);
-            }
-        kvs_invalidate_from(device, -1, 0);
-        return 1;
-    }
+    if (kvs_active(device)) return kvs_upload_from_cpu(cpu_k, cpu_v, n_attn_ord, max_seq_len, n_pos, row_sz_k, row_sz_v, device);
     /* Copy full layers (all positions), not just the written positions.
      * CPU KV cache layout: [layer][max_seq_len][kv_dim]. Each layer is
      * contiguous. GPU KV cache has the same layout. Copy full layers to

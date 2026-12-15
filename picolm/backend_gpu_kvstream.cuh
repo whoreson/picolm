@@ -20,6 +20,10 @@
  * Supported: full-attention layers only (no SWA), CUDA sm_80+ (FA3 prefill). Anything else is refused at
  * alloc time and the caller keeps the normal KV path. */
 
+#include <algorithm>
+#include <vector>
+/* picolm_gpu_kv_stream_alloc(): budget value meaning "smallest working arena, grow it later" */
+#define KVS_BUDGET_MIN ((size_t)1)
 #define KVS_FAIL(...) do { fprintf(stderr, "[KVS] FATAL: " __VA_ARGS__); fprintf(stderr, "\n"); fflush(stderr); exit(1); } while (0)
 
 /* ---------------------------------------------------------------- store-kernel launcher (shared) */
@@ -58,6 +62,7 @@ static inline uint8_t *kvs_host_row(kvs_state_t *st, int is_k, int ord, int pos)
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <chrono>
 
 /* ---------------------------------------------------------------- pageable mode: copy threads
  * When the host mirror cannot be page-locked (Windows caps page-locked memory per process, sometimes at ~1 GiB),
@@ -118,6 +123,91 @@ static void kvs_wk_idle(kvs_state_t *st, int h2d, int d2h)
     w->cv.wait(l, [&] { return (!h2d || w->h_done >= w->h_sub) && (!d2h || w->d_done >= w->d_sub); });
 }
 
+/* Small persistent pool for parallel memcpy: the calling thread works too. Chunks are claimed under the lock, so a helper
+ * can never run a stale job. */
+struct kvs_pool_t {
+    std::vector<std::thread> th; std::mutex mu; std::condition_variable cv_work, cv_done;
+    std::function<void(int)> fn; int next = 0, total = 0, finished = 0; unsigned gen = 0; bool stop = false;
+    explicit kvs_pool_t(int helpers) { for (int i = 0; i < helpers; i++) th.emplace_back([this] { loop(); }); }
+    ~kvs_pool_t() { { std::lock_guard<std::mutex> l(mu); stop = true; } cv_work.notify_all(); for (auto &t : th) t.join(); }
+    bool claim(std::function<void(int)> &f, int &c) {
+        std::lock_guard<std::mutex> l(mu);
+        if (next >= total) return false;
+        f = fn; c = next++; return true;
+    }
+    void work() {
+        std::function<void(int)> f; int c;
+        while (claim(f, c)) { f(c); std::lock_guard<std::mutex> l(mu); if (++finished >= total) cv_done.notify_all(); }
+    }
+    void loop() {
+        unsigned seen = 0;
+        for (;;) {
+            { std::unique_lock<std::mutex> l(mu); cv_work.wait(l, [&] { return stop || gen != seen; }); if (stop) return; seen = gen; }
+            work();
+        }
+    }
+    void run(int chunks, const std::function<void(int)> &f) {
+        if (th.empty() || chunks <= 1) { for (int c = 0; c < chunks; c++) f(c); return; }
+        { std::lock_guard<std::mutex> l(mu); fn = f; total = chunks; finished = 0; next = 0; gen++; }
+        cv_work.notify_all();
+        work();
+        std::unique_lock<std::mutex> l(mu);
+        cv_done.wait(l, [&] { return finished >= total; });
+    }
+};
+/* copy two regions (K rows, V rows) in parallel */
+static void kvs_par_copy2(kvs_pool_t *pool, uint8_t *d1, const uint8_t *s1, size_t n1, uint8_t *d2, const uint8_t *s2, size_t n2)
+{
+    const size_t min_chunk = (size_t)512 << 10;
+    const int nth = pool ? (int)pool->th.size() + 1 : 1;
+    int c1 = (int)std::min<size_t>((size_t)nth, std::max<size_t>(1, n1 / min_chunk)), c2 = (int)std::min<size_t>((size_t)nth, std::max<size_t>(1, n2 / min_chunk));
+    if (!pool || (n1 + n2) < 2 * min_chunk) { memcpy(d1, s1, n1); memcpy(d2, s2, n2); return; }
+    pool->run(c1 + c2, [=](int c) {
+        const bool first = c < c1; const int i = first ? c : c - c1, cn = first ? c1 : c2;
+        const size_t n = first ? n1 : n2, a = n * (size_t)i / (size_t)cn, b = n * (size_t)(i + 1) / (size_t)cn;
+        memcpy((first ? d1 : d2) + a, (first ? s1 : s2) + a, b - a);
+    });
+}
+
+static double kvs_now_ms();
+static void kvs_stats_tick(kvs_state_t *st)
+{
+    if (!st->stats) return;
+    if (++st->passes % 64) return;
+    const double now = kvs_now_ms();
+    if (st->last_ms > 0 && st->st_waves > st->snap_waves) {
+        const double dt = now - st->last_ms, mib = (double)(st->st_h2d_bytes - st->snap_h2d) / 1048576.0;
+        fprintf(stderr, "[KVS] last 64 passes: %.0f ms, %llu waves, %.0f MiB streamed = %.1f GB/s", dt, st->st_waves - st->snap_waves, mib, mib * 1.048576 / dt);
+        if (st->pageable) {
+            const double dstage = st->ms_stage - st->snap_stage;
+            fprintf(stderr, "; staging memcpy %.1f GB/s (%.0f ms), bounce-slot wait %.0f ms, main waited %.0f ms for copies + %.0f ms for write-backs",
+                    dstage > 0 ? (double)(st->bytes_staged - st->snap_staged) / (dstage * 1e6) : 0.0, dstage, st->ms_bounce_wait - st->snap_bounce,
+                    st->ms_main_wait - st->snap_main, st->ms_drain - st->snap_drain);
+        }
+        fprintf(stderr, "\n");
+        if (st->tm_n > 0) {                                  /* GPU-side view, from the timed sample of waves */
+            double stall = 0, dma = 0, bytes = 0; int n = 0;
+            for (int i = 0; i < st->tm_n; i++) {
+                float a = 0, b = 0;
+                gpuEventSynchronize(st->tm_sb[i]); gpuEventSynchronize(st->tm_db[i]);
+                if (gpuEventElapsedTime(&a, st->tm_sa[i], st->tm_sb[i]) != gpuSuccess || gpuEventElapsedTime(&b, st->tm_da[i], st->tm_db[i]) != gpuSuccess) { gpuGetLastError(); continue; }
+                stall += a; dma += b; bytes += (double)st->tm_bytes[i]; n++;
+            }
+            if (n) fprintf(stderr, "[KVS]   GPU view (%d timed waves): compute stream stalled %.0f us/wave waiting for copies (~%.0f ms per pass); "
+                                   "DMA to VRAM took %.0f us/wave = %.1f GB/s\n", n, stall / n * 1000.0,
+                           stall / n * (double)(st->st_waves - st->snap_waves) / 64.0, dma / n * 1000.0, dma > 0 ? bytes / (dma * 1e6) : 0.0);
+        }
+    }
+    st->tm_n = 0;
+    st->last_ms = now; st->snap_waves = st->st_waves; st->snap_h2d = st->st_h2d_bytes; st->snap_stage = st->ms_stage; st->snap_bounce = st->ms_bounce_wait;
+    st->snap_main = st->ms_main_wait; st->snap_drain = st->ms_drain; st->snap_staged = st->bytes_staged;
+}
+
+static double kvs_now_ms()
+{
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 static void kvs_drain_d2h(int device)
 {
     kvs_state_t *st = &g_kvs[device];
@@ -141,20 +231,29 @@ static void kvs_free(int device)
         delete w; st->wk = NULL;
     }
     gpuDeviceSynchronize();
+    if (st->pool) { delete (kvs_pool_t *)st->pool; st->pool = NULL; }
+    for (int i = 0; i < KVS_NB; i++) { if (st->bounce[i]) gpuFreeHost(st->bounce[i]); if (st->ev_bounce[i]) gpuEventDestroy(st->ev_bounce[i]); }
     /* res_k/res_v ARE g_kv_k_dev/g_kv_v_dev: picolm_gpu_kv_free()/the next alloc owns them */
     gpuFree(st->tail_k); gpuFree(st->tail_v);
     for (int i = 0; i < KVS_MAXS; i++) { if (st->ring_k[i]) gpuFree(st->ring_k[i]); if (st->ring_v[i]) gpuFree(st->ring_v[i]); }
     if (st->wstate) gpuFree(st->wstate);
     for (int i = 0; i < KVS_EVR; i++) { if (st->ev_ready[i]) gpuEventDestroy(st->ev_ready[i]); if (st->ev_free[i]) gpuEventDestroy(st->ev_free[i]); if (st->ev_st[i]) gpuEventDestroy(st->ev_st[i]); }
     if (st->ev_store) gpuEventDestroy(st->ev_store);
+    for (int i = 0; i < KVS_TM; i++) { if (st->tm_sa[i]) gpuEventDestroy(st->tm_sa[i]); if (st->tm_sb[i]) gpuEventDestroy(st->tm_sb[i]); if (st->tm_da[i]) gpuEventDestroy(st->tm_da[i]); if (st->tm_db[i]) gpuEventDestroy(st->tm_db[i]); }
     if (st->ev_wb) { for (int o = 0; o < st->n_ord; o++) if (st->ev_wb[o]) gpuEventDestroy(st->ev_wb[o]); free(st->ev_wb); }
     if (st->s_h2d) gpuStreamDestroy(st->s_h2d);
     if (st->s_d2h) gpuStreamDestroy(st->s_d2h);
     for (int i = 0; i < st->reg_n; i++) gpuHostUnregister(st->reg_ptrs[i]);
     free(st->wb_valid); free(st->tail_pg); free(st->res_valid); free(st->slot_wt_seq);
-    if (getenv("PICOLM_KV_STREAM_STATS"))
-        fprintf(stderr, "[KVS] waves=%llu H2D=%.1f MiB D2H=%.1f MiB refilled_pages=%llu\n", st->st_waves,
-                st->st_h2d_bytes / 1048576.0, st->st_d2h_bytes / 1048576.0, st->st_refill_pages);
+    if (getenv("PICOLM_KV_STREAM_STATS")) {
+        fprintf(stderr, "[KVS] waves=%llu H2D=%.1f MiB D2H=%.1f MiB refilled_pages=%llu resident=%d tok\n", st->st_waves,
+                st->st_h2d_bytes / 1048576.0, st->st_d2h_bytes / 1048576.0, st->st_refill_pages, st->plan.R);
+        if (st->pageable)
+            fprintf(stderr, "[KVS] copy threads: staging memcpy %.0f ms (%.1f GB/s), waiting for a free bounce slot %.0f ms; "
+                            "main thread waited %.0f ms for copies to be issued and %.0f ms for write-backs at pass start\n",
+                    st->ms_stage, st->ms_stage > 0 ? st->bytes_staged / (st->ms_stage * 1e6) : 0.0, st->ms_bounce_wait,
+                    st->ms_main_wait, st->ms_drain);
+    }
     memset(st, 0, sizeof(*st));
     g_kv_host_valid[device] = 0;
 }
@@ -241,6 +340,31 @@ static int kvs_register_host(kvs_state_t *st, void *base, size_t bytes)
     return 1;
 }
 
+/* How fast can this machine move pinned host memory into VRAM? Times a few wave-sized DMAs (page-locked source: the first bounce
+ * slot when there is one, else the page-locked mirror). This is the ceiling for decode once the context outgrows the resident
+ * prefix; a Gen4 x16 link gives ~22-25 GB/s, Gen3 x16 / Gen4 x8 ~11-13, Gen3 x8 / Gen4 x4 ~6-7. Not measured in pageable-without-bounce mode. */
+static void kvs_probe_h2d(kvs_state_t *st, size_t wave_rows)
+{
+    const uint8_t *sk = NULL, *sv = NULL;
+    const size_t nk = wave_rows * st->row_k, nv = wave_rows * st->row_v;
+    if (st->nb > 0 && st->bounce[0]) { sk = st->bounce[0]; sv = st->bounce[0] + nk; }
+    else if (!st->pageable) { sk = st->host_k; sv = st->host_v; }
+    if (!sk || !st->ring_k[0] || !st->ring_v[0]) return;
+    for (int w = 0; w < 2; w++) {                          /* warm-up, then measure */
+        const double t0 = kvs_now_ms();
+        const int reps = w ? 8 : 1;
+        for (int r = 0; r < reps; r++) {
+            gpuMemcpyAsync(st->ring_k[0], sk, nk, gpuMemcpyHostToDevice, st->s_h2d);
+            gpuMemcpyAsync(st->ring_v[0], sv, nv, gpuMemcpyHostToDevice, st->s_h2d);
+        }
+        gpuStreamSynchronize(st->s_h2d);
+        const double ms = kvs_now_ms() - t0;
+        if (w) fprintf(stderr, "INFO: KV streaming: measured pinned host->VRAM copy rate: %.1f GB/s (%d x %.1f MiB in %.1f ms)\n",
+                       ms > 0 ? (double)reps * (nk + nv) / (ms * 1e6) : 0.0, reps, (nk + nv) / 1048576.0, ms);
+    }
+    gpuGetLastError();
+}
+
 /* Returns 0 = failed / unsupported (caller keeps the normal path), 1 = streaming active,
  * 2 = the whole cache fits in `budget` (caller should use the normal allocation). */
 extern "C" int
@@ -264,6 +388,12 @@ picolm_gpu_kv_stream_alloc(size_t budget, int n_ord, size_t row_k, size_t row_v,
     { const char *e = getenv("PICOLM_KV_STREAM_WAVE");  if (e && atoi(e) >= KVS_PAGE) W = atoi(e); }
     kvs_state_t *st = &g_kvs[device];
     memset(st, 0, sizeof(*st));
+    if (budget == KVS_BUDGET_MIN) {
+        /* `auto`: the smallest arena that works (tail + ring, no resident prefix). The resident prefix is grown afterwards
+         * by picolm_gpu_kv_stream_grow() into the VRAM that is REALLY left once every other buffer exists. */
+        const int Tp = std::max(2, (ubatch + KVS_PAGE - 1) / KVS_PAGE + 1), Wp = std::max(1, (W + KVS_PAGE - 1) / KVS_PAGE);
+        budget = (row_k + row_v) * (size_t)n_ord * (size_t)Tp * KVS_PAGE + (row_k + row_v) * (size_t)std::max(S, 2) * (size_t)Wp * KVS_PAGE + 1;
+    }
     if (!kvs_plan_make(&st->plan, budget, n_ord, row_k, row_v, max_seq, ubatch, S, W)) {
         fprintf(stderr, "INFO: KV streaming: %.0f MiB is too small for tail+ring (min needed ~%.0f MiB)\n",
                 budget / 1048576.0, ((double)(row_k + row_v) * n_ord * (ubatch + 2 * KVS_PAGE)) / 1048576.0);
@@ -274,6 +404,8 @@ picolm_gpu_kv_stream_alloc(size_t budget, int n_ord, size_t row_k, size_t row_v,
     st->n_ord = n_ord; st->max_seq = max_seq; st->row_k = row_k; st->row_v = row_v;
     st->host_k = (uint8_t *)host_k; st->host_v = (uint8_t *)host_v;
     st->poison = getenv("PICOLM_KV_STREAM_POISON") ? 1 : 0;
+    st->stats = getenv("PICOLM_KV_STREAM_STATS") ? 1 : 0;
+    for (int i = 0; i < KVS_EVR; i++) st->tm_of_wave[i] = -1;
 
     /* page-lock the host mirror: cudaMemcpyAsync from pageable memory silently degrades to a synchronous
      * staged copy, which would serialise the whole pipeline. */
@@ -326,6 +458,10 @@ picolm_gpu_kv_stream_alloc(size_t budget, int n_ord, size_t row_k, size_t row_v,
         st->slot_wt_seq = (long *)calloc((size_t)2 * n_ord * p->T_pages, sizeof(long));
         if (!st->ev_wb || !st->wb_valid || !st->res_valid || !st->tail_pg || !st->slot_wt_seq) ok = 0;
         for (int o = 0; ok && o < n_ord; o++) ok &= gpu_ok(gpuEventCreateWithFlags(&st->ev_wb[o], gpuEventDisableTiming), "kvs event");
+        if (ok && st->stats)
+            for (int i = 0; ok && i < KVS_TM; i++)
+                ok &= gpu_ok(gpuEventCreate(&st->tm_sa[i]), "kvs timing event") && gpu_ok(gpuEventCreate(&st->tm_sb[i]), "kvs timing event")
+                   && gpu_ok(gpuEventCreate(&st->tm_da[i]), "kvs timing event") && gpu_ok(gpuEventCreate(&st->tm_db[i]), "kvs timing event");
         for (int i = 0; ok && i < n_ord * p->T_pages; i++) st->tail_pg[i] = -1;
     }
     if (!ok) {
@@ -349,16 +485,42 @@ picolm_gpu_kv_stream_alloc(size_t budget, int n_ord, size_t row_k, size_t row_v,
     }
     kvs_sched_init(&st->sched, p);
     if (st->pageable) {
+        /* Staging: a few threads copy mirror -> pinned bounce slots (CPU memory bandwidth is far above PCIe), then the DMA
+         * to the ring runs at full PCIe speed. Without it the driver stages pageable copies single-threaded (~7 GB/s). */
+        int nthr = 4;
+        { unsigned hw = std::thread::hardware_concurrency(); if (hw && hw / 4 < (unsigned)nthr) nthr = (int)std::max(2u, hw / 4); }
+        { const char *e = getenv("PICOLM_KV_STREAM_STAGE_THREADS"); if (e) nthr = atoi(e); }
+        int nb = 4;
+        { const char *e = getenv("PICOLM_KV_STREAM_BOUNCE_SLOTS"); if (e) nb = atoi(e); }
+        if (nb > KVS_NB) nb = KVS_NB;
+        st->bounce_bytes = wave_rows * (row_k + row_v);
+        if (nthr >= 1 && nb >= 2) {
+            int got = 0, okb = 1;
+            for (int i = 0; i < nb && okb; i++) {
+                if (gpuMallocHost((void **)&st->bounce[i], st->bounce_bytes) != gpuSuccess) { gpuGetLastError(); st->bounce[i] = NULL; okb = 0; break; }
+                if (gpuEventCreateWithFlags(&st->ev_bounce[i], gpuEventDisableTiming) != gpuSuccess) { gpuFreeHost(st->bounce[i]); st->bounce[i] = NULL; okb = 0; break; }
+                got++;
+            }
+            if (!okb || got < 2) {
+                for (int i = 0; i < KVS_NB; i++) { if (st->bounce[i]) { gpuFreeHost(st->bounce[i]); st->bounce[i] = NULL; } if (st->ev_bounce[i]) { gpuEventDestroy(st->ev_bounce[i]); st->ev_bounce[i] = 0; } }
+                fprintf(stderr, "INFO: KV streaming: could not page-lock %d x %.0f MiB bounce buffers; falling back to driver-staged copies (slower)\n", nb, st->bounce_bytes / 1048576.0);
+                st->nb = 0;
+            } else {
+                st->nb = got; st->stage_threads = nthr;
+                st->pool = new kvs_pool_t(nthr - 1);
+            }
+        }
         kvs_wk_t *w = new kvs_wk_t(); w->device = device; st->wk = w;
         w->th = std::thread(kvs_wk_loop, w, 1); w->td = std::thread(kvs_wk_loop, w, 0);
     }
+    kvs_probe_h2d(st, wave_rows);                         /* after the bounce buffers exist */
     st->on = 1;
     g_kv_host_valid[device] = 0;
     fprintf(stderr, "INFO: KV streaming ON: budget %.0f MiB = resident %d tok (%.0f MiB) + tail %d tok (%.0f MiB) + ring %d x %d tok (%.0f MiB); "
                     "context %d tok, host mirror %.2f GiB %s%s\n",
             budget / 1048576.0, p->R, p->bytes_resident / 1048576.0, p->T_pages * KVS_PAGE, p->bytes_tail / 1048576.0,
             p->S, p->W_pages * KVS_PAGE, p->bytes_ring / 1048576.0, max_seq, ((double)max_seq * n_ord * (row_k + row_v)) / 1073741824.0,
-            st->pageable ? "PAGEABLE (copy threads)" : "pinned", st->poison ? " [POISON]" : "");
+            st->pageable ? (st->nb ? "PAGEABLE (staged: parallel copy -> pinned bounce)" : "PAGEABLE (driver-staged copies)") : "pinned", st->poison ? " [POISON]" : "");
     return 1;
 #endif
 }
@@ -516,22 +678,46 @@ static void kvs_exec_copy(gpu_device_ctx_t *ctx, kvs_state_t *st, const kvs_op_t
     const int slot = o->slot, rows = o->t_hi - o->t_lo;
     st->st_h2d_bytes += (size_t)rows * (st->row_k + st->row_v);
     st->st_waves++;
+    const int tmi = (st->stats && (o->wave % 5) == 0 && st->tm_n < KVS_TM) ? st->tm_n++ : -1;
+    st->tm_of_wave[o->wave % KVS_EVR] = tmi;
+    if (tmi >= 0) st->tm_bytes[tmi] = (size_t)rows * (st->row_k + st->row_v);
     if (st->pageable) {
         /* the copy thread issues the (staged, possibly blocking) copies and records READY(k); the main thread
          * waits for that record before it enqueues the kernel's wait (see kvs_layer) */
         const kvs_op_t op = *o; kvs_state_t *s = st; kvs_wk_t *w = (kvs_wk_t *)st->wk;
         st->copy_seq[o->wave % KVS_EVR] = kvs_wk_submit(st, 1, [=] {
-            if (op.wait_wave_free >= 0) gpuStreamWaitEvent(s->s_h2d, s->ev_free[op.wait_wave_free % KVS_EVR], 0);   /* FREE(k-S) */
-            if (gpuMemcpyAsync(s->ring_k[op.slot], kvs_host_row(s, 1, op.ord, op.t_lo), (size_t)rows * s->row_k, gpuMemcpyHostToDevice, s->s_h2d) != gpuSuccess) w->err = 1;
-            if (gpuMemcpyAsync(s->ring_v[op.slot], kvs_host_row(s, 0, op.ord, op.t_lo), (size_t)rows * s->row_v, gpuMemcpyHostToDevice, s->s_h2d) != gpuSuccess) w->err = 1;
+            const uint8_t *hk = kvs_host_row(s, 1, op.ord, op.t_lo), *hv = kvs_host_row(s, 0, op.ord, op.t_lo);
+            const size_t nk = (size_t)rows * s->row_k, nv = (size_t)rows * s->row_v;
+            if (s->nb > 0) {
+                /* stage into a pinned bounce slot (waits for the DMA that last used it), then a real async DMA */
+                const int bi = (int)(s->bounce_ctr++ % s->nb);
+                const double t0 = kvs_now_ms();
+                if (s->bounce_valid[bi]) gpuEventSynchronize(s->ev_bounce[bi]);
+                const double t1 = kvs_now_ms();
+                uint8_t *bk = s->bounce[bi], *bv = bk + nk;
+                kvs_par_copy2((kvs_pool_t *)s->pool, bk, hk, nk, bv, hv, nv);
+                s->ms_bounce_wait += t1 - t0; s->ms_stage += kvs_now_ms() - t1; s->bytes_staged += nk + nv;
+                if (op.wait_wave_free >= 0) gpuStreamWaitEvent(s->s_h2d, s->ev_free[op.wait_wave_free % KVS_EVR], 0);   /* FREE(k-S) */
+                if (tmi >= 0) gpuEventRecord(s->tm_da[tmi], s->s_h2d);
+                if (gpuMemcpyAsync(s->ring_k[op.slot], bk, nk, gpuMemcpyHostToDevice, s->s_h2d) != gpuSuccess) w->err = 1;
+                if (gpuMemcpyAsync(s->ring_v[op.slot], bv, nv, gpuMemcpyHostToDevice, s->s_h2d) != gpuSuccess) w->err = 1;
+                if (tmi >= 0) gpuEventRecord(s->tm_db[tmi], s->s_h2d);
+                gpuEventRecord(s->ev_bounce[bi], s->s_h2d); s->bounce_valid[bi] = 1;                                  /* bounce slot reusable after the DMA */
+            } else {
+                if (op.wait_wave_free >= 0) gpuStreamWaitEvent(s->s_h2d, s->ev_free[op.wait_wave_free % KVS_EVR], 0);   /* FREE(k-S) */
+                if (gpuMemcpyAsync(s->ring_k[op.slot], hk, nk, gpuMemcpyHostToDevice, s->s_h2d) != gpuSuccess) w->err = 1;
+                if (gpuMemcpyAsync(s->ring_v[op.slot], hv, nv, gpuMemcpyHostToDevice, s->s_h2d) != gpuSuccess) w->err = 1;
+            }
             gpuEventRecord(s->ev_ready[op.wave % KVS_EVR], s->s_h2d);                                              /* READY(k) */
         });
         return;
     }
     if (o->wait_wave_free >= 0) gpuStreamWaitEvent(st->s_h2d, st->ev_free[o->wait_wave_free % KVS_EVR], 0);   /* FREE(k-S) */
     if (st->wb_valid[o->ord])   gpuStreamWaitEvent(st->s_h2d, st->ev_wb[o->ord], 0);                          /* host rows final */
+    if (tmi >= 0) gpuEventRecord(st->tm_da[tmi], st->s_h2d);
     gpu_ok(gpuMemcpyAsync(st->ring_k[slot], kvs_host_row(st, 1, o->ord, o->t_lo), (size_t)rows * st->row_k, gpuMemcpyHostToDevice, st->s_h2d), "kvs wave K");
     gpu_ok(gpuMemcpyAsync(st->ring_v[slot], kvs_host_row(st, 0, o->ord, o->t_lo), (size_t)rows * st->row_v, gpuMemcpyHostToDevice, st->s_h2d), "kvs wave V");
+    if (tmi >= 0) gpuEventRecord(st->tm_db[tmi], st->s_h2d);
     gpuEventRecord(st->ev_ready[o->wave % KVS_EVR], st->s_h2d);                                                /* READY(k) */
     (void)ctx;
 }
@@ -547,7 +733,8 @@ static int kvs_layer(gpu_device_ctx_t *ctx, kvs_state_t *st, int device, int ord
     if (ord < 0 || ord >= st->n_ord) return 0;
     if (!st->pass_active || ord <= st->last_ord || n != st->pass_n) {
         if (ord != 0) KVS_FAIL("attention pass began at layer ordinal %d (expected 0); streaming needs every attention layer in order", ord);
-        if (st->pageable) kvs_wk_idle(st, 0, 1);      /* waves of this pass read rows written back by EARLIER passes */
+        if (st->pageable) { const double t0 = kvs_now_ms(); kvs_wk_idle(st, 0, 1); st->ms_drain += kvs_now_ms() - t0; }   /* waves of this pass read rows written back by EARLIER passes */
+        kvs_stats_tick(st);
         kvs_sched_begin_pass(&st->sched, 0, st->n_ord, n);
         st->pass_active = 1; st->pass_n = n;
     }
@@ -572,8 +759,11 @@ static int kvs_layer(gpu_device_ctx_t *ctx, kvs_state_t *st, int device, int ord
         const kvs_span_t *w = &sp[first_wave + ki];
         if (o->ord != ord || o->t_lo != w->t_lo || o->t_hi != w->t_hi)
             KVS_FAIL("schedule/span mismatch: op (ord %d [%d,%d)) vs layer %d span [%d,%d)", o->ord, o->t_lo, o->t_hi, ord, w->t_lo, w->t_hi);
-        if (st->pageable) kvs_wk_wait(st, 1, st->copy_seq[o->wave % KVS_EVR]);           /* copy thread has recorded READY(k) */
+        if (st->pageable) { const double t0 = kvs_now_ms(); kvs_wk_wait(st, 1, st->copy_seq[o->wave % KVS_EVR]); st->ms_main_wait += kvs_now_ms() - t0; }   /* copy thread has recorded READY(k) */
+        const int tmi = st->tm_of_wave[o->wave % KVS_EVR];
+        if (tmi >= 0) gpuEventRecord(st->tm_sa[tmi], ctx->stream);
         gpuStreamWaitEvent(ctx->stream, st->ev_ready[o->wave % KVS_EVR], 0);             /* READY(k) */
+        if (tmi >= 0) gpuEventRecord(st->tm_sb[tmi], ctx->stream);
         const uint8_t *kp, *vp; kvs_span_ptrs(st, ord, w, o->slot, &kp, &vp);
         if (!fn(u, w, launched++, ns, kp, vp)) return 0;
         gpuEventRecord(st->ev_free[o->wave % KVS_EVR], ctx->stream);                     /* FREE(k) */
@@ -722,5 +912,126 @@ static int kvs_attn_prefill(float *xb_out_dev, const float *q_dev, int ord, int 
     }
     if (!kvs_layer(ctx, st, device, ord, n, kvs_pf_launch, &d, sp, ns)) return 0;
     gpu_dispatch_print("attn_prefill_stream_fa3");
+    return 1;
+}
+
+/* ---------------------------------------------------------------- host-visible mirror API (slot save/restore, CPU fallback)
+ * The wrappers in backend_gpu_host_misc.cu only dispatch here, so these are exercised by tests/kvstream_mock.cpp. */
+
+/* Write-through already keeps the host mirror current: "flush" = wait for the write-back to land, then (only when the
+ * caller wants the rows in a DIFFERENT buffer) copy them out. /slots save passes the mirror itself. */
+static int kvs_flush_to_cpu(uint8_t *cpu_k, uint8_t *cpu_v, int n_attn_ord, int max_seq, int n_pos,
+                            size_t row_sz_k, size_t row_sz_v, int device)
+{
+    kvs_state_t *st = &g_kvs[device];
+    if (!cpu_k || !cpu_v) return 0;
+    if (n_pos < 1 || n_pos > max_seq) n_pos = max_seq;
+    kvs_drain_d2h(device);
+    if (cpu_k != st->host_k || cpu_v != st->host_v) {
+        if (row_sz_k != st->row_k || row_sz_v != st->row_v) return 0;
+        for (int o = 0; o < n_attn_ord && o < st->n_ord; o++) {
+            memcpy(cpu_k + (size_t)o * max_seq * row_sz_k, st->host_k + (size_t)o * st->max_seq * st->row_k, (size_t)n_pos * row_sz_k);
+            memcpy(cpu_v + (size_t)o * max_seq * row_sz_v, st->host_v + (size_t)o * st->max_seq * st->row_v, (size_t)n_pos * row_sz_v);
+        }
+    }
+    kvwm_commit(&g_kv_host_valid[device], n_pos);
+    return 1;
+}
+
+static int kvs_sync_host(uint8_t *cpu_k, uint8_t *cpu_v, int n_attn_ord, int max_seq, int pos_to,
+                         size_t row_sz_k, size_t row_sz_v, int device)
+{
+    kvs_state_t *st = &g_kvs[device];
+    int from = 0, to = 0;
+    kvs_drain_d2h(device);
+    if (cpu_k != st->host_k || cpu_v != st->host_v) {
+        if (row_sz_k != st->row_k || row_sz_v != st->row_v) return 0;
+        if (!kvwm_plan_sync(g_kv_host_valid[device], pos_to, max_seq, &from, &to)) return 1;
+        for (int o = 0; o < n_attn_ord && o < st->n_ord; o++) {
+            memcpy(cpu_k + ((size_t)o * max_seq + from) * row_sz_k, st->host_k + ((size_t)o * st->max_seq + from) * st->row_k, (size_t)(to - from) * row_sz_k);
+            memcpy(cpu_v + ((size_t)o * max_seq + from) * row_sz_v, st->host_v + ((size_t)o * st->max_seq + from) * st->row_v, (size_t)(to - from) * row_sz_v);
+        }
+        kvwm_commit(&g_kv_host_valid[device], to);
+    } else {
+        kvwm_commit(&g_kv_host_valid[device], pos_to < max_seq ? pos_to : max_seq);
+    }
+    return 1;
+}
+
+/* The CPU-side cache (just filled by kvcache_load / a CLI --cache restore) becomes the mirror's content; the device
+ * copies are forgotten and refilled lazily by the next attention pass. */
+static int kvs_upload_from_cpu(const uint8_t *cpu_k, const uint8_t *cpu_v, int n_attn_ord, int max_seq_len, int n_pos,
+                               size_t row_sz_k, size_t row_sz_v, int device)
+{
+    kvs_state_t *st = &g_kvs[device];
+    if (!cpu_k || !cpu_v) return 0;
+    if (n_pos < 1 || n_pos > max_seq_len) n_pos = max_seq_len;
+    kvs_drain_d2h(device);
+    if (cpu_k != st->host_k || cpu_v != st->host_v) {
+        if (row_sz_k != st->row_k || row_sz_v != st->row_v) return 0;
+        for (int o = 0; o < n_attn_ord && o < st->n_ord; o++) {
+            memcpy(st->host_k + (size_t)o * st->max_seq * st->row_k, cpu_k + (size_t)o * max_seq_len * row_sz_k, (size_t)n_pos * row_sz_k);
+            memcpy(st->host_v + (size_t)o * st->max_seq * st->row_v, cpu_v + (size_t)o * max_seq_len * row_sz_v, (size_t)n_pos * row_sz_v);
+        }
+    }
+    kvs_invalidate_from(device, -1, 0);
+    return 1;
+}
+
+/* ---------------------------------------------------------------- grow the resident prefix into leftover VRAM
+ * The arena is sized BEFORE the pipeline / prefill-batch / Q8-scratch buffers exist, so `auto` has to reserve room for
+ * them blind. Once everything else is allocated, whatever is still free (minus a safety margin for lazily allocated
+ * scratch) is worth more as resident prefix than as headroom: every resident token is a token that no longer crosses
+ * PCIe on every decode step. The resident arena is only a CACHE of the host mirror, so this is safe: free it, allocate
+ * a bigger one, and let the next attention pass refill it lazily. Returns 1 if the cache is usable afterwards. */
+extern "C" int picolm_gpu_kv_stream_grow(int device, size_t margin_bytes)
+{
+    if (!kvs_active(device)) return 0;
+    kvs_state_t *st = &g_kvs[device];
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    kvs_plan_t *p = &st->plan;
+    const size_t per_page = (st->row_k + st->row_v) * (size_t)st->n_ord * KVS_PAGE;
+    const double tok_per_mib = 1048576.0 / ((double)per_page / KVS_PAGE);
+    const int maxp = (st->max_seq + KVS_PAGE - 1) / KVS_PAGE, cur = p->R / KVS_PAGE;
+    size_t fb = 0, tb = 0;
+    gpuMemGetInfo(&fb, &tb);
+    fprintf(stderr, "INFO: KV streaming: VRAM free after all buffers were allocated: %.0f MiB (kept free as margin: %.0f MiB); resident prefix is %d tok\n",
+            fb / 1048576.0, margin_bytes / 1048576.0, p->R);
+    if (cur >= maxp) { fprintf(stderr, "INFO: KV streaming: the whole %d-token context is already resident\n", st->max_seq); return 1; }
+    if (fb <= margin_bytes || (fb - margin_bytes) / per_page < 1) {
+        fprintf(stderr, "INFO: KV streaming: NO spare VRAM to grow the resident prefix (free %.0f MiB, margin %.0f MiB): the cold part of the context will be streamed "
+                        "on every step. Each extra 100 MiB would keep ~%.0f more tokens resident. Options: lower PICOLM_KV_STREAM_MARGIN_MIB (risk: OOM in lazily "
+                        "allocated buffers), a smaller model/quant, a smaller -c, or a smaller KV type (tq4/tq4 holds ~1.9x more tokens per MiB than q8_0/q8_0).\n",
+                fb / 1048576.0, margin_bytes / 1048576.0, 100.0 * tok_per_mib);
+        return 1;
+    }
+    const size_t spare = fb - margin_bytes;
+    long add = (long)(spare / per_page);
+    if (add > maxp - cur) add = maxp - cur;
+    gpuDeviceSynchronize();
+    gpuFree(st->res_k); gpuFree(st->res_v);
+    st->res_k = st->res_v = NULL; g_kv_k_dev[device] = NULL; g_kv_v_dev[device] = NULL;
+    int pages = cur + (int)add;
+    uint8_t *nk = NULL, *nv = NULL;
+    for (;;) {
+        const size_t bk = (size_t)pages * KVS_PAGE * st->n_ord * st->row_k, bv = (size_t)pages * KVS_PAGE * st->n_ord * st->row_v;
+        const int e1 = (int)gpuMalloc((void **)&nk, bk ? bk : 256);
+        const int e2 = e1 == gpuSuccess ? (int)gpuMalloc((void **)&nv, bv ? bv : 256) : e1;
+        if (e1 == gpuSuccess && e2 == gpuSuccess) break;
+        gpuGetLastError();
+        if (nk) { gpuFree(nk); nk = NULL; } if (nv) { gpuFree(nv); nv = NULL; }
+        if (pages <= cur) KVS_FAIL("could not re-allocate the %d-token resident KV prefix that was just freed", p->R);
+        pages = cur + (pages - cur) / 2;                  /* the estimate was optimistic: halve the growth and retry */
+    }
+    if (st->poison) { gpuMemset(nk, 0xFF, (size_t)pages * KVS_PAGE * st->n_ord * st->row_k); gpuMemset(nv, 0xFF, (size_t)pages * KVS_PAGE * st->n_ord * st->row_v); }
+    st->res_k = nk; st->res_v = nv;
+    g_kv_k_dev[device] = (uint16_t *)nk; g_kv_v_dev[device] = (uint16_t *)nv;
+    g_kv_k_cap[device] = (size_t)pages * KVS_PAGE * st->n_ord * st->row_k; g_kv_v_cap[device] = (size_t)pages * KVS_PAGE * st->n_ord * st->row_v;
+    p->R = pages * KVS_PAGE;
+    p->bytes_resident = per_page * (size_t)pages;
+    for (int o = 0; o < st->n_ord; o++) st->res_valid[o] = 0;        /* refilled lazily from the host mirror */
+    fprintf(stderr, "INFO: KV streaming: resident prefix grown to %d tokens (%.0f MiB) using the VRAM left after all buffers were allocated"
+                    " (margin %.0f MiB)\n", p->R, p->bytes_resident / 1048576.0, margin_bytes / 1048576.0);
     return 1;
 }

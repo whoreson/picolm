@@ -570,6 +570,12 @@ test-attn-hmma-gpu: tests/test_attn_hmma_gpu.cu backend_gpu_kernels-cuda.o
 test-kv-stream: tests/test_kv_stream.c backend_kv_stream.h
 	$(CC) -std=c99 -O2 -Wall -I. -o test_kv_stream tests/test_kv_stream.c
 
+.PHONY: check-kvs-wrappers
+# Static check that every kvs_active() branch in backend_gpu_host_misc.cu is in the right function and dispatches to
+# the right kvs_* implementation (a misplaced `return 0` there once silently broke /slots save).
+check-kvs-wrappers: tests/check_kvs_wrappers.py backend_gpu_host_misc.cu
+	python3 tests/check_kvs_wrappers.py backend_gpu_host_misc.cu
+
 .PHONY: test-kv-stream-mock
 # Compiles the REAL backend_gpu_kvstream.cuh on the CPU against a mock GPU runtime (lazy streams, exact event
 # semantics, random interleavings, garbage/NaN-filled fresh allocations) and checks decode + FA3-chained prefill
