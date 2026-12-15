@@ -1774,7 +1774,7 @@ static int dsv41_compressor_step(const model_t *m, const dsv41_layer_weights_t *
 
 #if defined(PICOLM_AVX512)
 /* NV = nh_idx / 16 zmm registers of per-head accumulators per row. */
-static inline __attribute__((always_inline)) void dsv41_idx_rows(
+static inline PICOLM_ALWAYS_INLINE void dsv41_idx_rows(
     const int NV, const int R, const float *qT, const float *iw,
     const float *comp_row, int row_wide, int hd, int idx_dim, int r0,
     float *scores)
