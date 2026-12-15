@@ -124,6 +124,7 @@
 #define PICOLM_ATOMIC_LOAD64(p)         PICOLM_ATOMIC_LOAD(p)
 #define PICOLM_ATOMIC_LOAD64_SEQCST(p)  PICOLM_ATOMIC_LOAD_SEQCST(p)
 #define PICOLM_ATOMIC_STORE64(p, v)     PICOLM_ATOMIC_STORE(p, v)
+#define PICOLM_ATOMIC_EXCHANGE64(p, v)  __atomic_exchange_n((p), (long long)(v), __ATOMIC_SEQ_CST)
 #elif defined(_MSC_VER)
 #include <intrin.h>
 #define PICOLM_ATOMIC_FETCH_ADD(p, v) ((int)_InterlockedExchangeAdd((volatile long *)(p), (long)(v)))
@@ -139,6 +140,7 @@
 #define PICOLM_ATOMIC_LOAD64(p)         (*(const volatile long long *)(p))
 #define PICOLM_ATOMIC_LOAD64_SEQCST(p)  (*(const volatile long long *)(p))
 #define PICOLM_ATOMIC_STORE64(p, v)     ((*(volatile long long *)(p)) = (long long)(v))
+#define PICOLM_ATOMIC_EXCHANGE64(p, v)  ((long long)_InterlockedExchange64((volatile long long *)(p), (long long)(v)))
 #else
 #define PICOLM_ATOMIC_FETCH_ADD(p, v) ((*(p)) += (int)(v), (*(p) - (int)(v)))
 #define PICOLM_ATOMIC_ADD_FETCH(p, v) ((*(p)) += (int)(v))
@@ -147,12 +149,13 @@
 #define PICOLM_ATOMIC_LOAD_SEQCST(p)  (*(p))
 #define PICOLM_ATOMIC_STORE(p, v)     ((*(p)) = (int)(v))
 #define PICOLM_ATOMIC_STORE_RELAXED(p, v) ((*(p)) = (int)(v))
-/* Fallback 64-bit macros */
+/* Fallback 64-bit macros (single-threaded / no-hardware-atomics fallback) */
 #define PICOLM_ATOMIC_FETCH_ADD64(p, v) ((*(p)) += (long long)(v), (*(p) - (long long)(v)))
 #define PICOLM_ATOMIC_ADD_FETCH64(p, v) ((*(p)) += (long long)(v))
 #define PICOLM_ATOMIC_LOAD64(p)         (*(p))
 #define PICOLM_ATOMIC_LOAD64_SEQCST(p)  (*(p))
 #define PICOLM_ATOMIC_STORE64(p, v)     ((*(p)) = (long long)(v))
+#define PICOLM_ATOMIC_EXCHANGE64(p, v)  (({ long long _old = *(p); *(p) = (long long)(v); _old; }))
 #endif
 
 #ifdef __cplusplus

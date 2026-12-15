@@ -44,7 +44,6 @@
 #include <assert.h>
 #include <stdint.h>
 #include <time.h>
-
 #ifdef PICOLM_VIZ
 #include "viz.h"
 #endif
@@ -67,6 +66,7 @@
  * LAYER, not per token) to leave in. */
 typedef struct {
     double hc_mix, hc_pre, qproj, qkv_rope, comp, attn, outproj, hc_post, moe, norm;
+    double engram, rope_tab, idx;   /* idx: indexer, a SUBSET of attn */
 } dsv41_pf_prof_t;
 static dsv41_pf_prof_t g_pf_prof;
 static int g_pf_prof_depth = 0;
@@ -89,12 +89,14 @@ static double dsv41_pf_now(void)
     expr; \
     if (prof) g_pf_prof.acc += dsv41_pf_now() - _t0; } while (0)
 
+
 /* ---- Decode-side phase profiler (PICOLM_DSV41_PROF=1) --------------------
  * A separate struct from the prefill one: decode runs once per token, so its
  * phase costs are per-token and mean something different from the prefill's
  * per-chunk totals. */
 typedef struct {
     double hc_mix, hc_pre, qproj, qkv_rope, comp, attn, outproj, hcpost, moe, head;
+    double idx;    /* lightning indexer (subset of attn; subtract to split) */
     double total;
     long   n;
 } dsv41_dec_prof_t;
@@ -104,6 +106,18 @@ static int dsv41_dec_prof_on(void) {
     if (v < 0) v = getenv("PICOLM_DSV41_PROF") ? 1 : 0;
     return v;
 }
+/* Decode-attention dispatch-overhead probe: wall time of the
+ * tensor_parallel_for dispatch vs the sum of group-task self times. When
+ * the gap is large the pool sync dominates the actual head work.
+ * Enabled with the decode profiler (PICOLM_DSV41_PROF=1).
+ * Uses PICOLM_ATOMIC_* from quant.h for cross-platform atomics. */
+static long long g_attn_wall_ns;   /* dispatch wall, all layers */
+static long long g_attn_work_ns;   /* sum of group-task self time */
+static long       g_attn_disp_n;   /* dispatch count */
+static long       g_attn_task_n;   /* group tasks run */
+static long long g_attn_outproj_ns; /* grouped output projection */
+static long long g_attn_idx_ns;     /* lightning indexer */
+
 void dsv41_dec_prof_dump(void)
 {
     const dsv41_dec_prof_t *p = &g_dec_prof;
@@ -114,15 +128,28 @@ void dsv41_dec_prof_dump(void)
     fprintf(stderr,
         "[dsv41 decode prof] %ld tokens, %.2f ms/token\n"
         "  hc_mix    %6.3f\n  hc_pre    %6.3f\n  qproj     %6.3f\n"
-        "  qkv_rope  %6.3f\n  comp      %6.3f\n  attn      %6.3f\n"
+        "  qkv_rope  %6.3f\n  comp      %6.3f\n  attn      %6.3f (idx %6.3f)\n"
         "  outproj   %6.3f\n  hc_post   %6.3f\n  moe       %6.3f\n"
         "  head      %6.3f\n  -------   ------\n  sum       %6.3f\n",
         p->n, sum * inv,
         p->hc_mix*inv, p->hc_pre*inv, p->qproj*inv, p->qkv_rope*inv,
-        p->comp*inv, p->attn*inv, p->outproj*inv, p->hcpost*inv, p->moe*inv,
-        p->head*inv, sum*inv);
+        p->comp*inv, p->attn*inv, p->idx*inv, p->outproj*inv, p->hcpost*inv,
+        p->moe*inv, p->head*inv, sum*inv);
     fprintf(stderr, "  [fwd total %.3f s over %ld calls (%.3f ms/token), uninstrumented %.3f]\n",
             p->total, p->n, p->total * inv, (p->total - sum) * inv);
+    /* attention dispatch overhead: wall of the group-task dispatch vs the
+     * sum of group-task self times. A large gap = thread-pool sync cost. */
+    const long long wall = PICOLM_ATOMIC_EXCHANGE64(&g_attn_wall_ns, 0LL);
+    const long long work = PICOLM_ATOMIC_EXCHANGE64(&g_attn_work_ns, 0LL);
+    const long long dn   = PICOLM_ATOMIC_EXCHANGE64(&g_attn_disp_n, 0LL);
+    const long long tn   = PICOLM_ATOMIC_EXCHANGE64(&g_attn_task_n, 0LL);
+    const long long opj  = PICOLM_ATOMIC_EXCHANGE64(&g_attn_outproj_ns, 0LL);
+    const long long idx  = PICOLM_ATOMIC_EXCHANGE64(&g_attn_idx_ns, 0LL);
+    fprintf(stderr,
+        "  [attn dispatch] %lld dispatches, %lld group tasks: wall %.2f ms/tok"
+        " (task-work %.2f summed), outproj %.2f, indexer %.2f ms/tok\n",
+        dn, tn, wall * inv / 1e6, work * inv / 1e6,
+        opj * inv / 1e6, idx * inv / 1e6);
     memset(&g_dec_prof, 0, sizeof g_dec_prof);
 }
 #define PDP_T(acc, expr) do { \
@@ -251,6 +278,11 @@ static int dsv41_mask_scan(void) {
 }
 
 /* NaN check helper */
+static int dsv41_noidx(void)      {static int c=-1;if(c<0)c=getenv("PICOLM_DSV41_NOIDX")?1:0;return c;}
+static int dsv41_pf_nocomp(void)  {static int c=-1;if(c<0)c=getenv("PICOLM_DSV41_PF_NOCOMP")?1:0;return c;}
+/* Decode MoE grouped dispatch (n_batch=1 jobs through tensor_matmul_batch_multi) */
+static int dsv41_moe_nb1(void)    {static int c=-1;if(c<0)c=getenv("PICOLM_DSV41_MOE_NB1")?atoi(getenv("PICOLM_DSV41_MOE_NB1")):1;return c;}
+#define DSV41_MAX_NUSED 16
 static int dsv41_has_nan(void) {static int c=-1;if(c<0)c=getenv("PICOLM_DSV41_NAN_CHECK")?1:0;return c;}
 static void dsv41_check_nan(const char *tag, const float *v, int n) {
     if (!dsv41_has_nan()) return;
@@ -494,11 +526,16 @@ static size_t dsv41_comp_scratch_head(const model_config_t *c)
  *
  * All counts are in FLOATS.
  * ================================================================ */
+static size_t dsv41_pf_eng_floats(const model_config_t *c, int nt);
+static size_t dsv41_pf_sel_ints(const model_config_t *c, int nt);
+
 typedef struct {
     int    nt;
     float *x, *res, *cur, *attn, *qr, *q, *kv, *head, *woa, *ffn;
     float *post, *comb, *apre, *pre_prev;
     float *moe, *comp, *scores, *gather, *flat, *mm;
+    float *eng;                /* batched Engram staging, see dsv41_pf_eng_floats */
+    int   *sel;                /* per-token indexer selections: nt x (3 + cap) ints */
     float *rope_cos, *rope_sin;
     float *soft_mass;          /* [nh*4] softmax mass diag, see the note below */
     int    scores_stride;      /* per-head score slice width */
@@ -596,6 +633,8 @@ size_t dsv41_pf_floats(const model_config_t *c, int nt)
          + NT * ogd                 /* grouped-output gather */
          + NT * dsv41_pf_flat_floats(c)   /* hc_mixes flat */
          + NT * (size_t)(2 + c->dsv41_hc) * c->dsv41_hc  /* hc_mixes mm */
+         + dsv41_pf_eng_floats(c, nt)                    /* batched Engram */
+         + dsv41_pf_sel_ints(c, nt)                      /* indexer selections (ints) */
          + 2 * rope;
 }
 
@@ -635,6 +674,8 @@ static size_t dsv41_pf_bind(const model_config_t *c, float *base, int nt, dsv41_
     A->gather   = p; p += NT * ogd;
     A->flat     = p; p += NT * dsv41_pf_flat_floats(c);
     A->mm       = p; p += NT * MM;
+    A->eng      = p; p += dsv41_pf_eng_floats(c, nt);
+    A->sel      = (int *)p; p += dsv41_pf_sel_ints(c, nt);
     A->rope_cos = p; p += rope;
     A->rope_sin = p; p += rope;
     A->total = (size_t)(p - base);
@@ -1122,49 +1163,58 @@ static void dsv41_engram_hash(const model_config_t *c, int e,
  * Note the gate is a per-stream SIGMOID OF A SIGNED, SQUARE-ROOTED dot -- not a
  * softmax and not a tanh. The copysign is what keeps the sign of the dot while
  * making its magnitude comparable across streams. */
-static void dsv41_engram_apply(const model_t *m, int il, int pos,
-                               const int *tokens, int n_tok,
-                               float *x, float *scratch)
+/* Geometry of one Engram module. Shared by the per-token (decode) and batched
+ * (prefill) drivers so that both are guaranteed to read the same shapes. */
+typedef struct { int e, ncol, hdim, n_in, kv_out; } dsv41_engram_geom_t;
+
+static int dsv41_engram_geom(const model_t *m, int il, dsv41_engram_geom_t *g)
+{
+    const model_config_t *c = &m->config;
+    const dsv41_layer_weights_t *dlw = &m->weights.dsv41[il];
+    int e = -1;
+    for (int i = 0; i < c->dsv41_n_ple_layers; i++)
+        if (c->dsv41_ple_layers[i] == il) { e = i; break; }
+    if (e < 0 || !dlw->engram_kv || !m->weights.dsv41_per_layer_token_embd) return 0;
+    g->e      = e;
+    g->ncol   = (c->dsv41_ple_ngram - 1) * c->dsv41_ple_heads;
+    g->hdim   = c->dsv41_ple_hdim;
+    g->n_in   = g->ncol * g->hdim;
+    g->kv_out = (c->dsv41_hc + 1) * c->n_embd;
+    return 1;
+}
+
+/* Hash one token's n-gram and dequantise its PLE rows into rows[n_in].
+ * per_layer_token_embd is [ple_hdim, n_rows]; a row index is absolute across
+ * all modules (offsets are pre-added). rows_id is [ncol] scratch. */
+static void dsv41_engram_gather(const model_t *m, const dsv41_engram_geom_t *g,
+                                const int *tokens, int n_tok,
+                                uint32_t *rows_id, float *rows)
+{
+    const model_config_t *c = &m->config;
+    dsv41_engram_hash(c, g->e, tokens, n_tok, rows_id);
+    const gguf_type_t et = m->weights.type_dsv41_per_layer_token_embd;
+    const size_t row_bytes = gguf_type_row_size(et, g->hdim);
+    const uint8_t *base = (const uint8_t *)m->weights.dsv41_per_layer_token_embd;
+    for (int col = 0; col < g->ncol; col++) {
+        const uint8_t *rp = base + (size_t)rows_id[col] * row_bytes;
+        dequantize_row_ex(base, rp, rows + (size_t)col * g->hdim, g->hdim, et);
+    }
+}
+
+/* Everything after the engram_kv projection: per-stream rmsnorm of x and key,
+ * the masked dot, the signed-sqrt sigmoid gate, and the add into every stream.
+ * kv is [(S+1)*D] = key[S][D] then val[D]; fs is [2*S*D + S] floats of scratch. */
+static void dsv41_engram_finish(const model_t *m, int il, const float *kv,
+                                float *x, float *fs)
 {
     const model_config_t *c = &m->config;
     const dsv41_layer_weights_t *dlw = &m->weights.dsv41[il];
     const int D = c->n_embd, S = c->dsv41_hc;
-    const int ngram = c->dsv41_ple_ngram, heads = c->dsv41_ple_heads;
-    const int ncol = (ngram - 1) * heads;
-    const int n_in = ncol * c->dsv41_ple_hdim;
-    const int kv_out = (S + 1) * D;
-
-    /* which engram module is this layer? modules are in dsv41_ple_layers order */
-    int e = -1;
-    for (int i = 0; i < c->dsv41_n_ple_layers; i++)
-        if (c->dsv41_ple_layers[i] == il) { e = i; break; }
-    if (e < 0 || !dlw->engram_kv || !m->weights.dsv41_per_layer_token_embd) return;
-
-    uint32_t *rows_id = (uint32_t *)scratch;               /* [ncol] */
-    float *rows = scratch + 128;                           /* [n_in] */
-    float *kv   = rows + n_in;                             /* [kv_out] */
-    float *xnorm = kv + kv_out;                            /* [S][D] */
-    float *knorm = xnorm + (size_t)S * D;                  /* [S][D] */
-    float *dot   = knorm + (size_t)S * D;                  /* [S] */
-
-    dsv41_engram_hash(c, e, tokens, n_tok, rows_id);
-
-    /* Gather this token's PLE rows. per_layer_token_embd is [ple_hdim, n_rows];
-     * a row index is absolute across all modules (offsets are pre-added). */
-    {
-        const gguf_type_t et = m->weights.type_dsv41_per_layer_token_embd;
-        const int hdim = c->dsv41_ple_hdim;
-        const size_t row_bytes = gguf_type_row_size(et, hdim);
-        const uint8_t *base = (const uint8_t *)m->weights.dsv41_per_layer_token_embd;
-        for (int col = 0; col < ncol; col++) {
-            const uint8_t *rp = base + (size_t)rows_id[col] * row_bytes;
-            dequantize_row_ex(base, rp, rows + (size_t)col * hdim, hdim, et);
-        }
-    }
-
-    matmul(kv, rows, dlw->engram_kv, n_in, kv_out, dlw->type_engram_kv);
     const float *key = kv;
     const float *val = kv + (size_t)S * D;
+    float *xnorm = fs;                                     /* [S][D] */
+    float *knorm = xnorm + (size_t)S * D;                  /* [S][D] */
+    float *dot   = knorm + (size_t)S * D;                  /* [S] */
 
     /* per-stream rmsnorm of x and of key, then the masked dot */
     for (int st = 0; st < S; st++) {
@@ -1193,10 +1243,94 @@ static void dsv41_engram_apply(const model_t *m, int il, int pos,
         float dv = dot[st];
         const float mag = sqrtf(fmaxf(fabsf(dv), 1e-6f));
         const float sgn = signbit(dv) ? -1.0f : 1.0f;   /* sign(0) = +1, like copysign */
-        const float g = 1.0f / (1.0f + expf(-(mag * sgn)));
-        for (int d = 0; d < D; d++) x[(size_t)st * D + d] += val[d] * g;
+        const float gt = 1.0f / (1.0f + expf(-(mag * sgn)));
+        for (int d = 0; d < D; d++) x[(size_t)st * D + d] += val[d] * gt;
     }
+}
+
+static void dsv41_engram_apply(const model_t *m, int il, int pos,
+                               const int *tokens, int n_tok,
+                               float *x, float *scratch)
+{
+    const dsv41_layer_weights_t *dlw = &m->weights.dsv41[il];
+    dsv41_engram_geom_t g;
+    if (!dsv41_engram_geom(m, il, &g)) return;
+
+    uint32_t *rows_id = (uint32_t *)scratch;               /* [ncol] */
+    float *rows = scratch + 128;                           /* [n_in] */
+    float *kv   = rows + g.n_in;                           /* [kv_out] */
+    float *fs   = kv + g.kv_out;                           /* finish scratch */
+
+    dsv41_engram_gather(m, &g, tokens, n_tok, rows_id, rows);
+    matmul(kv, rows, dlw->engram_kv, g.n_in, g.kv_out, dlw->type_engram_kv);
+    dsv41_engram_finish(m, il, kv, x, fs);
     (void)pos;
+}
+
+/* Tokens per Engram GEMM in the batched prefill. The projection weight is
+ * [n_in x (hc+1)*D] -- on the full model ~4096 x 25600 -- and the per-token
+ * path re-streams ALL of it for every prompt token (a GEMV is memory bound).
+ * One GEMM over a block of tokens reads it once per block. 128 keeps the
+ * staging buffer at ~15 MB on the full model while amortising the weight
+ * read 128x. */
+#define DSV41_ENG_BATCH 128
+
+static int dsv41_pf_eng_tokens(int nt) { return nt < DSV41_ENG_BATCH ? nt : DSV41_ENG_BATCH; }
+
+static size_t dsv41_pf_eng_floats(const model_config_t *c, int nt)
+{
+    if (c->dsv41_n_ple_layers <= 0) return 0;
+    const size_t ncol = (size_t)(c->dsv41_ple_ngram - 1) * c->dsv41_ple_heads;
+    const size_t n_in = ncol * c->dsv41_ple_hdim;
+    const size_t kv_out = (size_t)(c->dsv41_hc + 1) * c->n_embd;
+    return (size_t)dsv41_pf_eng_tokens(nt) * (n_in + kv_out);
+}
+
+/* Batched Engram for one layer. Same arithmetic as running
+ * dsv41_engram_apply() on each token in turn (gather and finish are literally
+ * the same functions); only the projection changes from nt GEMVs to a few
+ * GEMMs. `ring` is the engram history ring (already written for the whole
+ * chunk by the caller), `eng` the arena staging block, `scratch` the same
+ * A.comp scratch the per-token function uses. */
+static int dsv41_engram_apply_batch(const model_t *m, int il,
+    const int *tokens, int nt, int start_pos, const int *ring,
+    float *x_b, float *scratch, float *eng)
+{
+    const model_config_t *c = &m->config;
+    const dsv41_layer_weights_t *dlw = &m->weights.dsv41[il];
+    const int S = c->dsv41_hc, D = c->n_embd, ngram = c->dsv41_ple_ngram;
+    dsv41_engram_geom_t g;
+    if (!dsv41_engram_geom(m, il, &g)) return 0;
+
+    const int EB = dsv41_pf_eng_tokens(nt);
+    float *rows = eng;                                  /* [EB][n_in]   */
+    float *kv   = eng + (size_t)EB * g.n_in;            /* [EB][kv_out] */
+    uint32_t *rows_id = (uint32_t *)scratch;
+    float *fs = scratch + 128 + g.n_in + g.kv_out;
+
+    for (int t0 = 0; t0 < nt; t0 += EB) {
+        const int eb = (nt - t0 < EB) ? nt - t0 : EB;
+        for (int i = 0; i < eb; i++) {
+            const int t = t0 + i;
+            int hist[8];
+            int nh_ = 0;
+            hist[nh_++] = tokens[t];
+            for (int b = 1; b < ngram; b++) {
+                const int p = start_pos + t - b;
+                hist[nh_++] = (p >= 0) ? ring[p % DSV41_HIST_LEN] : -1;
+            }
+            dsv41_engram_gather(m, &g, hist, nh_, rows_id, rows + (size_t)i * g.n_in);
+        }
+        /* One column keeps the decode kernel (a 1-column GEMM picks another
+         * one, and 1e-7 differences are not free in this model). */
+        if (eb == 1) matmul(kv, rows, dlw->engram_kv, g.n_in, g.kv_out, dlw->type_engram_kv);
+        else         matmul_batch(kv, rows, eb, dlw->engram_kv, g.n_in, g.kv_out,
+                                  dlw->type_engram_kv);
+        for (int i = 0; i < eb; i++)
+            dsv41_engram_finish(m, il, kv + (size_t)i * g.kv_out,
+                                x_b + (size_t)(t0 + i) * S * D, fs);
+    }
+    return 1;
 }
 
 /* Engram scratch: ids[ncol] (as floats) + rows[ncol*hdim] + kv[(hc+1)*D]
@@ -1291,6 +1425,100 @@ static void dsv41_moe_ffn(const model_t *m, const layer_weights_t *lw,
                 il, (void*)lw->ffn_gate_exps, (void*)lw->ffn_up_exps, (void*)lw->ffn_down_exps);
         abort();
     }
+
+    /* ---- Decode MoE, grouped dispatch (PICOLM_DSV41_MOE_NB1, default on) ----
+     *
+     * The serial loop below runs 6 experts x 3 matmuls = 18 tensor_matmul()
+     * calls per layer = 720 pool dispatches per token, each a [1 x 2304/5120]
+     * GEMV split into d/256 = 9-20 row-chunk tasks. On a 24-thread pool that
+     * is 720 dispatches at 9-20/24 utilization plus 720 sync cycles; measured
+     * MoE bucket 369 ms/token vs a 181-GOPS kernel solo (bench_iq1s_moe) --
+     * the experts run at ~half the achievable throughput because most of the
+     * pool idles at every dispatch.
+     *
+     * This path groups the SAME work into TWO dispatches per layer:
+     *   1. gate+up of all 6 selected experts (12 jobs, x = cur shared,
+     *      n_batch = 1) -- they are independent GEMVs of the same input;
+     *   2. down of all 6 (6 jobs, x = the per-expert SwiGLU output).
+     * 12-27 tasks per dispatch keeps every thread fed. tensor.c's
+     * tensor_matmul_batch_multi() is the machinery; it used to reject
+     * n_batch < 2 (prefill-only), which is why decode never used it. The
+     * nb=1 gate is now controlled by PICOLM_BMULTI_NB1 (default on), and
+     * the bmulti one-time self-check verifies the nb=1 kernel result
+     * against matmul_batch for the exact type/shape before the fast path
+     * is trusted. Any decline (unknown type, env off, nested dispatch)
+     * falls through to the unchanged serial loop. */
+    if (dsv41_moe_nb1()) {
+        static float *bm_gb, *bm_ub, *bm_hi, *bm_eo;
+        static size_t bm_cap;                 /* floats; grown once */
+        const size_t need = (size_t)nused * (3 * (size_t)ff + (size_t)D) + 64;
+        if (bm_cap < need) {
+            free(bm_gb);
+            bm_gb = (float *)malloc(need * sizeof(float));
+            bm_cap = bm_gb ? need : 0;
+            if (!bm_gb) { bm_cap = 0; }
+        }
+        if (bm_cap >= need) {
+            bm_ub = bm_gb + (size_t)nused * ff;
+            bm_hi = bm_ub + (size_t)nused * ff;
+            bm_eo = bm_hi + (size_t)nused * ff;
+            mm_bjob_t jb[2 * DSV41_MAX_NUSED + 8];   /* gate+up then down */
+            int nj = 0, ok = 1;
+            for (int k = 0; k < nused; k++) {
+                const int e = selp[k];
+                jb[nj].out = bm_gb + (size_t)k * ff;
+                jb[nj].x   = cur;
+                jb[nj].W   = get_expert_slice(lw->ffn_gate_exps, e, D, ff, lw->type_ffn_gate_exps);
+                jb[nj].n_batch = 1; jb[nj].n = D; jb[nj].d = ff;
+                jb[nj].qtype = lw->type_ffn_gate_exps; nj++;
+                jb[nj].out = bm_ub + (size_t)k * ff;
+                jb[nj].x   = cur;
+                jb[nj].W   = get_expert_slice(lw->ffn_up_exps, e, D, ff, lw->type_ffn_up_exps);
+                jb[nj].n_batch = 1; jb[nj].n = D; jb[nj].d = ff;
+                jb[nj].qtype = lw->type_ffn_up_exps; nj++;
+            }
+            ok = tensor_matmul_batch_multi(jb, nj) && ok;
+            if (ok) {
+                for (int k = 0; k < nused; k++) {
+                    const float *g = bm_gb + (size_t)k * ff;
+                    const float *u = bm_ub + (size_t)k * ff;
+                    float *h = bm_hi + (size_t)k * ff;
+                    for (int i = 0; i < ff; i++) {
+                        float gv = g[i], uv = u[i];
+                        if (gv > clamp_e) gv = clamp_e;
+                        if (uv > clamp_e) uv = clamp_e;
+                        if (uv < -clamp_e) uv = -clamp_e;
+                        h[i] = gv / (1.0f + expf(-gv)) * uv;
+                    }
+                }
+                nj = 0;
+                for (int k = 0; k < nused; k++) {
+                    const int e = selp[k];
+                    jb[nj].out = bm_eo + (size_t)k * D;
+                    jb[nj].x   = bm_hi + (size_t)k * ff;
+                    jb[nj].W   = get_expert_slice(lw->ffn_down_exps, e, ff, D, lw->type_ffn_down_exps);
+                    jb[nj].n_batch = 1; jb[nj].n = ff; jb[nj].d = D;
+                    jb[nj].qtype = lw->type_ffn_down_exps; nj++;
+                }
+                ok = tensor_matmul_batch_multi(jb, nj) && ok;
+            }
+            if (ok) {
+                for (int k = 0; k < nused; k++) {
+                    const float wk = w[k];
+                    const float *eo = bm_eo + (size_t)k * D;
+                    for (int d = 0; d < D; d++) out[d] += wk * eo[d];
+                }
+                if (qp_at(qprobe_target_pos())) {
+                    char tn[40]; snprintf(tn, sizeof tn, "ffn_moe_out-%d", il);
+                    qprobe_named(tn, out, D, qprobe_target_pos());
+                }
+                goto moe_routed_done;
+            }
+            /* bmulti declined: fall through to the serial loop with the
+             * buffers untouched (it recomputes everything). */
+        }
+    }
+
     for (int k = 0; k < nused; k++) {
         int e = selp[k];
         const float *gwe = get_expert_slice(lw->ffn_gate_exps, e, D, ff, lw->type_ffn_gate_exps);
@@ -1325,6 +1553,7 @@ static void dsv41_moe_ffn(const model_t *m, const layer_weights_t *lw,
         for (int d = 0; d < D; d++) out[d] += wk * eo[d];
     }
 
+moe_routed_done:;
     if (qp_at(qprobe_target_pos())) {
         char tn[32]; snprintf(tn, sizeof tn, "ffn_moe_out-%d", il);
         qprobe_named(tn, out, D, qprobe_target_pos());
@@ -1541,6 +1770,71 @@ static int dsv41_compressor_step(const model_t *m, const dsv41_layer_weights_t *
  * Returns NULL when every row is visible (n_comp <= top_k), so the common
  * short-context case costs nothing.
  * ================================================================ */
+#define DSV41_IDX_QT_MAX 32768   /* floats: nh_idx * idx_dim of the fast path */
+
+#if defined(PICOLM_AVX512)
+/* NV = nh_idx / 16 zmm registers of per-head accumulators per row. */
+static inline __attribute__((always_inline)) void dsv41_idx_rows(
+    const int NV, const int R, const float *qT, const float *iw,
+    const float *comp_row, int row_wide, int hd, int idx_dim, int r0,
+    float *scores)
+{
+    const int nh = NV * 16;
+    __m512 acc[4][4];
+    const float *ik[4];
+    for (int j = 0; j < R; j++) {
+        ik[j] = comp_row + (size_t)(r0 + j) * row_wide + hd;
+        for (int v = 0; v < NV; v++) acc[j][v] = _mm512_setzero_ps();
+    }
+    for (int d = 0; d < idx_dim; d++) {
+        __m512 qv[4];
+        for (int v = 0; v < NV; v++) qv[v] = _mm512_loadu_ps(qT + (size_t)d * nh + v * 16);
+        for (int j = 0; j < R; j++) {
+            const __m512 kb = _mm512_set1_ps(ik[j][d]);
+            /* mul, then add: two roundings, exactly like the scalar `dot += a*b`
+             * (NOT an fmadd). */
+            for (int v = 0; v < NV; v++)
+                acc[j][v] = _mm512_add_ps(acc[j][v], _mm512_mul_ps(qv[v], kb));
+        }
+    }
+    for (int j = 0; j < R; j++) {
+        float dots[64];
+        for (int v = 0; v < NV; v++) _mm512_storeu_ps(dots + v * 16, acc[j][v]);
+        float tot = 0.0f;
+        for (int h = 0; h < nh; h++)
+            if (dots[h] > 0.0f) tot += dots[h] * iw[h];
+        scores[r0 + j] = tot;
+    }
+}
+
+static void dsv41_idx_scores_avx512(int NV, const float *qT, const float *iw,
+    const float *comp_row, int row_wide, int hd, int idx_dim, int n_comp,
+    float *scores)
+{
+    int r = 0;
+    if (NV == 1) {
+        for (; r + 3 < n_comp; r += 4) dsv41_idx_rows(1, 4, qT, iw, comp_row, row_wide, hd, idx_dim, r, scores);
+        for (; r < n_comp; r++)        dsv41_idx_rows(1, 1, qT, iw, comp_row, row_wide, hd, idx_dim, r, scores);
+    } else if (NV == 2) {
+        for (; r + 3 < n_comp; r += 4) dsv41_idx_rows(2, 4, qT, iw, comp_row, row_wide, hd, idx_dim, r, scores);
+        for (; r < n_comp; r++)        dsv41_idx_rows(2, 1, qT, iw, comp_row, row_wide, hd, idx_dim, r, scores);
+    } else {
+        for (; r + 1 < n_comp; r += 2) dsv41_idx_rows(4, 2, qT, iw, comp_row, row_wide, hd, idx_dim, r, scores);
+        for (; r < n_comp; r++)        dsv41_idx_rows(4, 1, qT, iw, comp_row, row_wide, hd, idx_dim, r, scores);
+    }
+}
+#endif
+
+/* Total order on (score desc, row asc) as one integer: larger key = better.
+ * -0.0 is folded into +0.0 so ties compare like the reference's `>`. */
+static inline uint64_t dsv41_topk_key(float sc, int r)
+{
+    if (sc == 0.0f) sc = 0.0f;
+    uint32_t b; memcpy(&b, &sc, sizeof b);
+    b = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+    return ((uint64_t)b << 32) | (uint32_t)(0xFFFFFFFFu - (uint32_t)r);
+}
+
 static const unsigned char *dsv41_indexer_allowed(
         const model_t *m, const dsv41_layer_weights_t *dlw,
         int il, int pos, int n_comp, const float *comp_row, int row_wide,
@@ -1562,6 +1856,7 @@ static const unsigned char *dsv41_indexer_allowed(
     if (n_comp <= 0 || n_comp <= c->dsv41_idx_topk) return NULL;
     if (n_comp > (int)sizeof(mask) || n_comp > (int)sizeof(mask)) return NULL;
 
+    const double idx_t0_ = dsv41_dec_prof_on() ? dsv41_pf_now() : 0.0;
     const int nh_idx = c->dsv41_idx_nh, idx_dim = c->dsv41_idx_dim;
     const int rdim = c->rope_dim, hd = c->head_dim;
 
@@ -1587,6 +1882,26 @@ static const unsigned char *dsv41_indexer_allowed(
     dsv41_tap_f("idx_iw", il, pos, iw, nh_idx);
     /* score[r] = sum_h max(0, iq[h] . idxK[r][h]) * iw[h]
      * idxK[r] is the tail of the compressed row (computed by the compressor). */
+#if defined(PICOLM_AVX512)
+    /* Fast path. The reference loop is, per (row, head), one sequential
+     * `dot += q[d]*k[d]` chain (separate mul and add) over idx_dim, which is a
+     * dependent-add chain: ~4 cycles per element, single threaded, n_comp x
+     * nh_idx times per token per indexer layer. Vectorise ACROSS the heads
+     * instead: one lane per head, so every head still accumulates in exactly
+     * the same order with the same two roundings -> bit-identical scores.
+     * The key element is a broadcast and the transposed query a plain load.
+     * Four rows are in flight at once to cover the add latency. */
+    if ((nh_idx == 16 || nh_idx == 32 || nh_idx == 64) &&
+        (size_t)nh_idx * (size_t)idx_dim <= DSV41_IDX_QT_MAX) {
+        static float qT[DSV41_IDX_QT_MAX];                /* [idx_dim][nh_idx] */
+        for (int h = 0; h < nh_idx; h++)
+            for (int d = 0; d < idx_dim; d++)
+                qT[(size_t)d * nh_idx + h] = iq[(size_t)h * idx_dim + d];
+        if (nh_idx == 16)      dsv41_idx_scores_avx512(1, qT, iw, comp_row, row_wide, hd, idx_dim, n_comp, scores);
+        else if (nh_idx == 32) dsv41_idx_scores_avx512(2, qT, iw, comp_row, row_wide, hd, idx_dim, n_comp, scores);
+        else                   dsv41_idx_scores_avx512(4, qT, iw, comp_row, row_wide, hd, idx_dim, n_comp, scores);
+    } else
+#endif
     for (int r = 0; r < n_comp; r++) {
         /* ONE index key per compressed row, shared by every indexer head.
          *
@@ -1635,23 +1950,39 @@ static const unsigned char *dsv41_indexer_allowed(
      * deterministic and matches ggml_top_k's behaviour on equal keys. */
     memset(mask, 0, (size_t)n_comp);
     {
+        /* Exactly the k best rows by (score desc, row asc): a size-k min-heap
+         * over a total-order key instead of k full passes over n_comp
+         * (O(n log k) vs O(k n)). The order is total, so the selected set is
+         * identical to the repeated-argmax it replaces. */
         const int k = c->dsv41_idx_topk < n_comp ? c->dsv41_idx_topk : n_comp;
-        float thresh = -INFINITY;
-        int cnt = 0;
-        for (int it = 0; it < k; it++) {
-            int best = -1;
-            float bs = -INFINITY;
-            for (int r = 0; r < n_comp; r++) {
-                if (mask[r]) continue;
-                if (best < 0 || scores[r] > bs) { best = r; bs = scores[r]; }
+        static uint64_t heap[16384];
+        int hn = 0;
+        for (int r = 0; r < n_comp; r++) {
+            const uint64_t key = dsv41_topk_key(scores[r], r);
+            if (hn < k) {                                   /* sift up */
+                int i = hn++;
+                while (i > 0) {
+                    int par = (i - 1) >> 1;
+                    if (heap[par] <= key) break;
+                    heap[i] = heap[par]; i = par;
+                }
+                heap[i] = key;
+            } else if (key > heap[0]) {                     /* replace root */
+                int i = 0;
+                for (;;) {
+                    int ch = 2 * i + 1;
+                    if (ch >= hn) break;
+                    if (ch + 1 < hn && heap[ch + 1] < heap[ch]) ch++;
+                    if (heap[ch] >= key) break;
+                    heap[i] = heap[ch]; i = ch;
+                }
+                heap[i] = key;
             }
-            if (best < 0) break;
-            mask[best] = 1;
-            thresh = bs;
-            cnt++;
         }
-        (void)cnt; (void)thresh;
+        for (int i = 0; i < hn; i++)
+            mask[0xFFFFFFFFu - (uint32_t)(heap[i] & 0xFFFFFFFFu)] = 1;
     }
+    if (dsv41_dec_prof_on()) g_dec_prof.idx += dsv41_pf_now() - idx_t0_;
     return mask;
 }
 
@@ -1677,6 +2008,34 @@ static const unsigned char *dsv41_indexer_allowed(
  * Returns the indexer mask (or NULL when every row is visible).
  * ================================================================ */
 /* ---- attention: one head (the body of the per-head loop) ---- */
+/* ---- indexer selection shared with consumer layers -------------------------
+ * Only the layers listed in indexer.source_layers own indexer projections; every
+ * layer in between is a CONSUMER that is meant to reuse the most recent
+ * source's top-k decision (see the block comment above the indexer). The
+ * source publishes the rows it kept here and consumers rebuild their mask from
+ * it, so ALL compressed layers attend to at most topk rows. Without this the
+ * 32 consumer layers of the real model attended to every compressed row, i.e.
+ * attention cost (prefill AND decode) grew linearly with context.
+ *   meta[0] = number of kept rows, or -1 = every row visible (no mask)
+ *   meta[1] = owner layer that published it (-1 = nothing yet)
+ *   meta[2] = n_comp the selection was made for                              */
+typedef struct { int *rows; int *meta; int cap; } dsv41_sel_t;
+#define DSV41_SEL_CAP_MAX 4096
+static int dsv41_sel_cap(const model_config_t *c)
+{
+    int k = c->dsv41_idx_topk;
+    return k < DSV41_SEL_CAP_MAX ? k : DSV41_SEL_CAP_MAX;
+}
+/* Arena ints for nt tokens' selections: [3 meta | cap rows] each. Needs the
+ * struct's cap helper above; sizer and binder both come through here. */
+static size_t dsv41_pf_sel_ints(const model_config_t *c, int nt)
+{
+    if (c->dsv41_idx_nh <= 0 || c->dsv41_idx_topk <= 0) return 0;
+    return (size_t)nt * (size_t)(3 + dsv41_sel_cap(c));
+}
+static int dsv41_idx_noshare(void)
+{ static int c = -1; if (c < 0) c = getenv("PICOLM_DSV41_IDX_NOSHARE") ? 1 : 0; return c; }
+
 typedef struct {
     int nh, hd, ws, pos, base, il, n_comp, row_wide;
     const float *q, *sinks, *comp_row;
@@ -1686,6 +2045,155 @@ typedef struct {
     const dsv41_raw_cache_t *cache;
     const unsigned char *comp_allowed;
 } dsv41_attn_head_ctx_t;
+
+/* ---- Single-pass blocked attention (PICOLM_DSV41_ATTN_1P, default on) -----
+ * The two-pass sweep (scores + max, then weighted sum) reads every key row
+ * twice, and at long context the compressed rows (2 KB each, up to
+ * ctx/ratio of them) no longer fit L2 between the passes -- each pass
+ * re-streams them from L3. Streaming the rows ONCE in sub-blocks with an
+ * online softmax (running max + rescale, the glm5 split-KV c0a0f81 trade)
+ * halves that traffic and keeps each block L1-resident for both the dot
+ * and the axpy. Same math up to summation order: outputs match the
+ * two-pass path to ~1e-6 relative.
+ *
+ * The sink keeps its reference semantics: the running max starts at the
+ * sink logit, the running sum at 1 (the sink's weight, exp(sink-sink)),
+ * the accumulator at 0 (the sink's value is 0).
+ *
+ * DSV41_ATTN_SB rows per block: hd=512 floats = 2 KB per row, so 32 rows
+ * are 64 KB -- L2 is 1 MB per core on this class of machine, and the block
+ * competes with the 4 head queries (8 KB) and the accumulators. */
+#define DSV41_ATTN_SB 32
+static int dsv41_attn_1p(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("PICOLM_DSV41_ATTN_1P");
+        /* 0 = two-pass (reference, default); 1 = single-pass blocked;
+         * 2 = single-pass with SB=1 (block size 1: per-row max fold, the
+         *     strictest online-softmax ordering, for A/B debugging).
+         *
+         * Off by default: mathematically identical to the two-pass (F32
+         * oracle agrees to 1e-7 abs, within the c0a0f81 GLM5 ~1e-5
+         * summation-order standard), but on IQ1_M the ~1e-7 attention
+         * perturbation flips borderline MoE router experts and generation
+         * drifts token-for-token. Worth ~9% of the prefill attn bucket
+         * (~2% end to end); enable explicitly when wanted. */
+        v = e ? (e[0] == '0' ? 0 : e[0] == '2' ? 2 : 1) : 0;
+    }
+    if (v == 2) return 1;   /* same code path, SB forced to 1 below */
+    return v;
+}
+static int dsv41_attn_sb(void)
+{
+    int sb = DSV41_ATTN_SB;
+    const char *e = getenv("PICOLM_DSV41_ATTN_SB");
+    if (e) {
+        const int t = atoi(e);
+        if (t >= 1 && t <= 4096) sb = t;
+    }
+    return dsv41_attn_1p() == 2 ? 1 : sb;
+}
+
+/* ---- 4-head blocked attention -------------------------------------------
+ * The KV is MQA: every head dots the SAME key rows. vec_dot_f32_f32 is one
+ * dependent FMA chain (4-cycle latency -> ~1/8 of FMA peak) and re-reads each
+ * key row once per head. Processing 4 heads per key load gives four
+ * independent chains and a quarter of the key traffic. Each head still runs
+ * exactly vec_dot_f32_f32's arithmetic (one accumulator, same order, same
+ * reduction, same tail), and the axpy is the same per-element fmadd, so the
+ * result is BIT-IDENTICAL to the per-head path. Non-AVX-512 builds use the
+ * per-head kernels through the same group code. */
+#define DSV41_HB 4
+static void dsv41_dot4(const float *k, const float *const *q, int n, float *out);
+static void dsv41_axpy4(float *const *acc, const float *v, const float *a, int n);
+
+/* ---- single-pass blocked sweep over one row source -----------------------
+ * One pass over rows [r0, r1) of the raw window or the compressed store,
+ * blocked in DSV41_ATTN_SB-row chunks: score the block into sc[], fold its
+ * max into the running per-head max, rescale the accumulators and the
+ * running sums if the max moved, then weight-and-accumulate the SAME block
+ * while it is still in L1. Rows are read once instead of twice -- see the
+ * PICOLM_DSV41_ATTN_1P note above.
+ *
+ * Row source: is_raw=0 -> comp_row + r*row_wide, scores[base + r], masked by
+ * `mask` (indexer comp_allowed; a masked row scores -INF and contributes
+ * nothing, exactly as the two-pass path). is_raw=1 -> ring slot ws+r,
+ * scores[r]; `mask` ignored. `base` must be the caller's scores offset for
+ * comp rows (pos - ws + 1) and the raw sweep must run with r0=0, r1=n_raw.
+ *
+ * `wsum` accumulates sum(exp(s - m)) in the CURRENT scale; on a max update
+ * it is rescaled by exp(m_old - m_new) exactly like the accumulator, so at
+ * the end it equals sum(exp(s - m_final)) as the two-pass path reports.
+ * Masked rows contribute 0 to both.
+ *
+ * `sc` may be NULL: the two-pass path needed the score buffer because pass 2
+ * re-read it; the single pass consumes each score immediately. It is still
+ * written when present so the taps keep working. */
+static void dsv41_attn_rows_1p(const dsv41_attn_head_ctx_t *X,
+                               const int hb, float **sc4, const float **qh4,
+                               float **ho4, float *max_s, double *denom,
+                               double *wsum,
+                               const int r0, const int r1,
+                               const int is_raw, const unsigned char *mask)
+{
+    const int hd = X->hd;
+    const float kq_scale = X->kq_scale;
+    const dsv41_raw_cache_t *cache = X->cache;
+    const int il = X->il, ws = X->ws, base = X->base;
+    const float *comp_row = X->comp_row;
+    const int row_wide = X->row_wide;
+    float d4[DSV41_HB];
+
+    for (int r = r0; r < r1; ) {
+        const int re = r + dsv41_attn_sb() < r1 ? r + dsv41_attn_sb() : r1;
+        /* pass A over the block: scores + block max */
+        float bmax[DSV41_HB];
+        for (int j = 0; j < hb; j++) bmax[j] = max_s[j];
+        for (int i = r; i < re; i++) {
+            const int masked = (!is_raw && mask && !mask[i]);
+            if (masked) {
+                for (int j = 0; j < hb; j++)
+                    sc4[j][is_raw ? i : base + i] = -INFINITY;
+                continue;
+            }
+            const float *kt = is_raw ? dsv41_raw_get(cache, il, ws + i)
+                                     : comp_row + (size_t)i * row_wide;
+            if (hb == DSV41_HB) dsv41_dot4(kt, qh4, hd, d4);
+            else d4[0] = vec_dot_f32_f32(kt, qh4[0], hd);
+            for (int j = 0; j < hb; j++) {
+                const float sc_ = d4[j] * kq_scale;
+                sc4[j][is_raw ? i : base + i] = sc_;
+                if (sc_ > bmax[j]) bmax[j] = sc_;
+            }
+        }
+        /* fold the block max; rescale accumulators + running sums */
+        for (int j = 0; j < hb; j++) {
+            if (bmax[j] > max_s[j]) {
+                const float alpha = expf(max_s[j] - bmax[j]);
+                vec_scale_f32(ho4[j], alpha, hd);
+                denom[j] *= alpha;
+                wsum[j]  *= alpha;
+                max_s[j] = bmax[j];
+            }
+        }
+        /* pass B over the same block: exp + weighted accumulate */
+        for (int i = r; i < re; i++) {
+            if (!is_raw && mask && !mask[i]) continue;
+            const float *kt = is_raw ? dsv41_raw_get(cache, il, ws + i)
+                                     : comp_row + (size_t)i * row_wide;
+            float w[DSV41_HB];
+            for (int j = 0; j < hb; j++) {
+                const float s = sc4[j][is_raw ? i : base + i];
+                w[j] = expf(s - max_s[j]);
+                denom[j] += (double)w[j];
+                wsum[j]  += (double)w[j];
+            }
+            dsv41_axpy4(ho4, kt, w, hd);
+        }
+        r = re;
+    }
+}
 
 static void dsv41_attn_head_task(int h, void *vctx)
 {
@@ -1699,6 +2207,38 @@ static void dsv41_attn_head_task(int h, void *vctx)
         const int n_comp = X->n_comp, row_wide = X->row_wide;
         const float *comp_row = X->comp_row;
         const unsigned char *comp_allowed = X->comp_allowed;
+
+        if (dsv41_attn_1p()) {
+            /* Single-pass blocked sweep: rows read once (see ATTN_1P note). */
+            const float *qh1 = X->q + (size_t)h * hd;
+            float *ho1 = X->head_out + (size_t)h * hd;
+            float *sc1 = scores;
+            float max_s = sink;
+            double denom = 1.0, wsum_raw = 0.0, wsum_comp = 0.0;
+            memset(ho1, 0, (size_t)hd * sizeof(float));
+            {
+                float *sc4[1] = { sc1 };
+                const float *qh4[1] = { qh1 };
+                float *ho4[1] = { ho1 };
+                float ms[1] = { sink };
+                double dn[1] = { 1.0 }, ws_[1] = { 0.0 };
+                const int n_raw = pos - ws + 1;
+                dsv41_attn_rows_1p(X, 1, sc4, qh4, ho4, ms, dn, ws_,
+                                   0, n_raw, 1, NULL);
+                wsum_raw = ws_[0];
+                dsv41_attn_rows_1p(X, 1, sc4, qh4, ho4, ms, dn, ws_,
+                                   0, n_comp, 0, comp_allowed);
+                wsum_comp = ws_[0];
+                max_s = ms[0]; denom = dn[0];
+            }
+            const float inv = denom > 0.0 ? (float)(1.0 / denom) : 0.0f;
+            vec_scale_f32(ho1, inv, hd);
+            X->soft_mass[h * 4 + 0] = (float)expf(sink - max_s);
+            X->soft_mass[h * 4 + 1] = (float)wsum_raw;
+            X->soft_mass[h * 4 + 2] = (float)wsum_comp;
+            X->soft_mass[h * 4 + 3] = (float)denom;
+            return;
+        }
 
         /* --- pass 1: max ---
          * The dot is vec_dot_f32_f32 (AVX-512/AVX/NEON), not a scalar loop:
@@ -1753,13 +2293,222 @@ static void dsv41_attn_head_task(int h, void *vctx)
     
 }
 
+static void dsv41_dot4(const float *k, const float *const *q, int n, float *out)
+{
+#if defined(PICOLM_AVX512)
+    /* Split-K x2 on the row dimension: 8 independent FMA chains instead of
+     * 4. With one accumulator per head the loop is a 4-deep dependent chain
+     * set (4-cycle FMA latency): 4 chains issue one FMA/cycle = 50% of the
+     * two-FMA ports. A second pair of accumulators over the upper half of
+     * the row keeps both ports fed (~2x on the dot). The summation order
+     * changes (lo+hi halves summed last), which shifts results by ~1e-7
+     * relative -- the same class as the PICOLM_DSV41_ATTN_1P online
+     * softmax. MEASURED NEUTRAL on Xeon Silver (122.4 vs 123.5 ms/tok
+     * attn bucket at ctx 2000 -- the dots are not FMA-latency-bound), so
+     * default OFF to keep the bit-exact order; PICOLM_DSV41_DOT4_SK=1
+     * enables it for experiments. */
+    static int sk = -1;
+    if (sk < 0) {
+        const char *e = getenv("PICOLM_DSV41_DOT4_SK");
+        sk = (e && e[0] == '1') ? 1 : 0;
+    }
+    __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+    if (sk) {
+        __m512 b0 = _mm512_setzero_ps(), b1 = a0, b2 = a0, b3 = a0;
+        const int h = n >> 1;                       /* split point, 16-aligned */
+        int i = 0;
+        for (; i + 15 < h; i += 16) {
+            const __m512 kv = _mm512_loadu_ps(k + i);
+            a0 = _mm512_fmadd_ps(kv, _mm512_loadu_ps(q[0] + i), a0);
+            a1 = _mm512_fmadd_ps(kv, _mm512_loadu_ps(q[1] + i), a1);
+            a2 = _mm512_fmadd_ps(kv, _mm512_loadu_ps(q[2] + i), a2);
+            a3 = _mm512_fmadd_ps(kv, _mm512_loadu_ps(q[3] + i), a3);
+        }
+        for (; i + 15 < n; i += 16) {
+            const __m512 kv = _mm512_loadu_ps(k + i);
+            b0 = _mm512_fmadd_ps(kv, _mm512_loadu_ps(q[0] + i), b0);
+            b1 = _mm512_fmadd_ps(kv, _mm512_loadu_ps(q[1] + i), b1);
+            b2 = _mm512_fmadd_ps(kv, _mm512_loadu_ps(q[2] + i), b2);
+            b3 = _mm512_fmadd_ps(kv, _mm512_loadu_ps(q[3] + i), b3);
+        }
+        float s0 = _mm512_reduce_add_ps(_mm512_add_ps(a0, b0));
+        float s1 = _mm512_reduce_add_ps(_mm512_add_ps(a1, b1));
+        float s2 = _mm512_reduce_add_ps(_mm512_add_ps(a2, b2));
+        float s3 = _mm512_reduce_add_ps(_mm512_add_ps(a3, b3));
+        for (; i < n; i++) {
+            s0 += k[i] * q[0][i]; s1 += k[i] * q[1][i];
+            s2 += k[i] * q[2][i]; s3 += k[i] * q[3][i];
+        }
+        out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
+        return;
+    }
+    {
+    int i = 0;
+    for (; i + 15 < n; i += 16) {
+        const __m512 kv = _mm512_loadu_ps(k + i);
+        a0 = _mm512_fmadd_ps(kv, _mm512_loadu_ps(q[0] + i), a0);
+        a1 = _mm512_fmadd_ps(kv, _mm512_loadu_ps(q[1] + i), a1);
+        a2 = _mm512_fmadd_ps(kv, _mm512_loadu_ps(q[2] + i), a2);
+        a3 = _mm512_fmadd_ps(kv, _mm512_loadu_ps(q[3] + i), a3);
+    }
+    float s0 = _mm512_reduce_add_ps(a0), s1 = _mm512_reduce_add_ps(a1);
+    float s2 = _mm512_reduce_add_ps(a2), s3 = _mm512_reduce_add_ps(a3);
+    for (; i < n; i++) {
+        s0 += k[i] * q[0][i]; s1 += k[i] * q[1][i];
+        s2 += k[i] * q[2][i]; s3 += k[i] * q[3][i];
+    }
+    out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
+    }
+#else
+    for (int j = 0; j < DSV41_HB; j++) out[j] = vec_dot_f32_f32(k, q[j], n);
+#endif
+}
+
+/* acc[j] += a[j] * v for the 4 heads (same per-element fmadd as vec_axpy_f32). */
+static void dsv41_axpy4(float *const *acc, const float *v, const float *a, int n)
+{
+#if defined(PICOLM_AVX512)
+    const __m512 w0 = _mm512_set1_ps(a[0]), w1 = _mm512_set1_ps(a[1]);
+    const __m512 w2 = _mm512_set1_ps(a[2]), w3 = _mm512_set1_ps(a[3]);
+    int i = 0;
+    for (; i + 15 < n; i += 16) {
+        const __m512 vv = _mm512_loadu_ps(v + i);
+        _mm512_storeu_ps(acc[0] + i, _mm512_fmadd_ps(w0, vv, _mm512_loadu_ps(acc[0] + i)));
+        _mm512_storeu_ps(acc[1] + i, _mm512_fmadd_ps(w1, vv, _mm512_loadu_ps(acc[1] + i)));
+        _mm512_storeu_ps(acc[2] + i, _mm512_fmadd_ps(w2, vv, _mm512_loadu_ps(acc[2] + i)));
+        _mm512_storeu_ps(acc[3] + i, _mm512_fmadd_ps(w3, vv, _mm512_loadu_ps(acc[3] + i)));
+    }
+    for (; i < n; i++) {
+        acc[0][i] += a[0] * v[i]; acc[1][i] += a[1] * v[i];
+        acc[2][i] += a[2] * v[i]; acc[3][i] += a[3] * v[i];
+    }
+#else
+    for (int j = 0; j < DSV41_HB; j++) vec_axpy_f32(acc[j], v, a[j], n);
+#endif
+}
+
+/* One group of DSV41_HB consecutive heads; body mirrors dsv41_attn_head_task. */
+static void dsv41_attn_group_task(int g, void *vctx)
+{
+    const double _t0 = g_attn_task_n >= 0 ? dsv41_pf_now() : 0.0;
+    const dsv41_attn_head_ctx_t *X = (const dsv41_attn_head_ctx_t *)vctx;
+    const int hd = X->hd, ws = X->ws, pos = X->pos, base = X->base;
+    const int n_comp = X->n_comp, row_wide = X->row_wide;
+    const float *comp_row = X->comp_row;
+    const unsigned char *comp_allowed = X->comp_allowed;
+    const int h0 = g * DSV41_HB;
+    float *sc[DSV41_HB], *ho[DSV41_HB];
+    const float *qh[DSV41_HB];
+    float max_s[DSV41_HB], d4[DSV41_HB], w[DSV41_HB];
+    double denom[DSV41_HB], wraw[DSV41_HB], wcomp[DSV41_HB];
+    float wsink[DSV41_HB];
+    for (int j = 0; j < DSV41_HB; j++) {
+        const int h = h0 + j;
+        sc[j] = X->scores + (size_t)h * X->scores_stride;
+        qh[j] = X->q + (size_t)h * hd;
+        ho[j] = X->head_out + (size_t)h * hd;
+        max_s[j] = X->sinks[h];
+    }
+
+    if (dsv41_attn_1p()) {
+        /* Single-pass blocked sweep: each key row is read once (score +
+         * weighted accumulate in the same DSV41_ATTN_SB-row block), with an
+         * online max/sum rescale. See the ATTN_1P note by dsv41_attn_1p(). */
+        const int n_raw = pos - ws + 1;
+        for (int j = 0; j < DSV41_HB; j++) {
+            memset(ho[j], 0, (size_t)hd * sizeof(float));
+            denom[j] = 1.0;                  /* the sink: exp(sink - sink) */
+            wraw[j] = 0.0; wcomp[j] = 0.0;
+        }
+        dsv41_attn_rows_1p(X, DSV41_HB, sc, (const float **)qh, ho, max_s,
+                           denom, wraw, 0, n_raw, 1, NULL);
+        dsv41_attn_rows_1p(X, DSV41_HB, sc, (const float **)qh, ho, max_s,
+                           denom, wcomp, 0, n_comp, 0, comp_allowed);
+        for (int j = 0; j < DSV41_HB; j++) {
+            const int h = h0 + j;
+            const float inv = denom[j] > 0.0 ? (float)(1.0 / denom[j]) : 0.0f;
+            vec_scale_f32(ho[j], inv, hd);
+            X->soft_mass[h * 4 + 0] = (float)expf(X->sinks[h] - max_s[j]);
+            X->soft_mass[h * 4 + 1] = (float)wraw[j];
+            X->soft_mass[h * 4 + 2] = (float)wcomp[j];
+            X->soft_mass[h * 4 + 3] = (float)denom[j];
+        }
+        return;
+    }
+
+    /* pass 1: scores + max */
+    for (int t = ws; t <= pos; t++) {
+        const float *kt = dsv41_raw_get(X->cache, X->il, t);
+        dsv41_dot4(kt, qh, hd, d4);
+        for (int j = 0; j < DSV41_HB; j++) {
+            const float sc_ = d4[j] * X->kq_scale;
+            sc[j][t - ws] = sc_;
+            if (sc_ > max_s[j]) max_s[j] = sc_;
+        }
+    }
+    for (int r = 0; r < n_comp; r++) {
+        if (comp_allowed && !comp_allowed[r]) {
+            for (int j = 0; j < DSV41_HB; j++) sc[j][base + r] = -INFINITY;
+            continue;
+        }
+        const float *kr = comp_row + (size_t)r * row_wide;
+        dsv41_dot4(kr, qh, hd, d4);
+        for (int j = 0; j < DSV41_HB; j++) {
+            const float sc_ = d4[j] * X->kq_scale;
+            sc[j][base + r] = sc_;
+            if (sc_ > max_s[j]) max_s[j] = sc_;
+        }
+    }
+
+    /* pass 2: weighted sum (the sink contributes value 0) */
+    for (int j = 0; j < DSV41_HB; j++) {
+        memset(ho[j], 0, (size_t)hd * sizeof(float));
+        wsink[j] = expf(X->sinks[h0 + j] - max_s[j]);
+        denom[j] = (double)wsink[j];
+        wraw[j] = 0.0; wcomp[j] = 0.0;
+    }
+    for (int t = ws; t <= pos; t++) {
+        const float *kt = dsv41_raw_get(X->cache, X->il, t);
+        for (int j = 0; j < DSV41_HB; j++) {
+            w[j] = expf(sc[j][t - ws] - max_s[j]);
+            denom[j] += (double)w[j];
+            wraw[j]  += (double)w[j];
+        }
+        dsv41_axpy4(ho, kt, w, hd);
+    }
+    for (int r = 0; r < n_comp; r++) {
+        if (comp_allowed && !comp_allowed[r]) continue;   /* == score -inf */
+        const float *kr = comp_row + (size_t)r * row_wide;
+        for (int j = 0; j < DSV41_HB; j++) {
+            w[j] = expf(sc[j][base + r] - max_s[j]);
+            denom[j] += (double)w[j];
+            wcomp[j] += (double)w[j];
+        }
+        dsv41_axpy4(ho, kr, w, hd);
+    }
+    for (int j = 0; j < DSV41_HB; j++) {
+        const int h = h0 + j;
+        const float inv = denom[j] > 0.0 ? (float)(1.0 / denom[j]) : 0.0f;
+        vec_scale_f32(ho[j], inv, hd);
+        X->soft_mass[h * 4 + 0] = wsink[j];
+        X->soft_mass[h * 4 + 1] = (float)wraw[j];
+        X->soft_mass[h * 4 + 2] = (float)wcomp[j];
+        X->soft_mass[h * 4 + 3] = (float)denom[j];
+    }
+    if (dsv41_dec_prof_on())
+        PICOLM_ATOMIC_FETCH_ADD64(&g_attn_work_ns,
+                                  (long long)((dsv41_pf_now() - _t0) * 1e9));
+    PICOLM_ATOMIC_FETCH_ADD64(&g_attn_task_n, 1);
+}
+
 static const unsigned char *dsv41_attn_scores_one(
     const model_t *m, const dsv41_layer_weights_t *dlw, int il, int pos,
     const float *q, const float *qr, const float *cur,
     const dsv41_raw_cache_t *cache,
     const float *comp_row, int n_comp, int row_wide,
     float *head_out, float *indexer_scr, float *scores, int scores_stride,
-    float *soft_mass, const float *cos_t, const float *sin_t)
+    float *soft_mass, const float *cos_t, const float *sin_t,
+    dsv41_sel_t *sel)
 {
     const model_config_t *c = &m->config;
     const int nh = c->n_heads, hd = c->head_dim;
@@ -1785,10 +2534,40 @@ static const unsigned char *dsv41_attn_scores_one(
     float *idx_scr    = indexer_scr + dsv41_comp_scratch_head(c);
     float *idx_scores = idx_scr + (size_t)c->dsv41_idx_nh * (size_t)c->dsv41_idx_dim
                                 + (size_t)c->dsv41_idx_nh;
-    if (comp_row && n_comp > 0 && !comp_allowed && !getenv("PICOLM_DSV41_NOIDX")) {
-        comp_allowed = dsv41_indexer_allowed(m, dlw, il, pos, n_comp,
-                        comp_row, row_wide, qr, cur, cos_t, sin_t,
-                        idx_scr, idx_scores);
+    if (comp_row && n_comp > 0 && !comp_allowed && !dsv41_noidx()) {
+        const int src = c->dsv41_topk_src[il];
+        if (src == il) {
+            const double _ti = g_pf_prof_depth ? dsv41_pf_now() : 0.0;
+            const double _tdec = dsv41_dec_prof_on() ? dsv41_pf_now() : 0.0;
+            comp_allowed = dsv41_indexer_allowed(m, dlw, il, pos, n_comp,
+                            comp_row, row_wide, qr, cur, cos_t, sin_t,
+                            idx_scr, idx_scores);
+            if (g_pf_prof_depth) g_pf_prof.idx += dsv41_pf_now() - _ti;
+            if (dsv41_dec_prof_on())
+                PICOLM_ATOMIC_FETCH_ADD64(&g_attn_idx_ns,
+                    (long long)((dsv41_pf_now() - _tdec) * 1e9));
+            if (sel && !dsv41_idx_noshare()) {           /* publish for consumers */
+                int n = 0;
+                if (comp_allowed) {
+                    for (int r = 0; r < n_comp; r++)
+                        if (comp_allowed[r]) {
+                            if (n >= sel->cap) { n = -1; break; }
+                            sel->rows[n++] = r;
+                        }
+                } else n = -1;
+                sel->meta[0] = n; sel->meta[1] = il; sel->meta[2] = n_comp;
+            }
+        } else if (sel && !dsv41_idx_noshare() && src >= 0 &&
+                   sel->meta[1] == src && sel->meta[2] == n_comp &&
+                   sel->meta[0] >= 0) {
+            /* consumer: reuse the owner's rows */
+            static unsigned char cmask[16384];
+            if (n_comp <= (int)sizeof(cmask)) {
+                memset(cmask, 0, (size_t)n_comp);
+                for (int i = 0; i < sel->meta[0]; i++) cmask[sel->rows[i]] = 1;
+                comp_allowed = cmask;
+            }
+        }
     }
 
     const int base = pos - ws + 1;
@@ -1802,8 +2581,19 @@ static const unsigned char *dsv41_attn_scores_one(
     hc.cache = cache; hc.il = il; hc.comp_row = comp_row; hc.n_comp = n_comp;
     hc.row_wide = row_wide; hc.comp_allowed = comp_allowed;
     hc.scores = scores; hc.scores_stride = scores_stride; hc.soft_mass = soft_mass;
-    if (nh >= 4) tensor_parallel_for(nh, dsv41_attn_head_task, &hc);
-    else { for (int h = 0; h < nh; h++) dsv41_attn_head_task(h, &hc); }
+    {
+        /* Groups of DSV41_HB heads share each key load; leftover heads (nh not
+         * a multiple of the block) take the per-head path. */
+        const int ng = nh / DSV41_HB;
+        const double _dw0 = dsv41_dec_prof_on() ? dsv41_pf_now() : 0.0;
+        if (ng > 0) tensor_parallel_for(ng, dsv41_attn_group_task, &hc);
+        for (int h = ng * DSV41_HB; h < nh; h++) dsv41_attn_head_task(h, &hc);
+        if (dsv41_dec_prof_on()) {
+            PICOLM_ATOMIC_FETCH_ADD64(&g_attn_wall_ns,
+                (long long)((dsv41_pf_now() - _dw0) * 1e9));
+            PICOLM_ATOMIC_FETCH_ADD64(&g_attn_disp_n, 1);
+        }
+    }
 
     if (dsv41_tap("attn_mass", il))
         dsv41_tap_f("attn_mass", il, pos, soft_mass, nh * 4);
@@ -1929,13 +2719,26 @@ static void dsv41_attn_decode(const model_t *m, const dsv41_layer_weights_t *dlw
 
     if (dsv41_noattn()) { memset(out, 0, D * sizeof(float)); return; }
 
+    /* Owner -> consumer top-k hand-off for this token. The owner layer always
+     * runs before its consumers within a token, so the state needs no reset
+     * (each consumer also checks the owner id and n_comp). Shares the "one
+     * forward at a time" assumption of the static mask in the indexer. */
+    static int dec_sel_rows[DSV41_SEL_CAP_MAX];
+    static int dec_sel_meta[3] = { -1, -1, -1 };
+    dsv41_sel_t dec_sel = { dec_sel_rows, dec_sel_meta, dsv41_sel_cap(c) };
     dsv41_attn_scores_one(m, dlw, il, pos, q, qr, cur, cache,
         comp_row, n_comp, row_wide, head_out, indexer_scr, scores,
-        dsv41_scores_floats(c), soft_mass, cos_t, sin_t);
+        dsv41_scores_floats(c), soft_mass, cos_t, sin_t, &dec_sel);
 
     /* De-rope, then the grouped output projection. */
     dsv41_rope_tail(head_out, nh, hd, nope, rdim, pos, cos_t, sin_t, 1);
-    dsv41_grouped_out(dlw, head_out, 1, D, nh, hd, og, ol, woa_out, NULL, out);
+    {
+        const double _t0 = dsv41_dec_prof_on() ? dsv41_pf_now() : 0.0;
+        dsv41_grouped_out(dlw, head_out, 1, D, nh, hd, og, ol, woa_out, NULL, out);
+        if (dsv41_dec_prof_on())
+            PICOLM_ATOMIC_FETCH_ADD64(&g_attn_outproj_ns,
+                (long long)((dsv41_pf_now() - _t0) * 1e9));
+    }
 }
 
 /* ---- Forward: decode (T=1) ---- */
@@ -2202,7 +3005,7 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
          * earlier layer) read it back through that same store. On a single
          * device that is just "one buffer per source layer", which is what
          * dsv41_comp_layer_base() walks. */
-        if (ratio > 0 && c->dsv41_kv_src[l] == l && !getenv("PICOLM_DSV41_PF_NOCOMP")) {
+        if (ratio > 0 && c->dsv41_kv_src[l] == l && !dsv41_pf_nocomp()) {
             float *st_kv = NULL, *st_sc = NULL;
             dsv41_state_layer_base(c, s, l, &st_kv, &st_sc);
             float *store = dsv41_comp_layer_base(c, s, l);
@@ -2225,8 +3028,8 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
                 const int comp_pos = pos + 1 - ratio;
                 /* scratch: kv_cur[width] + sc_cur[width] + pooled[hd] + ik[idx] */
                 float *csc = L.comp_scratch;
-                dsv41_compressor_step(m, dlw, l, pos, cur, st_kv, st_sc, crow,
-                                      comp_pos, rope_cos, rope_sin, csc);
+                PDP_T(comp, dsv41_compressor_step(m, dlw, l, pos, cur, st_kv, st_sc, crow,
+                                      comp_pos, rope_cos, rope_sin, csc));
             }
         }
 
@@ -2261,10 +3064,10 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
                 }
                 dsv41_tap_f("comp_rows", l, pos, rows_dump, n_comp * hd);
             }
-            dsv41_attn_decode(m, dlw, lw, &raw_cache, l, pos, cur, attn_out,
+            PDP_T(attn, dsv41_attn_decode(m, dlw, lw, &raw_cache, l, pos, cur, attn_out,
                 attn_qr, rope_cos, rope_sin,
                 comp_row, comp_cap, n_comp, row_wide,
-                L.comp_scratch, L.attn_scores, L.attn_mass, L.attn_woa);
+                L.comp_scratch, L.attn_scores, L.attn_mass, L.attn_woa));
         }
         dsv41_check_nan("attn_out", attn_out, D);
         if (qp_at(pos)) {
@@ -2922,6 +3725,12 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
         s->dsv41_kv_raw, c->dsv41_n_swa, c->head_dim, c->n_layers
     };
 
+    float rope_built_fb = -1.0f;   /* base the A.rope_* tables currently hold */
+    const int sel_cap = dsv41_sel_cap(c);
+    for (int t = 0; A.sel && t < nt; t++) {                /* nothing published yet */
+        int *mt = A.sel + (size_t)t * (3 + sel_cap);
+        mt[0] = -1; mt[1] = -1; mt[2] = -1;
+    }
     for (int il = 0; il < nl; il++) {
 #ifdef PICOLM_VIZ
         /* Slot -> logical layer permutation and per-layer skipping, same as the
@@ -2946,21 +3755,29 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
 
         /* RoPE tables for this layer. Compressed layers use the compression
          * base (160000) and NO scaling; the ratio-0 layers use rope_freq_base
-         * (10000) with no scaling either. Same formula as the decode path. */
+         * (10000) with no scaling either. Same formula as the decode path.
+         * The table depends only on the base, so it is built once per base per
+         * call, not once per layer: it used to cost O(pos_hi) cosf/sinf pairs
+         * in EVERY layer of EVERY chunk. Values are identical. */
         {
             const int pos_hi = start_pos + nt - 1;
             const float fb = (ratio != 0) ? c->dsv41_compress_rope_base
                                           : (float)c->rope_freq_base;
-            const int half = rdim / 2;
-            const float theta_scale = powf(fb, -2.0f / (float)rdim);
-            const int pcap = dsv41_rope_pos_cap(c);
-            for (int p = 0; p <= pos_hi && p < pcap; p++) {
-                float theta = (float)p;
-                for (int i = 0; i < half; i++) {
-                    A.rope_cos[p*half + i] = cosf(theta);
-                    A.rope_sin[p*half + i] = sinf(theta);
-                    theta *= theta_scale;
+            if (fb != rope_built_fb) {
+                const double _tr = prof ? dsv41_pf_now() : 0.0;
+                const int half = rdim / 2;
+                const float theta_scale = powf(fb, -2.0f / (float)rdim);
+                const int pcap = dsv41_rope_pos_cap(c);
+                for (int p = 0; p <= pos_hi && p < pcap; p++) {
+                    float theta = (float)p;
+                    for (int i = 0; i < half; i++) {
+                        A.rope_cos[p*half + i] = cosf(theta);
+                        A.rope_sin[p*half + i] = sinf(theta);
+                        theta *= theta_scale;
+                    }
                 }
+                rope_built_fb = fb;
+                if (prof) g_pf_prof.rope_tab += dsv41_pf_now() - _tr;
             }
         }
 
@@ -2977,22 +3794,16 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
          * (ngram-1) predecessors, which the caller has already recorded in
          * s->dsv41_hist for the whole chunk. */
         if (c->dsv41_n_ple_layers > 0 && !dsv41_noengram() && s->dsv41_hist) {
-            const int ngram = c->dsv41_ple_ngram;
-            for (int t = 0; t < nt; t++) {
-                int hist[8];
-                int nh_ = 0;
-                hist[nh_++] = tokens[t];
-                for (int b = 1; b < ngram; b++) {
-                    const int p = start_pos + t - b;
-                    hist[nh_++] = (p >= 0) ? s->dsv41_hist[p % DSV41_HIST_LEN] : -1;
-                }
-                dsv41_engram_apply(m, l, start_pos + t, hist, nh_,
-                                   A.x + (size_t)t*S*D, A.comp);
-            }
+            int applied = 0;
+            PFP_T(engram, applied = dsv41_engram_apply_batch(m, l, tokens, nt, start_pos,
+                    s->dsv41_hist, A.x, A.comp, A.eng));
             /* Same as the per-token path: the reference snapshots `residual`
              * AFTER Engram (deepseek41.cpp:851-857), so this layer's attention
-             * hc_post must mix into the post-Engram streams. */
-            memcpy(A.res, A.x, NT*S*D * sizeof(float));
+             * hc_post must mix into the post-Engram streams. A.res already
+             * equals A.x at the top of every layer (both are set from the
+             * previous layer's hc_post), so the copy is only needed when
+             * Engram actually changed x. It used to run on EVERY layer. */
+            if (applied) memcpy(A.res, A.x, NT*S*D * sizeof(float));
         }
 
         /* qprobe: the per-layer INPUT capture, AFTER engram and before hc_mix --
@@ -3075,7 +3886,7 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
          * and the block pool are advanced by absolute position, so they run
          * once per completed block, in order. */
         const double _tcomp = prof ? dsv41_pf_now() : 0.0;
-        if (ratio > 0 && c->dsv41_kv_src[l] == l && !getenv("PICOLM_DSV41_PF_NOCOMP")) {
+        if (ratio > 0 && c->dsv41_kv_src[l] == l && !dsv41_pf_nocomp()) {
             float *st_kv = NULL, *st_sc = NULL;
             dsv41_state_layer_base(c, s, l, &st_kv, &st_sc);
             float *store = dsv41_comp_layer_base(c, s, l);
@@ -3104,7 +3915,7 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
             const int p = start_pos + t;
             const float *comp_row = NULL;
             int n_comp = 0, row_wide = hd;
-            if (ratio > 0 && !getenv("PICOLM_DSV41_PF_NOCOMP")) {
+            if (ratio > 0 && !dsv41_pf_nocomp()) {
                 comp_row = dsv41_comp_layer_base(c, s, l);
                 n_comp = (p + 1) / ratio;
                 const int ccap = dsv41_comp_cap(c, c->dsv41_kv_src[l]);
@@ -3127,11 +3938,16 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
              * by later positions (n_comp = (pos+1)/ratio never includes the
              * block a token belongs to while that block is still filling). */
             dsv41_raw_store((dsv41_raw_cache_t *)&raw_cache, l, p, A.kv + (size_t)t*hd);
+            dsv41_sel_t tsel = { NULL, NULL, sel_cap };
+            if (A.sel) {
+                tsel.meta = A.sel + (size_t)t * (3 + sel_cap);
+                tsel.rows = tsel.meta + 3;
+            }
             dsv41_attn_scores_one(m, dlw, l, p,
                 A.q + (size_t)t*nh*hd, A.qr + (size_t)t*ql, A.cur + (size_t)t*D,
                 &raw_cache, comp_row, n_comp, row_wide,
                 A.head + (size_t)t*nh*hd, A.comp, A.scores, A.scores_stride,
-                A.soft_mass, A.rope_cos, A.rope_sin);
+                A.soft_mass, A.rope_cos, A.rope_sin, A.sel ? &tsel : NULL);
         }
 
         /* de-rope, then the grouped output projection (batched) */
@@ -3233,18 +4049,26 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
             const double tot = dsv41_pf_now() - t_all0;
             const dsv41_pf_prof_t *p = &g_pf_prof;
             const double sum = p->hc_mix + p->hc_pre + p->qproj + p->qkv_rope
-                             + p->comp + p->attn + p->outproj + p->hc_post + p->moe + p->norm;
+                             + p->comp + p->attn + p->outproj + p->hc_post + p->moe + p->norm
+                             + p->engram + p->rope_tab;
             fprintf(stderr,
                 "[dsv41 pf prof] %d tok, %.1f ms  |  hc_mix %.0f  hc_pre+norm %.0f  "
                 "qproj %.0f  qkv_rope %.0f  comp %.0f  attn %.0f  outproj %.0f  "
-                "hc_post %.0f  moe %.0f  (sum %.0f, rest %.0f)\n",
+                "hc_post %.0f  moe %.0f  engram %.0f  rope_tab %.0f  [idx %.0f, inside attn]  (sum %.0f, rest %.0f)\n",
                 nt, tot*1e3, p->hc_mix*1e3, p->hc_pre*1e3, p->qproj*1e3,
                 p->qkv_rope*1e3, p->comp*1e3, p->attn*1e3, p->outproj*1e3,
-                p->hc_post*1e3, p->moe*1e3, sum*1e3, (tot-sum)*1e3);
+                p->hc_post*1e3, p->moe*1e3, p->engram*1e3, p->rope_tab*1e3, p->idx*1e3,
+                sum*1e3, (tot-sum)*1e3);
         } else if (prof) {
             g_pf_prof_depth--;
         }
-        return logits_out;
+        /* NULL means FAILURE to the callers (they fall back to the per-token
+         * path). A chunk that is not the last one is called with logits_out ==
+         * NULL because no logits are wanted -- returning logits_out here made
+         * every such chunk look like a failure, so every full chunk of a long
+         * prompt was computed TWICE: batched, then again token by token at
+         * decode speed. Success without logits is s->logits (unused). */
+        return logits_out ? logits_out : s->logits;
     }
 }
 

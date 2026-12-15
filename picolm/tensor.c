@@ -6367,8 +6367,24 @@ static int bmulti_chunk_rows(void) {
 int tensor_matmul_batch_multi(const mm_bjob_t *jobs, int n_jobs) {
 #ifdef PICOLM_BMULTI
     if (!jobs || n_jobs <= 0 || tl_in_parallel) return 0;
+    /* n_batch == 1: decode MoE groups the per-expert GEMVs of one layer
+     * (6 experts x gate+up, then 6 downs) into one dispatch each. With
+     * n_batch=1 per job the old code fell back to the serial per-expert
+     * matmul() path: 18 pool dispatches per layer, each with only 9-20
+     * row-chunk tasks on a 24-thread pool. The bmulti machinery itself
+     * is nb-agnostic (per-job quantize + fn_gemm rows), and the one-time
+     * bmulti_verify self-check compares against the matmul_batch
+     * reference for the exact (qtype, n, d, nb) seen, so nb=1 is checked
+     * like any other shape. PICOLM_BMULTI_NB1=0 restores the old
+     * rejection. */
+    static int nb1_ok = -1;
+    if (nb1_ok < 0) {
+        const char *e = getenv("PICOLM_BMULTI_NB1");
+        nb1_ok = (e && e[0] == '0') ? 0 : 1;
+    }
     for (int j = 0; j < n_jobs; j++)
-        if (!jobs[j].W || !jobs[j].out || !jobs[j].x || jobs[j].n_batch < 2 ||
+        if (!jobs[j].W || !jobs[j].out || !jobs[j].x ||
+            jobs[j].n_batch < (nb1_ok ? 1 : 2) ||
             !tensor_matmul_batch_multi_ok(jobs[j].qtype, jobs[j].n, jobs[j].d)) return 0;
 
     static bmulti_t c;                       /* main thread only; arrays grown and kept */

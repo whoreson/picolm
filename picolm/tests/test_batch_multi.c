@@ -56,10 +56,21 @@ int main(int argc, char **argv) {
         fails += bad;
         for (int j = 0; j < NJ; j++) { free(xs[j]); free(refs[j]); free(outs[j]); }
     }
-    /* declines cleanly */
-    { mm_bjob_t bad1 = { NULL, NULL, Wg[0], 1, 4096, 2048, GGUF_TYPE_IQ6_K };
-      float o[4096], x[4096]; bad1.out = o; bad1.x = x;
-      if (tensor_matmul_batch_multi(&bad1, 1) != 0) { puts("n_batch=1 should decline"); fails++; } }
+    /* n_batch=1: accepted by default (PICOLM_BMULTI_NB1, default 1) and must
+     * be bit-identical to matmul_batch -- the whole point of the bmulti
+     * self-check (bmulti_verify compares nb=1 against matmul_batch reference
+     * for the exact qtype/shape before trusting the fast path).
+     * To test the PICOLM_BMULTI_NB1=0 decline path, run:
+     *   PICOLM_BMULTI_NB1=0 ./test_batch_multi   (the static is read at first call) */
+    { mm_bjob_t jb1 = { NULL, NULL, Wg[0], 1, 4096, 2048, GGUF_TYPE_IQ6_K };
+      float ref[2048], out1[2048], x1[4096];
+      for (int i = 0; i < 4096; i++) x1[i] = frnd() * 2.f;
+      jb1.out = out1; jb1.x = x1;
+      matmul_batch(ref, x1, 1, Wg[0], 4096, 2048, GGUF_TYPE_IQ6_K);
+      int ran = tensor_matmul_batch_multi(&jb1, 1);
+      if (!ran) { puts("n_batch=1: bmulti declined (PICOLM_BMULTI_NB1=0?)"); fails++; }
+      else if (memcmp(ref, out1, 2048 * 4)) { puts("n_batch=1: MISMATCH vs matmul_batch"); fails++; }
+    }
     puts(fails ? "FAIL" : "PASS");
     (void)argc; (void)argv;
     return fails != 0;

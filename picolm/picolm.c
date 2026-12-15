@@ -7,6 +7,7 @@
 #include "gbnf.h"
 #include "qwen_tokenize.h"
 #include "picolm_server.h"
+#include "model_internal.h"
 #include "tools/q4probe/qprobe.h"
 #ifdef PICOLM_VIZ
 #include "viz.h"
@@ -1103,6 +1104,9 @@ static void benchmark_context_scaling(const char *model_path, const char *base_p
     free(prompt_tokens);
     if (use_qwen_tok) free(base_tokens);
     else free(base_tokens);
+    {   /* dump the DeepSeek V4.1 decode phase profile, if enabled */
+        dsv41_dec_prof_dump();
+    }
 }
 
 #ifdef PICOLM_GPU
