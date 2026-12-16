@@ -1771,6 +1771,15 @@ static int dsv41_compressor_step(const model_t *m, const dsv41_layer_weights_t *
  * short-context case costs nothing.
  * ================================================================ */
 #define DSV41_IDX_QT_MAX 32768   /* floats: nh_idx * idx_dim of the fast path */
+/* Row-block size for the parallel indexer score sweep (decode). 64 rows
+ * x 2.5 KB/row = 160 KB of key stream per task -- enough to amortise the
+ * dispatch, small enough that 24 threads stay busy down to n_comp ~1500
+ * (below that the sweep is serial, as it always was). */
+#define DSV41_IDX_ROWS_BLK 64
+/* PICOLM_DSV41_IDX_PAR=0 restores the fully serial sweep (bit-identical
+ * output either way -- the split only partitions rows, never reorders
+ * the per-row arithmetic). */
+static int dsv41_idx_par(void)   {static int c=-1;if(c<0)c=getenv("PICOLM_DSV41_IDX_PAR")?atoi(getenv("PICOLM_DSV41_IDX_PAR")):1;return c;}
 
 #if defined(PICOLM_AVX512)
 /* NV = nh_idx / 16 zmm registers of per-head accumulators per row. */
@@ -1823,6 +1832,46 @@ static void dsv41_idx_scores_avx512(int NV, const float *qT, const float *iw,
         for (; r < n_comp; r++)        dsv41_idx_rows(4, 1, qT, iw, comp_row, row_wide, hd, idx_dim, r, scores);
     }
 }
+
+/* ---- Parallel row sweep ----
+ * The indexer score sweep is O(n_comp) per token per indexer-owner
+ * layer and was fully serial: at 8000 positions (n_comp = 4000) it is
+ * the single largest growing term in the decode profile (the attention
+ * score sweep itself only touches the ~topk unmasked rows). Each row's
+ * score is independent and the per-row arithmetic is unchanged (same
+ * dsv41_idx_rows blocks, same mul+add order), so splitting rows across
+ * the pool is bit-exact vs the serial sweep. The qT transpose, the
+ * top-k heap and the mask build stay serial: qT is read-only during
+ * the sweep, and the heap is O(n log k) on a 4 KB working set. */
+typedef struct {
+    int NV, row_wide, hd, idx_dim, n_comp;
+    const float *qT, *iw, *comp_row;
+    float *scores;
+} dsv41_idx_rows_ctx_t;
+
+static void dsv41_idx_rows_task(int blk, void *vctx)
+{
+    const dsv41_idx_rows_ctx_t *X = (const dsv41_idx_rows_ctx_t *)vctx;
+    /* blk indexes DSV41_IDX_ROWS_BLK-row chunks; the chunk keeps the
+     * 4-row (NV<4) / 2-row (NV=4) alignment of the serial kernel by
+     * rounding the block START down to the kernel's block step. */
+    const int step = X->NV == 4 ? 2 : 4;
+    int r0 = blk * DSV41_IDX_ROWS_BLK;
+    const int r1 = r0 + DSV41_IDX_ROWS_BLK < X->n_comp ? r0 + DSV41_IDX_ROWS_BLK
+                                                       : X->n_comp;
+    r0 -= r0 % step;                       /* first aligned row >= 0 */
+    int r = r0;
+    if (X->NV == 1) {
+        for (; r + 3 < r1; r += 4) dsv41_idx_rows(1, 4, X->qT, X->iw, X->comp_row, X->row_wide, X->hd, X->idx_dim, r, X->scores);
+        for (; r < r1; r++)        dsv41_idx_rows(1, 1, X->qT, X->iw, X->comp_row, X->row_wide, X->hd, X->idx_dim, r, X->scores);
+    } else if (X->NV == 2) {
+        for (; r + 3 < r1; r += 4) dsv41_idx_rows(2, 4, X->qT, X->iw, X->comp_row, X->row_wide, X->hd, X->idx_dim, r, X->scores);
+        for (; r < r1; r++)        dsv41_idx_rows(2, 1, X->qT, X->iw, X->comp_row, X->row_wide, X->hd, X->idx_dim, r, X->scores);
+    } else {
+        for (; r + 1 < r1; r += 2) dsv41_idx_rows(4, 2, X->qT, X->iw, X->comp_row, X->row_wide, X->hd, X->idx_dim, r, X->scores);
+        for (; r < r1; r++)        dsv41_idx_rows(4, 1, X->qT, X->iw, X->comp_row, X->row_wide, X->hd, X->idx_dim, r, X->scores);
+    }
+}
 #endif
 
 /* Total order on (score desc, row asc) as one integer: larger key = better.
@@ -1843,7 +1892,19 @@ static const unsigned char *dsv41_indexer_allowed(
         float *scratch, float *scores)
 {
     const model_config_t *c = &m->config;
-    static unsigned char mask[16384];
+    /* The allow-mask and the top-k heap are shared across calls under the
+     * "one forward at a time" rule (the mask is consumed by the head-group
+     * dispatch before the next indexer call). They used to be fixed
+     * 16384-row arrays with a silent `return NULL` past that -- which
+     * disabled the indexer mask entirely for ratio-1 layers once
+     * n_comp crossed 16384 (ctx ~16.4k on this model): attention then
+     * swept ALL compressed rows instead of the top-k, a 5x prefill
+     * cliff and a semantics change. Size them from n_comp instead,
+     * growing monotonically; a 1M-context model tops out at 1M bytes
+     * of mask and top_k*8 bytes of heap. */
+    static unsigned char *mask;
+    static uint64_t *heap;
+    static int mask_cap, heap_cap;
 
     if (c->dsv41_topk_src[il] != il) return NULL;      /* consumer layer */
     /* The index K is NOT required here: it is produced (and written into the
@@ -1854,7 +1915,21 @@ static const unsigned char *dsv41_indexer_allowed(
      * idx_attn_k here silently disabled the mask on the 16 layers below 36. */
     if (!dlw->idx_attn_q_b || !dlw->idx_proj) return NULL;
     if (n_comp <= 0 || n_comp <= c->dsv41_idx_topk) return NULL;
-    if (n_comp > (int)sizeof(mask) || n_comp > (int)sizeof(mask)) return NULL;
+    if (n_comp > mask_cap) {
+        int cap = mask_cap;
+        while (cap < n_comp) cap = cap ? cap * 2 : 16384;
+        unsigned char *nm = (unsigned char *)realloc(mask, (size_t)cap);
+        if (!nm) return NULL;
+        mask = nm; mask_cap = cap;
+    }
+    const int k_top = c->dsv41_idx_topk < n_comp ? c->dsv41_idx_topk : n_comp;
+    if (k_top > heap_cap) {
+        int cap = heap_cap;
+        while (cap < k_top) cap = cap ? cap * 2 : 1024;
+        uint64_t *nh2 = (uint64_t *)realloc(heap, (size_t)cap * sizeof *nh2);
+        if (!nh2) return NULL;
+        heap = nh2; heap_cap = cap;
+    }
 
     const double idx_t0_ = dsv41_dec_prof_on() ? dsv41_pf_now() : 0.0;
     const int nh_idx = c->dsv41_idx_nh, idx_dim = c->dsv41_idx_dim;
@@ -1897,9 +1972,20 @@ static const unsigned char *dsv41_indexer_allowed(
         for (int h = 0; h < nh_idx; h++)
             for (int d = 0; d < idx_dim; d++)
                 qT[(size_t)d * nh_idx + h] = iq[(size_t)h * idx_dim + d];
-        if (nh_idx == 16)      dsv41_idx_scores_avx512(1, qT, iw, comp_row, row_wide, hd, idx_dim, n_comp, scores);
-        else if (nh_idx == 32) dsv41_idx_scores_avx512(2, qT, iw, comp_row, row_wide, hd, idx_dim, n_comp, scores);
-        else                   dsv41_idx_scores_avx512(4, qT, iw, comp_row, row_wide, hd, idx_dim, n_comp, scores);
+        const int nv = nh_idx == 16 ? 1 : (nh_idx == 32 ? 2 : 4);
+        /* Rows are independent and the per-row math is unchanged, so the
+         * sweep partitions across the pool bit-exactly. Only worth it
+         * once n_comp gives every thread a block; below the threshold the
+         * serial loop avoids the dispatch cost. */
+        const int nblk = dsv41_idx_par()
+            ? (n_comp + DSV41_IDX_ROWS_BLK - 1) / DSV41_IDX_ROWS_BLK : 1;
+        if (nblk >= 4) {
+            dsv41_idx_rows_ctx_t X = { nv, row_wide, hd, idx_dim, n_comp,
+                                       qT, iw, comp_row, scores };
+            tensor_parallel_for(nblk, dsv41_idx_rows_task, &X);
+        } else if (nv == 1)  dsv41_idx_scores_avx512(1, qT, iw, comp_row, row_wide, hd, idx_dim, n_comp, scores);
+        else if (nv == 2)    dsv41_idx_scores_avx512(2, qT, iw, comp_row, row_wide, hd, idx_dim, n_comp, scores);
+        else                 dsv41_idx_scores_avx512(4, qT, iw, comp_row, row_wide, hd, idx_dim, n_comp, scores);
     } else
 #endif
     for (int r = 0; r < n_comp; r++) {
@@ -1954,8 +2040,7 @@ static const unsigned char *dsv41_indexer_allowed(
          * over a total-order key instead of k full passes over n_comp
          * (O(n log k) vs O(k n)). The order is total, so the selected set is
          * identical to the repeated-argmax it replaces. */
-        const int k = c->dsv41_idx_topk < n_comp ? c->dsv41_idx_topk : n_comp;
-        static uint64_t heap[16384];
+        const int k = k_top;
         int hn = 0;
         for (int r = 0; r < n_comp; r++) {
             const uint64_t key = dsv41_topk_key(scores[r], r);
@@ -2560,9 +2645,19 @@ static const unsigned char *dsv41_attn_scores_one(
         } else if (sel && !dsv41_idx_noshare() && src >= 0 &&
                    sel->meta[1] == src && sel->meta[2] == n_comp &&
                    sel->meta[0] >= 0) {
-            /* consumer: reuse the owner's rows */
-            static unsigned char cmask[16384];
-            if (n_comp <= (int)sizeof(cmask)) {
+            /* consumer: reuse the owner's rows. Grown on demand: a fixed
+             * 16384-row mask silently ran UNMASKED (all n_comp rows)
+             * past ctx ~16.4k on ratio-1 layers -- the 5x cliff. */
+            static unsigned char *cmask;
+            static int cmask_cap;
+            if (n_comp > cmask_cap) {
+                int cap = cmask_cap;
+                while (cap < n_comp) cap = cap ? cap * 2 : 16384;
+                unsigned char *ncm = (unsigned char *)realloc(cmask, (size_t)cap);
+                if (!ncm) { cmask_cap = 0; comp_allowed = NULL; }
+                else { cmask = ncm; cmask_cap = cap; }
+            }
+            if (n_comp <= cmask_cap) {
                 memset(cmask, 0, (size_t)n_comp);
                 for (int i = 0; i < sel->meta[0]; i++) cmask[sel->rows[i]] = 1;
                 comp_allowed = cmask;
