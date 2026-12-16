@@ -2129,6 +2129,15 @@ typedef struct {
     int scores_stride;
     const dsv41_raw_cache_t *cache;
     const unsigned char *comp_allowed;
+    /* Sparse form of comp_allowed: the indexer's selected rows,
+     * ascending. When non-NULL the comp sweeps iterate this list
+     * instead of scanning all n_comp mask bytes per head group per
+     * pass -- at ctx 20k that is 512 visits instead of 20k mask tests
+     * plus 20k -INFINITY stores per head, per pass. Rows are ascending,
+     * so the visit order (and therefore the fp sums) is identical to
+     * the dense sweep. */
+    const int *allow_rows;
+    int allow_n;
 } dsv41_attn_head_ctx_t;
 
 /* ---- Single-pass blocked attention (PICOLM_DSV41_ATTN_1P, default on) -----
@@ -2224,11 +2233,60 @@ static void dsv41_attn_rows_1p(const dsv41_attn_head_ctx_t *X,
 {
     const int hd = X->hd;
     const float kq_scale = X->kq_scale;
-    const dsv41_raw_cache_t *cache = X->cache;
-    const int il = X->il, ws = X->ws, base = X->base;
+    const int base = X->base;
     const float *comp_row = X->comp_row;
     const int row_wide = X->row_wide;
+    const dsv41_raw_cache_t *cache = X->cache;
+    const int il = X->il, ws = X->ws;
     float d4[DSV41_HB];
+    /* Sparse comp rows (indexer list mode): visit exactly the allowed
+     * rows in ascending order -- the same order as the dense sweep, so
+     * the fp sums are identical, minus the masked-row -INF stores.
+     * Blocks are runs of CONSECUTIVE LIST entries (the rows themselves
+     * may be far apart; only the dot/axpy order must match the dense
+     * sweep, which the ascending list guarantees). */
+    if (!is_raw && X->allow_rows) {
+        const int n = X->allow_n;
+        for (int i = 0; i < n; ) {
+            const int re = i + dsv41_attn_sb() < n ? i + dsv41_attn_sb() : n;
+            float bmax[DSV41_HB];
+            for (int j = 0; j < hb; j++) bmax[j] = max_s[j];
+            for (int k = i; k < re; k++) {
+                const int r = X->allow_rows[k];
+                const float *kt = comp_row + (size_t)r * row_wide;
+                if (hb == DSV41_HB) dsv41_dot4(kt, qh4, hd, d4);
+                else d4[0] = vec_dot_f32_f32(kt, qh4[0], hd);
+                for (int j = 0; j < hb; j++) {
+                    const float sc_ = d4[j] * kq_scale;
+                    sc4[j][base + r] = sc_;
+                    if (sc_ > bmax[j]) bmax[j] = sc_;
+                }
+            }
+            for (int j = 0; j < hb; j++) {
+                if (bmax[j] > max_s[j]) {
+                    const float alpha = expf(max_s[j] - bmax[j]);
+                    vec_scale_f32(ho4[j], alpha, hd);
+                    denom[j] *= alpha;
+                    wsum[j]  *= alpha;
+                    max_s[j] = bmax[j];
+                }
+            }
+            for (int k = i; k < re; k++) {
+                const int r = X->allow_rows[k];
+                const float *kt = comp_row + (size_t)r * row_wide;
+                float w[DSV41_HB];
+                for (int j = 0; j < hb; j++) {
+                    const float s = sc4[j][base + r];
+                    w[j] = expf(s - max_s[j]);
+                    denom[j] += (double)w[j];
+                    wsum[j]  += (double)w[j];
+                }
+                dsv41_axpy4(ho4, kt, w, hd);
+            }
+            i = re;
+        }
+        return;
+    }
 
     for (int r = r0; r < r1; ) {
         const int re = r + dsv41_attn_sb() < r1 ? r + dsv41_attn_sb() : r1;
@@ -2336,6 +2394,19 @@ static void dsv41_attn_head_task(int h, void *vctx)
             scores[t - ws] = sc_;
             if (sc_ > max_s) max_s = sc_;
         }
+        if (X->allow_rows) {
+            /* sparse list: only the indexer-selected rows exist; the
+             * -INF stores for masked rows are skipped entirely (pass 2
+             * walks the same list and never reads them) */
+            const int n = X->allow_n;
+            for (int k = 0; k < n; k++) {
+                const int r = X->allow_rows[k];
+                const float *kr = comp_row + (size_t)r * row_wide;
+                const float sc_ = vec_dot_f32_f32(kr, qh, hd) * X->kq_scale;
+                scores[base + r] = sc_;
+                if (sc_ > max_s) max_s = sc_;
+            }
+        } else
         for (int r = 0; r < n_comp; r++) {
             if (comp_allowed && !comp_allowed[r]) { scores[base + r] = -INFINITY; continue; }
             const float *kr = comp_row + (size_t)r * row_wide;
@@ -2358,6 +2429,17 @@ static void dsv41_attn_head_task(int h, void *vctx)
             wsum_raw += (double)w;
             vec_axpy_f32(ho, kt, w, hd);
         }
+        if (X->allow_rows) {
+            const int n = X->allow_n;
+            for (int k = 0; k < n; k++) {
+                const int r = X->allow_rows[k];
+                const float w = expf(scores[base + r] - max_s);
+                const float *kr = comp_row + (size_t)r * row_wide;
+                denom += (double)w;
+                wsum_comp += (double)w;
+                vec_axpy_f32(ho, kr, w, hd);
+            }
+        } else
         for (int r = 0; r < n_comp; r++) {
             if (scores[base + r] == -INFINITY) continue;
             const float w = expf(scores[base + r] - max_s);
@@ -2531,6 +2613,19 @@ static void dsv41_attn_group_task(int g, void *vctx)
             if (sc_ > max_s[j]) max_s[j] = sc_;
         }
     }
+    if (X->allow_rows) {
+        const int n = X->allow_n;
+        for (int k = 0; k < n; k++) {
+            const int r = X->allow_rows[k];
+            const float *kr = comp_row + (size_t)r * row_wide;
+            dsv41_dot4(kr, qh, hd, d4);
+            for (int j = 0; j < DSV41_HB; j++) {
+                const float sc_ = d4[j] * X->kq_scale;
+                sc[j][base + r] = sc_;
+                if (sc_ > max_s[j]) max_s[j] = sc_;
+            }
+        }
+    } else
     for (int r = 0; r < n_comp; r++) {
         if (comp_allowed && !comp_allowed[r]) {
             for (int j = 0; j < DSV41_HB; j++) sc[j][base + r] = -INFINITY;
@@ -2561,6 +2656,19 @@ static void dsv41_attn_group_task(int g, void *vctx)
         }
         dsv41_axpy4(ho, kt, w, hd);
     }
+    if (X->allow_rows) {
+        const int n = X->allow_n;
+        for (int k = 0; k < n; k++) {
+            const int r = X->allow_rows[k];
+            const float *kr = comp_row + (size_t)r * row_wide;
+            for (int j = 0; j < DSV41_HB; j++) {
+                w[j] = expf(sc[j][base + r] - max_s[j]);
+                denom[j] += (double)w[j];
+                wcomp[j] += (double)w[j];
+            }
+            dsv41_axpy4(ho, kr, w, hd);
+        }
+    } else
     for (int r = 0; r < n_comp; r++) {
         if (comp_allowed && !comp_allowed[r]) continue;   /* == score -inf */
         const float *kr = comp_row + (size_t)r * row_wide;
@@ -2665,6 +2773,24 @@ static const unsigned char *dsv41_attn_scores_one(
         }
     }
 
+    /* Sparse allowed-row list: the publish/reuse handshake above leaves
+     * sel->rows holding THIS layer's ascending allowed rows whenever the
+     * mask is fresh (owner just built it, or consumer rebuilt it from the
+     * owner's list). meta[0] < 0 (publish overflow, noshare, no indexer)
+     * falls back to the dense mask / all-rows sweep. */
+    const int *allow_rows = NULL;
+    int allow_n = 0;
+    if (comp_allowed && sel && !dsv41_idx_noshare() &&
+        sel->meta[0] > 0 && sel->meta[2] == n_comp) {
+        /* The publish (owner) and rebuild (consumer) branches above both
+         * leave meta[]/rows[] describing exactly the mask in comp_allowed
+         * for this layer's n_comp; anything else (noshare, overflow,
+         * indexer off) leaves them stale, and comp_allowed is NULL there
+         * or the mask was built fresh with rows unavailable. */
+        allow_rows = sel->rows;
+        allow_n = sel->meta[0];
+    }
+
     const int base = pos - ws + 1;
     /* Heads are independent: each has its own query, its own slice of `scores`
      * and its own output row. Split them across the pool. `scores` must
@@ -2675,6 +2801,7 @@ static const unsigned char *dsv41_attn_scores_one(
     hc.q = q; hc.head_out = head_out; hc.sinks = sinks; hc.kq_scale = kq_scale;
     hc.cache = cache; hc.il = il; hc.comp_row = comp_row; hc.n_comp = n_comp;
     hc.row_wide = row_wide; hc.comp_allowed = comp_allowed;
+    hc.allow_rows = allow_rows; hc.allow_n = allow_n;
     hc.scores = scores; hc.scores_stride = scores_stride; hc.soft_mass = soft_mass;
     {
         /* Groups of DSV41_HB heads share each key load; leftover heads (nh not
