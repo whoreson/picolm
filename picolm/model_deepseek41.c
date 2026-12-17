@@ -96,6 +96,7 @@ static double dsv41_pf_now(void)
  * per-chunk totals. */
 typedef struct {
     double hc_mix, hc_pre, qproj, qkv_rope, comp, attn, outproj, hcpost, moe, head;
+    double rope_tab;  /* per-layer RoPE cos/sin row fill */
     double idx;    /* lightning indexer (subset of attn; subtract to split) */
     double total;
     long   n;
@@ -124,17 +125,18 @@ void dsv41_dec_prof_dump(void)
     if (!dsv41_dec_prof_on() || p->n <= 0) return;
     const double inv = 1e3 / (double)p->n;   /* seconds -> ms per token */
     const double sum = p->hc_mix + p->hc_pre + p->qproj + p->qkv_rope + p->comp
-                     + p->attn + p->outproj + p->hcpost + p->moe + p->head;
+                     + p->attn + p->outproj + p->hcpost + p->moe + p->head
+                     + p->rope_tab;
     fprintf(stderr,
         "[dsv41 decode prof] %ld tokens, %.2f ms/token\n"
         "  hc_mix    %6.3f\n  hc_pre    %6.3f\n  qproj     %6.3f\n"
         "  qkv_rope  %6.3f\n  comp      %6.3f\n  attn      %6.3f (idx %6.3f)\n"
         "  outproj   %6.3f\n  hc_post   %6.3f\n  moe       %6.3f\n"
-        "  head      %6.3f\n  -------   ------\n  sum       %6.3f\n",
+        "  head      %6.3f\n  rope_tab  %6.3f\n  -------   ------\n  sum       %6.3f\n",
         p->n, sum * inv,
         p->hc_mix*inv, p->hc_pre*inv, p->qproj*inv, p->qkv_rope*inv,
         p->comp*inv, p->attn*inv, p->idx*inv, p->outproj*inv, p->hcpost*inv,
-        p->moe*inv, p->head*inv, sum*inv);
+        p->moe*inv, p->head*inv, p->rope_tab*inv, sum*inv);
     fprintf(stderr, "  [fwd total %.3f s over %ld calls (%.3f ms/token), uninstrumented %.3f]\n",
             p->total, p->n, p->total * inv, (p->total - sum) * inv);
     /* attention dispatch overhead: wall of the group-task dispatch vs the
@@ -216,6 +218,21 @@ static int dsv41_rope_pos_cap(const model_config_t *c)
     int cap = (int)c->max_seq_len;
     if (cap < 256) cap = 256;
     return cap;
+}
+
+/* Fill ONE row (position p) of the cos/sin tables. Same arithmetic as the
+ * original whole-table loop (theta starts at p and is multiplied by
+ * theta_scale per pair -- ggml_rope_cache_init), so every row is bit-identical
+ * to what the full-table fill produced. Rows are independent of each other. */
+static inline void dsv41_rope_fill_row(float *cos_t, float *sin_t, int p,
+                                       int half, float theta_scale)
+{
+    float theta = (float)p;
+    for (int i = 0; i < half; i++) {
+        cos_t[(size_t)p * half + i] = cosf(theta);
+        sin_t[(size_t)p * half + i] = sinf(theta);
+        theta *= theta_scale;
+    }
 }
 
 static int dsv41_dbg(void)        {static int c=-1;if(c<0)c=getenv("PICOLM_DSV41_DBG")?1:0;return c;}
@@ -2180,13 +2197,19 @@ static int dsv41_attn_1p(void)
 }
 static int dsv41_attn_sb(void)
 {
-    int sb = DSV41_ATTN_SB;
-    const char *e = getenv("PICOLM_DSV41_ATTN_SB");
-    if (e) {
-        const int t = atoi(e);
-        if (t >= 1 && t <= 4096) sb = t;
+    /* Called twice per row block inside the sweep loops: resolve the env
+     * once instead of a getenv() scan each time. Same result as before. */
+    static int cached = 0;
+    if (!cached) {
+        int sb = DSV41_ATTN_SB;
+        const char *e = getenv("PICOLM_DSV41_ATTN_SB");
+        if (e) {
+            const int t = atoi(e);
+            if (t >= 1 && t <= 4096) sb = t;
+        }
+        cached = dsv41_attn_1p() == 2 ? 1 : sb;
     }
-    return dsv41_attn_1p() == 2 ? 1 : sb;
+    return cached;
 }
 
 /* PICOLM_DSV41_HB=1: dispatch all heads through the per-head task
@@ -3222,7 +3245,8 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
         PDP_T_END(hc_pre);
         dsv41_tap_f("attn_norm", l, pos, cur, D);
 
-    /* 4. Build RoPE tables for this layer */
+    /* 4. RoPE tables for this layer */
+        PDP_T_BEGIN(rope_tab);
         {
             float fb = ratio != 0 ? c->dsv41_compress_rope_base :
                                          (float)c->rope_freq_base;
@@ -3234,15 +3258,30 @@ float *model_forward_dsv41(const model_t *m, int token, int pos,
             const int half = c->rope_dim / 2;
             const float theta_scale = powf(fb, -2.0f / (float)c->rope_dim);
             const int pcap = dsv41_rope_pos_cap(c);
-            for (int p = 0; p <= pos && p < pcap; p++) {
-                float theta = (float)p;
-                for (int i = 0; i < half; i++) {
-                    rope_cos[p*half + i] = cosf(theta);
-                    rope_sin[p*half + i] = sinf(theta);
-                    theta *= theta_scale;
+            /* Decode only ever reads two rows of this table:
+             *   row `pos`      q/kv rope, de-rope of head_out, indexer iq
+             *   row `comp_pos` the compressor's row rope (pos + 1 - ratio)
+             * The table used to be rebuilt for EVERY position 0..pos in EVERY
+             * layer of EVERY token: O(pos) cosf/sinf pairs per layer per token,
+             * i.e. decode got slower linearly with context (prefill had the
+             * same bug and was fixed; decode was not). Fill just the rows that
+             * are read; each row is bit-identical to the old full fill.
+             * The comp_rows debug tap de-ropes every stored row at r*ratio, so
+             * when it is requested, keep the full fill. */
+            if (dsv41_tap("comp_rows", l)) {
+                for (int p = 0; p <= pos && p < pcap; p++)
+                    dsv41_rope_fill_row(rope_cos, rope_sin, p, half, theta_scale);
+            } else {
+                if (pos < pcap)
+                    dsv41_rope_fill_row(rope_cos, rope_sin, pos, half, theta_scale);
+                if (ratio > 0) {
+                    const int cpos = pos + 1 - ratio;
+                    if (cpos >= 0 && cpos != pos && cpos < pcap)
+                        dsv41_rope_fill_row(rope_cos, rope_sin, cpos, half, theta_scale);
                 }
             }
         }
+        PDP_T_END(rope_tab);
 
         /* 5. Compressor: maybe emit a compressed row for this layer.
          *
