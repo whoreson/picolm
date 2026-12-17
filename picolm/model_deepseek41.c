@@ -1885,11 +1885,11 @@ static inline uint64_t dsv41_topk_key(float sc, int r)
 }
 
 static const unsigned char *dsv41_indexer_allowed(
-        const model_t *m, const dsv41_layer_weights_t *dlw,
+    const model_t *m, const dsv41_layer_weights_t *dlw,
         int il, int pos, int n_comp, const float *comp_row, int row_wide,
         const float *qr, const float *cur,
         const float *cos_t, const float *sin_t,
-        float *scratch, float *scores)
+        float *scratch, float *scores, int prof_decode)
 {
     const model_config_t *c = &m->config;
     /* The allow-mask and the top-k heap are shared across calls under the
@@ -2067,7 +2067,7 @@ static const unsigned char *dsv41_indexer_allowed(
         for (int i = 0; i < hn; i++)
             mask[0xFFFFFFFFu - (uint32_t)(heap[i] & 0xFFFFFFFFu)] = 1;
     }
-    if (dsv41_dec_prof_on()) g_dec_prof.idx += dsv41_pf_now() - idx_t0_;
+    if (prof_decode)      g_dec_prof.idx += dsv41_pf_now() - idx_t0_;
     return mask;
 }
 
@@ -2717,7 +2717,7 @@ static const unsigned char *dsv41_attn_scores_one(
     const float *comp_row, int n_comp, int row_wide,
     float *head_out, float *indexer_scr, float *scores, int scores_stride,
     float *soft_mass, const float *cos_t, const float *sin_t,
-    dsv41_sel_t *sel)
+    dsv41_sel_t *sel, int prof_decode)
 {
     const model_config_t *c = &m->config;
     const int nh = c->n_heads, hd = c->head_dim;
@@ -2750,9 +2750,9 @@ static const unsigned char *dsv41_attn_scores_one(
             const double _tdec = dsv41_dec_prof_on() ? dsv41_pf_now() : 0.0;
             comp_allowed = dsv41_indexer_allowed(m, dlw, il, pos, n_comp,
                             comp_row, row_wide, qr, cur, cos_t, sin_t,
-                            idx_scr, idx_scores);
+                            idx_scr, idx_scores, prof_decode);
             if (g_pf_prof_depth) g_pf_prof.idx += dsv41_pf_now() - _ti;
-            if (dsv41_dec_prof_on())
+            if (prof_decode)
                 PICOLM_ATOMIC_FETCH_ADD64(&g_attn_idx_ns,
                     (long long)((dsv41_pf_now() - _tdec) * 1e9));
             if (sel && !dsv41_idx_noshare()) {           /* publish for consumers */
@@ -2974,7 +2974,7 @@ static void dsv41_attn_decode(const model_t *m, const dsv41_layer_weights_t *dlw
     dsv41_sel_t dec_sel = { dec_sel_rows, dec_sel_meta, dsv41_sel_cap(c) };
     dsv41_attn_scores_one(m, dlw, il, pos, q, qr, cur, cache,
         comp_row, n_comp, row_wide, head_out, indexer_scr, scores,
-        dsv41_scores_floats(c), soft_mass, cos_t, sin_t, &dec_sel);
+        dsv41_scores_floats(c), soft_mass, cos_t, sin_t, &dec_sel, 1);
 
     /* De-rope, then the grouped output projection. */
     dsv41_rope_tail(head_out, nh, hd, nope, rdim, pos, cos_t, sin_t, 1);
@@ -4193,7 +4193,7 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
                 A.q + (size_t)t*nh*hd, A.qr + (size_t)t*ql, A.cur + (size_t)t*D,
                 &raw_cache, comp_row, n_comp, row_wide,
                 A.head + (size_t)t*nh*hd, A.comp, A.scores, A.scores_stride,
-                A.soft_mass, A.rope_cos, A.rope_sin, A.sel ? &tsel : NULL);
+                A.soft_mass, A.rope_cos, A.rope_sin, A.sel ? &tsel : NULL, 0);
         }
 
         /* de-rope, then the grouped output projection (batched) */
