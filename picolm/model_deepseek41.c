@@ -2189,6 +2189,22 @@ static int dsv41_attn_sb(void)
     return dsv41_attn_1p() == 2 ? 1 : sb;
 }
 
+/* PICOLM_DSV41_HB=1: dispatch all heads through the per-head task
+ * (64-way parallel) instead of the 4-head group task (16-way). See the
+ * dispatch note in dsv41_attn_scores_one. */
+static int dsv41_attn_hb1(void)
+{
+    /* Default: 64-way per-head dispatch. Measured on 24 cores (Xeon
+     * Silver 4214 x2): prefill attn bucket -17% vs the 4-head group
+     * task, decode unchanged. The 4x key-load sharing of the group
+     * path loses to the 4x parallelism (64 tasks vs 16 on 24 cores)
+     * for latency hiding on the scattered comp-row gathers.
+     * PICOLM_DSV41_HB=4 restores the group-task path. Bit-exact:
+     * per-head row order is unchanged. */
+    const char *e = getenv("PICOLM_DSV41_HB");
+    return !(e && atoi(e) == 4);
+}
+
 /* ---- 4-head blocked attention -------------------------------------------
  * The KV is MQA: every head dots the SAME key rows. vec_dot_f32_f32 is one
  * dependent FMA chain (4-cycle latency -> ~1/8 of FMA peak) and re-reads each
@@ -2805,11 +2821,19 @@ static const unsigned char *dsv41_attn_scores_one(
     hc.scores = scores; hc.scores_stride = scores_stride; hc.soft_mass = soft_mass;
     {
         /* Groups of DSV41_HB heads share each key load; leftover heads (nh not
-         * a multiple of the block) take the per-head path. */
-        const int ng = nh / DSV41_HB;
+         * a multiple of the block) take the per-head path.
+         * PICOLM_DSV41_HB=1 (default) dispatches every head through the per-head task:
+         * 64-way parallel instead of 16-way (24 cores -- latency hiding beats
+         * key-load sharing once the rows are L2/L3 resident), bit-exact (the
+         * per-head row order is unchanged). */
+        const int hb1 = dsv41_attn_hb1();
+        const int ng = hb1 ? 0 : nh / DSV41_HB;
         const double _dw0 = dsv41_dec_prof_on() ? dsv41_pf_now() : 0.0;
-        if (ng > 0) tensor_parallel_for(ng, dsv41_attn_group_task, &hc);
-        for (int h = ng * DSV41_HB; h < nh; h++) dsv41_attn_head_task(h, &hc);
+        if (hb1) tensor_parallel_for(nh, dsv41_attn_head_task, &hc);
+        else {
+            if (ng > 0) tensor_parallel_for(ng, dsv41_attn_group_task, &hc);
+            for (int h = ng * DSV41_HB; h < nh; h++) dsv41_attn_head_task(h, &hc);
+        }
         if (dsv41_dec_prof_on()) {
             PICOLM_ATOMIC_FETCH_ADD64(&g_attn_wall_ns,
                 (long long)((dsv41_pf_now() - _dw0) * 1e9));
