@@ -207,8 +207,13 @@ static int GlobalMemoryStatusEx(MEMORYSTATUSEX *m) { m->dwMemoryLoad = 61; m->ul
 static int gpu_ok(int e, const char *what) { if (e) fprintf(stderr, "gpu_ok failed: %s\n", what); return e == 0; }
 static void gpu_dispatch_print(const char *) {}
 
-typedef struct { gpuStream_t stream; int has_imma; float *attn_partial; size_t attn_partial_cap; } gpu_device_ctx_t;
-static gpu_device_ctx_t g_ctx = {0, 1, nullptr, 0};
+typedef struct { gpuStream_t stream; int has_imma; float *attn_partial; size_t attn_partial_cap; int device; } gpu_device_ctx_t;
+static gpu_device_ctx_t g_ctx = {0, 1, nullptr, 0, 0};
+static int g_prof_calls = 0;
+extern "C" int picolm_gpu_prof_slot(const char *) { return 1; }
+extern "C" void picolm_gpu_prof_begin(int) { g_prof_calls++; }
+extern "C" void picolm_gpu_prof_end(int) {}
+extern "C" void picolm_gpu_prof_report(void) { g_prof_calls += 1000; }
 static gpu_device_ctx_t *find_ctx(int) { return &g_ctx; }
 static int select_ctx(gpu_device_ctx_t *) { return 1; }
 static int reserve(float **ptr, size_t *cap, size_t bytes)

@@ -90,6 +90,11 @@ At startup the log shows `measured pinned host->VRAM copy rate: X GB/s`. That is
 outgrows the resident prefix (Gen4 x16 ~22-25, Gen3 x16 or Gen4 x8 ~11-13, Gen3 x8 or Gen4 x4 ~6-7). Cross-check with
 `nvidia-smi --query-gpu=pcie.link.gen.current,pcie.link.width.current --format=csv` while the GPU is busy.
 
+`PICOLM_KV_STREAM_STATS=1` also prints, per 64 passes, `host: main thread spent X ms/pass inside the streaming attention calls`
+and `GPU: first->last attention layer spans Y ms/pass`: host time vs GPU time of the same stretch of the token.
+With `PICOLM_GPU_PROF=1` the streaming path reports its own kernel classes (`kvs decode kernel: resident|wave|tail`,
+`kvs decode merge`, `kvs decode attn layer (stream time)`) in the `[GPROF]` table; `PICOLM_KV_STREAM_PROF_EVERY=N` prints that
+cumulative table every N passes so no clean shutdown is needed (diff two tables to isolate a decode run).
 `PICOLM_KV_STREAM_STATS=1` also prints, under each rate line, a GPU-side view from CUDA events around every 5th wave: how
 long the compute stream stalled waiting for a wave's copy, and how long the DMA itself took (= its real GB/s).
 `PICOLM_KV_STREAM_STATS=1` also prints a rate line every 64 passes (MiB streamed, GB/s, and where the copy threads and the
@@ -102,3 +107,15 @@ refilled lazily. Covered by the mock test on both mirror kinds and all three res
 ## Checks
 `make check-kvs-wrappers` statically verifies every `kvs_active()` branch in `backend_gpu_host_misc.cu` is in the right
 function and dispatches to the right `kvs_*` implementation (a misplaced `return 0` once broke /slots save).
+
+## Proposal (not implemented): attend over the cold KV on the CPU instead of streaming it
+Per attention layer the GPU already has the query q (24 heads x 256 floats, ~24 KB). Instead of copying that layer's cold KV
+rows (tens of MB) over PCIe, copy q to the CPU, let the CPU read the host mirror ONCE at DRAM speed and return per query head
+an online-softmax partial over the cold tokens: (max score, sum exp, acc[256]) = ~25 KB - the exact (max, sum, acc) triple the
+GPU split-K merge kernel already consumes, merged as one extra split. Cost per decode token: 16 hand-offs (D2H q, CPU compute,
+H2D partial) instead of 1.25 GiB over PCIe; the GPU waits for the CPU each layer (no overlap inside a token).
+Two measurements decide whether it pays on a given machine, both standalone:
+* `tests/cpuattn_bench.cpp` - the CPU kernel (Q8_0 K/V in the host-mirror layout, GQA, AVX-512 with a scalar fallback) with a
+  correctness check against a double reference. `g++ -O3 -march=native -std=c++14 -pthread tests/cpuattn_bench.cpp -o cpuattn_bench`,
+  `./cpuattn_bench --check`, then `./cpuattn_bench --n 40000 --distinct 4 --threads 16`.
+* `tests/gpu_handoff_bench.cu` - the pure per-layer CPU<->GPU hand-off latency (`nvcc -O2 ...`; try the `spin` and `yield` modes).

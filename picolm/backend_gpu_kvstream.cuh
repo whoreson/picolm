@@ -24,6 +24,7 @@
 #include <vector>
 /* picolm_gpu_kv_stream_alloc(): budget value meaning "smallest working arena, grow it later" */
 #define KVS_BUDGET_MIN ((size_t)1)
+extern "C" void picolm_gpu_prof_report(void);
 #define KVS_FAIL(...) do { fprintf(stderr, "[KVS] FATAL: " __VA_ARGS__); fprintf(stderr, "\n"); fflush(stderr); exit(1); } while (0)
 
 /* ---------------------------------------------------------------- store-kernel launcher (shared) */
@@ -172,8 +173,10 @@ static void kvs_par_copy2(kvs_pool_t *pool, uint8_t *d1, const uint8_t *s1, size
 static double kvs_now_ms();
 static void kvs_stats_tick(kvs_state_t *st)
 {
+    if (st->prof_every > 0 && !st->stats && (++st->passes % (unsigned long long)st->prof_every) == 0) picolm_gpu_prof_report();   /* cumulative table, see PICOLM_GPU_PROF */
     if (!st->stats) return;
     if (++st->passes % 64) return;
+    if (st->prof_every > 0 && (st->passes % (unsigned long long)st->prof_every) == 0) picolm_gpu_prof_report();
     const double now = kvs_now_ms();
     if (st->last_ms > 0 && st->st_waves > st->snap_waves) {
         const double dt = now - st->last_ms, mib = (double)(st->st_h2d_bytes - st->snap_h2d) / 1048576.0;
@@ -198,6 +201,11 @@ static void kvs_stats_tick(kvs_state_t *st)
                            stall / n * (double)(st->st_waves - st->snap_waves) / 64.0, dma / n * 1000.0, dma > 0 ? bytes / (dma * 1e6) : 0.0);
         }
     }
+    if (st->stats && st->last_ms > 0)
+        fprintf(stderr, "[KVS]   host: main thread spent %.1f ms/pass inside the streaming attention calls (waits included); GPU: first->last attention layer spans %.1f ms/pass (%llu passes timed)\n",
+                (st->ms_host_layer - st->snap_host_layer) / 64.0,
+                st->n_gpu_span > st->snap_n_gpu_span ? (st->ms_gpu_span - st->snap_gpu_span) / (double)(st->n_gpu_span - st->snap_n_gpu_span) : 0.0, st->n_gpu_span - st->snap_n_gpu_span);
+    st->snap_host_layer = st->ms_host_layer; st->snap_gpu_span = st->ms_gpu_span; st->snap_n_gpu_span = st->n_gpu_span;
     st->tm_n = 0;
     st->last_ms = now; st->snap_waves = st->st_waves; st->snap_h2d = st->st_h2d_bytes; st->snap_stage = st->ms_stage; st->snap_bounce = st->ms_bounce_wait;
     st->snap_main = st->ms_main_wait; st->snap_drain = st->ms_drain; st->snap_staged = st->bytes_staged;
@@ -239,6 +247,7 @@ static void kvs_free(int device)
     if (st->wstate) gpuFree(st->wstate);
     for (int i = 0; i < KVS_EVR; i++) { if (st->ev_ready[i]) gpuEventDestroy(st->ev_ready[i]); if (st->ev_free[i]) gpuEventDestroy(st->ev_free[i]); if (st->ev_st[i]) gpuEventDestroy(st->ev_st[i]); }
     if (st->ev_store) gpuEventDestroy(st->ev_store);
+    if (st->pass_ea) gpuEventDestroy(st->pass_ea); if (st->pass_eb) gpuEventDestroy(st->pass_eb);
     for (int i = 0; i < KVS_TM; i++) { if (st->tm_sa[i]) gpuEventDestroy(st->tm_sa[i]); if (st->tm_sb[i]) gpuEventDestroy(st->tm_sb[i]); if (st->tm_da[i]) gpuEventDestroy(st->tm_da[i]); if (st->tm_db[i]) gpuEventDestroy(st->tm_db[i]); }
     if (st->ev_wb) { for (int o = 0; o < st->n_ord; o++) if (st->ev_wb[o]) gpuEventDestroy(st->ev_wb[o]); free(st->ev_wb); }
     if (st->s_h2d) gpuStreamDestroy(st->s_h2d);
@@ -405,6 +414,7 @@ picolm_gpu_kv_stream_alloc(size_t budget, int n_ord, size_t row_k, size_t row_v,
     st->host_k = (uint8_t *)host_k; st->host_v = (uint8_t *)host_v;
     st->poison = getenv("PICOLM_KV_STREAM_POISON") ? 1 : 0;
     st->stats = getenv("PICOLM_KV_STREAM_STATS") ? 1 : 0;
+    { const char *e = getenv("PICOLM_KV_STREAM_PROF_EVERY"); st->prof_every = e ? atoi(e) : 0; }
     for (int i = 0; i < KVS_EVR; i++) st->tm_of_wave[i] = -1;
 
     /* page-lock the host mirror: cudaMemcpyAsync from pageable memory silently degrades to a synchronous
@@ -458,6 +468,7 @@ picolm_gpu_kv_stream_alloc(size_t budget, int n_ord, size_t row_k, size_t row_v,
         st->slot_wt_seq = (long *)calloc((size_t)2 * n_ord * p->T_pages, sizeof(long));
         if (!st->ev_wb || !st->wb_valid || !st->res_valid || !st->tail_pg || !st->slot_wt_seq) ok = 0;
         for (int o = 0; ok && o < n_ord; o++) ok &= gpu_ok(gpuEventCreateWithFlags(&st->ev_wb[o], gpuEventDisableTiming), "kvs event");
+        if (ok && st->stats) { ok &= gpu_ok(gpuEventCreate(&st->pass_ea), "kvs timing event") && gpu_ok(gpuEventCreate(&st->pass_eb), "kvs timing event"); }
         if (ok && st->stats)
             for (int i = 0; ok && i < KVS_TM; i++)
                 ok &= gpu_ok(gpuEventCreate(&st->tm_sa[i]), "kvs timing event") && gpu_ok(gpuEventCreate(&st->tm_sb[i]), "kvs timing event")
@@ -735,6 +746,10 @@ static int kvs_layer(gpu_device_ctx_t *ctx, kvs_state_t *st, int device, int ord
         if (ord != 0) KVS_FAIL("attention pass began at layer ordinal %d (expected 0); streaming needs every attention layer in order", ord);
         if (st->pageable) { const double t0 = kvs_now_ms(); kvs_wk_idle(st, 0, 1); st->ms_drain += kvs_now_ms() - t0; }   /* waves of this pass read rows written back by EARLIER passes */
         kvs_stats_tick(st);
+        if (st->stats) {
+            if (st->pass_ev_valid) { float ms = 0; gpuEventSynchronize(st->pass_eb); if (gpuEventElapsedTime(&ms, st->pass_ea, st->pass_eb) == gpuSuccess) { st->ms_gpu_span += ms; st->n_gpu_span++; } else gpuGetLastError(); st->pass_ev_valid = 0; }
+            gpuEventRecord(st->pass_ea, ctx->stream);
+        }
         kvs_sched_begin_pass(&st->sched, 0, st->n_ord, n);
         st->pass_active = 1; st->pass_n = n;
     }
@@ -779,6 +794,7 @@ static int kvs_layer(gpu_device_ctx_t *ctx, kvs_state_t *st, int device, int ord
         if (!fn(u, &sp[i], launched++, ns, kp, vp)) return 0;
     }
     if (launched != ns) KVS_FAIL("launched %d of %d spans", launched, ns);
+    if (st->stats && ord == st->n_ord - 1) { gpuEventRecord(st->pass_eb, ctx->stream); st->pass_ev_valid = 1; }
     return 1;
 }
 
@@ -797,6 +813,8 @@ static int kvs_dec_launch(void *uu, const kvs_span_t *sp, int idx, int n_launch,
     const uint8_t *kb = (const uint8_t *)((uintptr_t)kp - ((size_t)d->ord * d->max_seq + sp->t_lo) * d->kps);
     const uint8_t *vb = (const uint8_t *)((uintptr_t)vp - ((size_t)d->ord * d->max_seq + sp->t_lo) * d->vps);
     dim3 grid((unsigned)d->n_kv, (unsigned)d->cnt[idx], 1);
+    const int ps = picolm_gpu_prof_slot(sp->kind == KVS_RES ? "kvs decode kernel: resident" : sp->kind == KVS_WAVE ? "kvs decode kernel: wave" : "kvs decode kernel: tail");
+    picolm_gpu_prof_begin(d->ctx->device);
     if (d->warp) {
         if (!picolm_gpu_attention_decode_warp_launch(grid, d->ctx->stream, d->pmax, d->psum, d->pacc, d->q,
                 (const uint16_t *)kb, (const uint16_t *)vb, d->ord, d->pos, d->n_heads, d->n_kv, d->hd, d->max_seq,
@@ -808,6 +826,7 @@ static int kvs_dec_launch(void *uu, const kvs_span_t *sp, int idx, int n_launch,
             d->hd, d->max_seq, d->kps, d->khs, d->vhs, d->cnt[idx], d->chunk[idx], 0, d->kt, sp->t_lo, sp->t_hi, d->total,
             d->off[idx], d->vps, d->vt);
     }
+    picolm_gpu_prof_end(ps);
     return gpu_ok(gpuGetLastError(), "kvs decode span");
 }
 
@@ -859,13 +878,21 @@ static int kvs_attn_decode(float *xb_dev, const float *q_dev, int ord, int pos, 
     d.shared_bytes = 2 * head_dim * sizeof(uint16_t) + 256 * sizeof(float) + (size_t)kv_mul * head_dim * sizeof(float)
                    + (size_t)kv_mul * sizeof(float) + (size_t)kv_mul * sizeof(float) + 2 * sizeof(float);
 
+    const double th0 = st->stats ? kvs_now_ms() : 0.0;
+    const int ps_layer = picolm_gpu_prof_slot("kvs decode attn layer (stream time)");
+    picolm_gpu_prof_begin(device);
     if (!kvs_layer(ctx, st, device, ord, n, kvs_dec_launch, &d, sp, ns)) return 0;
 
     /* merge across ALL spans */
+    const int ps_merge = picolm_gpu_prof_slot("kvs decode merge");
+    picolm_gpu_prof_begin(device);
     const size_t merge_shared = (size_t)kv_mul * 2 * sizeof(float) + (size_t)kv_mul * ATTN_DECODE_MAX_SPLITS * sizeof(float);
     dim3 grid_merge((unsigned)n_kv_heads, (unsigned)kv_mul, 1);                  /* one block per query head */
     picolm_gpu_attention_decode_merge_kernel<<<grid_merge, 128, (unsigned)merge_shared, ctx->stream>>>(
         xb_dev, d.pmax, d.psum, d.pacc, n_heads, n_kv_heads, head_dim, total);
+    picolm_gpu_prof_end(ps_merge);
+    picolm_gpu_prof_end(ps_layer);
+    if (st->stats) st->ms_host_layer += kvs_now_ms() - th0;
     gpu_dispatch_print(d.warp ? "attn_decode_stream_warp" : "attn_decode_stream_split");
     return gpu_ok(gpuGetLastError(), "kvs decode merge");
 }
@@ -910,7 +937,12 @@ static int kvs_attn_prefill(float *xb_out_dev, const float *q_dev, int ord, int 
         if (!reserve(&st->wstate, &st->wstate_cap, need)) return 0;
         d.wstate = st->wstate;
     }
+    const double th0 = st->stats ? kvs_now_ms() : 0.0;
+    const int ps_layer = picolm_gpu_prof_slot("kvs prefill attn layer (stream time)");
+    picolm_gpu_prof_begin(device);
     if (!kvs_layer(ctx, st, device, ord, n, kvs_pf_launch, &d, sp, ns)) return 0;
+    picolm_gpu_prof_end(ps_layer);
+    if (st->stats) st->ms_host_layer += kvs_now_ms() - th0;
     gpu_dispatch_print("attn_prefill_stream_fa3");
     return 1;
 }

@@ -45,6 +45,8 @@ typedef struct {
     /* PICOLM_KV_STREAM_STATS: every 5th wave is timed on the GPU: tm_s* = how long the compute stream stalled waiting for the
      * wave's copy (READY), tm_d* = how long the DMA of the wave itself took (excluding its wait for the ring slot) */
     gpuEvent_t tm_sa[KVS_TM], tm_sb[KVS_TM], tm_da[KVS_TM], tm_db[KVS_TM]; size_t tm_bytes[KVS_TM]; int tm_n; int tm_of_wave[KVS_EVR];
+    gpuEvent_t pass_ea, pass_eb; int pass_ev_valid; int prof_every;   /* GPU span first->last attention layer of a pass (stats) */
+    double ms_host_layer, ms_gpu_span, snap_host_layer, snap_gpu_span; unsigned long long n_gpu_span, snap_n_gpu_span;
     int stats; unsigned long long passes, snap_waves, snap_h2d, snap_staged;         /* PICOLM_KV_STREAM_STATS: periodic rate lines */
     double last_ms, snap_stage, snap_bounce, snap_main, snap_drain;
 } kvs_state_t;
