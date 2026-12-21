@@ -3148,6 +3148,10 @@ int parse_gguf(model_t *m, int max_seq_len) {
                     lw->ffn_gate_inp_shexp = ptr; lw->type_ffn_gate_inp_shexp = qtype;
                 } else if (strcmp(suffix, "ffn_gate_shexp.weight") == 0) {
                     lw->ffn_gate_shexp = ptr; lw->type_ffn_gate_shexp = qtype;
+                    /* Some GGUFs leave out expert_shared_feed_forward_length:
+                     * the shared expert's width is the tensor's output rows. */
+                    if (cfg->n_ff_shexp <= 0 && tinfos[i].n_dims >= 2)
+                        cfg->n_ff_shexp = (int)tinfos[i].dims[1];
                 } else if (strcmp(suffix, "ffn_up_shexp.weight") == 0) {
                     lw->ffn_up_shexp = ptr; lw->type_ffn_up_shexp = qtype;
                 } else if (strcmp(suffix, "ffn_down_shexp.weight") == 0) {
