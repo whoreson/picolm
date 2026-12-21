@@ -2827,10 +2827,11 @@ picolm_iq6_k_q8_K_matmul_hmma(float *y, const int8_t *xq, const float *xd,
  * Scaling every 16 values was 35% of the first version's time and byte-wise
  * weight unpacking 25% (ablation, V100). Max error vs a double reference
  * ~3e-8 of the sum of |terms| (make test-kq-gemm-gpu). */
-template <int QT>
+template <int QT, bool GROUPED = false>
 __global__ void __launch_bounds__(I6H_THREADS)
 picolm_kq_q8_K_matmul_hmma(float *y, const int8_t *xq, const float *xd, const int16_t *xbs,
-         const void *weights, int S, int I, int O, int row_bytes, int y_stride) {
+         const void *weights, int S, int I, int O, int row_bytes, int y_stride,
+         const int *tiles, size_t expert_stride) {
     __shared__ __align__(16) __half w_sh[I6H_TO][I6H_LD];
     __shared__ __align__(16) __half x_sh[I6H_TS][I6H_LD];
     __shared__ float wd_sh[I6H_TO], wdm_sh[I6H_TO], xd_sh[I6H_TS];
@@ -2849,7 +2850,16 @@ picolm_kq_q8_K_matmul_hmma(float *y, const int8_t *xq, const float *xd, const in
     const int sb_lo = (int)gpuBlockIdx_z * per;
     const int sb_hi = sb_lo + per < n_super ? sb_lo + per : n_super;
     y += (size_t)gpuBlockIdx_z * (size_t)S * ys;
-    const int ts_used = S - s0 >= I6H_TS ? I6H_TS : (S - s0 + 31) / 32 * 32;
+    /* tiles != NULL: grouped MoE GEMM. Tile blockIdx.y = {expert, first row,
+     * end row}; the rows are expert-grouped (token, k) pairs, the weights the
+     * expert's slice (expert_stride bytes apart). No split-K in this mode. */
+    int S_end = S;
+    if (GROUPED) {   /* compile-time: the plain kernel is unchanged (registers, occupancy) */
+        const int *tt = tiles + 3 * gpuBlockIdx_y;
+        weights = (const uint8_t *)weights + (size_t)tt[0] * expert_stride;
+        s0 = tt[1]; S_end = tt[2];
+    }
+    const int ts_used = S_end - s0 >= I6H_TS ? I6H_TS : (S_end - s0 + 31) / 32 * 32;
 
     int qp = (lane >> 2) & 3, r = (lane & 3) + 4 * (lane >> 4);
     int wr = (warp % I6H_WR) * 16 * I6H_WG, wc = (warp / I6H_WR) * 16 * I6H_WH;
@@ -2934,7 +2944,7 @@ picolm_kq_q8_K_matmul_hmma(float *y, const int8_t *xq, const float *xd, const in
         for (int ls = tid; ls < ts_used; ls += I6H_THREADS) {   /* tokens a working warp reads */
             const int s = s0 + ls;
             uint32_t q[16];
-            if (s < S) {
+            if (s < S_end) {
                 const int4 *p = (const int4 *)(xq + (size_t)s * I + k0);
                 for (int i = 0; i < 4; i++) ((int4 *)q)[i] = p[i];
                 if (part == 0) {
@@ -2955,7 +2965,7 @@ picolm_kq_q8_K_matmul_hmma(float *y, const int8_t *xq, const float *xd, const in
         }
         gpuSyncthreads();
 
-        if (s0 + wc < S)   /* all-padding warps of a short chunk skip the mma */
+        if (s0 + wc < S_end)   /* all-padding warps of a short chunk skip the mma */
         for (int gg = 0; gg < 4; gg++) {
             float c16[I6H_WG][I6H_WH][8];
             for (int g = 0; g < I6H_WG; g++)
@@ -3027,7 +3037,7 @@ picolm_kq_q8_K_matmul_hmma(float *y, const int8_t *xq, const float *xd, const in
         for (int h = 0; h < I6H_WH; h++)
             for (int j = 0; j < 8; j++) {
                 int o = o0 + drow[g][(j >> 1) & 1], s = s0 + dcol[h][(j & 1) | (j >> 2) << 1];
-                if (o < O && s < S) y[(size_t)s * ys + o] = sum[g][h][j];
+                if (o < O && s < S_end) y[(size_t)s * ys + o] = sum[g][h][j];
             }
 }
 
@@ -3036,12 +3046,24 @@ int picolm_kq_q8_K_matmul_hmma_launch(int qtype, dim3 grid, gpuStream_t stream, 
                                       const int8_t *xq, const float *xd, const int16_t *xbs,
                                       const void *weights, int S, int I, int O,
                                       int row_bytes, int y_stride) {
+    return picolm_kq_q8_K_matmul_hmma_grouped_launch(qtype, grid, stream, y, xq, xd, xbs, weights, S, I, O,
+                                                     row_bytes, y_stride, NULL, 0);
+}
+
+/* tiles != NULL: grouped MoE GEMM, grid.y = number of tiles (see the kernel). */
+int picolm_kq_q8_K_matmul_hmma_grouped_launch(int qtype, dim3 grid, gpuStream_t stream, float *y,
+                                      const int8_t *xq, const float *xd, const int16_t *xbs,
+                                      const void *weights, int S, int I, int O,
+                                      int row_bytes, int y_stride, const int *tiles, size_t expert_stride) {
     if (qtype == 12)
-        picolm_kq_q8_K_matmul_hmma<12><<<grid, I6H_THREADS, 0, stream>>>(y, xq, xd, xbs, weights, S, I, O, row_bytes, y_stride);
+        { if (tiles) picolm_kq_q8_K_matmul_hmma<12, true><<<grid, I6H_THREADS, 0, stream>>>(y, xq, xd, xbs, weights, S, I, O, row_bytes, y_stride, tiles, expert_stride);
+          else picolm_kq_q8_K_matmul_hmma<12, false><<<grid, I6H_THREADS, 0, stream>>>(y, xq, xd, xbs, weights, S, I, O, row_bytes, y_stride, NULL, 0); }
     else if (qtype == 13)
-        picolm_kq_q8_K_matmul_hmma<13><<<grid, I6H_THREADS, 0, stream>>>(y, xq, xd, xbs, weights, S, I, O, row_bytes, y_stride);
+        { if (tiles) picolm_kq_q8_K_matmul_hmma<13, true><<<grid, I6H_THREADS, 0, stream>>>(y, xq, xd, xbs, weights, S, I, O, row_bytes, y_stride, tiles, expert_stride);
+          else picolm_kq_q8_K_matmul_hmma<13, false><<<grid, I6H_THREADS, 0, stream>>>(y, xq, xd, xbs, weights, S, I, O, row_bytes, y_stride, NULL, 0); }
     else if (qtype == 14)
-        picolm_kq_q8_K_matmul_hmma<14><<<grid, I6H_THREADS, 0, stream>>>(y, xq, xd, xbs, weights, S, I, O, row_bytes, y_stride);
+        { if (tiles) picolm_kq_q8_K_matmul_hmma<14, true><<<grid, I6H_THREADS, 0, stream>>>(y, xq, xd, xbs, weights, S, I, O, row_bytes, y_stride, tiles, expert_stride);
+          else picolm_kq_q8_K_matmul_hmma<14, false><<<grid, I6H_THREADS, 0, stream>>>(y, xq, xd, xbs, weights, S, I, O, row_bytes, y_stride, NULL, 0); }
     else return 0;
     return 1;
 }

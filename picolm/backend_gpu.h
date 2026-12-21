@@ -661,7 +661,9 @@ int picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *c
                               const int *src, const int *slot, const float *w,
                               const void *gate_w, const void *up_w, const void *down_w,
                               int qt_gate, int qt_up, int qt_down,
-                              size_t gate_stride, size_t down_stride, int on_device);
+                              size_t gate_stride, size_t down_stride,
+                              const void *next_gate, const void *next_up, const void *next_down,
+                              size_t next_gate_stride, size_t next_down_stride, int on_device);
 /* Finish picolm_gpu_moe_ffn_routed: out_dev rows (out_stride floats apart) = the
  * weighted expert sum, plus sh_host rows (n x D, packed; NULL: none). */
 int picolm_gpu_moe_ffn_reduce(int device, float *out_dev, int out_stride, const float *sh_host);

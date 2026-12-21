@@ -2951,12 +2951,28 @@ static int moe_batch_gpu(model_t *m, const layer_weights_t *lw, const float *x, 
                     (int)lw->type_ffn_gate_exps, (int)lw->type_ffn_up_exps, (int)lw->type_ffn_down_exps);
         }
     }
+    /* the next MoE layer's experts, prefetched during this one (same shapes/types) */
+    const void *ng = NULL, *nu = NULL, *nd = NULL;
+    size_t ngs = 0, nds = 0;
+    {
+        const int L = (int)(lw - m->weights.layers);
+        if (L + 1 < c->n_layers - c->n_mtp_layers) {
+            const layer_weights_t *nl = lw + 1;
+            const size_t gs_ = (size_t)FF * gguf_type_row_size(nl->type_ffn_gate_exps, D);
+            if (nl->ffn_gate_exps && nl->ffn_up_exps && nl->ffn_down_exps &&
+                (size_t)FF * gguf_type_row_size(nl->type_ffn_up_exps, D) == gs_) {
+                ng = nl->ffn_gate_exps; nu = nl->ffn_up_exps; nd = nl->ffn_down_exps;
+                ngs = gs_; nds = (size_t)D * gguf_type_row_size(nl->type_ffn_down_exps, FF);
+            }
+        }
+    }
     if (!picolm_gpu_moe_ffn_routed(dev, NE, cnt, cur, (int)pairs, n, K, D, FF, in_dev, stride, src, slot, wt,
                                    vram ? picolm_gpu_tensor_data(gl->exp_gate) : lw->ffn_gate_exps,
                                    vram ? picolm_gpu_tensor_data(gl->exp_up) : lw->ffn_up_exps,
                                    vram ? picolm_gpu_tensor_data(gl->exp_down) : lw->ffn_down_exps,
                                    (int)lw->type_ffn_gate_exps, (int)lw->type_ffn_up_exps,
-                                   (int)lw->type_ffn_down_exps, gate_stride, down_stride, vram))
+                                   (int)lw->type_ffn_down_exps, gate_stride, down_stride,
+                                   ng, nu, nd, ngs, nds, vram))
         return 0;
 
     if (!x) {   /* shared expert on the GPU, then one reduce with its sigmoid gate */

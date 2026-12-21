@@ -200,6 +200,9 @@ __global__ void picolm_iq6_k_q8_K_matmul_hmma(float *y, const int8_t *xq, const 
  * grid ((O+63)/64, (S+127)/128), 128 threads. gridDim.z > 1 = split-K over super-blocks
  * (partials into y + z*S*ys, picolm_splitk_reduce). Returns 0 for any other qtype. */
 int picolm_kq_q8_K_matmul_hmma_launch(int qtype, dim3 grid, gpuStream_t stream, float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
+/* tiles != NULL: grouped MoE GEMM, grid.y = number of tiles {expert, s0, s1} (the rows
+ * are expert-grouped (token, k) pairs, the weights the expert's slice expert_stride apart). */
+int picolm_kq_q8_K_matmul_hmma_grouped_launch(int qtype, dim3 grid, gpuStream_t stream, float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride, const int *tiles, size_t expert_stride);
 
 __global__ void picolm_q8_q8_matmul_imma(float *y, const int8_t *xq, const float *xd,
                                           const void *weights, int S, int I, int O,
