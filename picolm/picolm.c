@@ -417,6 +417,8 @@ static void usage(const char *prog) {
     fprintf(stderr, "  -vhad          Apply Walsh-Hadamard rotation to V cache before quantization\n");
 #ifdef PICOLM_GPU
     fprintf(stderr, "  -ngl <int>      Layers to offload to GPU: 0=none, N>0=first N, <0=all\n");
+    fprintf(stderr, "                  GLM-5: 0 = prefill-only weight streaming (no resident weights),\n");
+    fprintf(stderr, "                  N = layers [0,N) resident, the rest streamed at prefill\n");
 #endif
     fprintf(stderr, "\nSSM checkpoint options (Qwen3.5/3.6 only, no-op for other models):\n");
     fprintf(stderr, "  --checkpoint-max <N>        Max checkpoints to keep (default: 3 in --server, 0 otherwise)\n");

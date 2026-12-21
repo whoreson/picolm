@@ -642,6 +642,68 @@ static int gguf_block_size(gguf_type_t qtype) {
     }
 }
 
+/* ---- Layer weight stash (GLM-5 -ngl streaming) ----
+ *
+ * When a stash is bound, picolm_gpu_tensor_upload() carves the device memory of
+ * its uploads out of one reusable buffer instead of gpuMalloc()ing each tensor,
+ * so a layer's weights can be streamed through the GPU for one prefill chunk
+ * (-ngl 0: no resident layers; -ngl N: layers [N, n) streamed) and discarded by
+ * the next bound layer. The tensor structs are ordinary picolm_gpu_tensor_t
+ * with tracked = 0; the caller frees only the struct (the memory is the
+ * stash's). Not thread safe: one binding at a time (the prefill orchestrator). */
+static uint8_t *g_stash_base;
+static size_t   g_stash_cap, g_stash_off;
+static int      g_stash_on, g_stash_overflow;
+static gpuStream_t g_stash_stream;
+extern "C" void picolm_gpu_stash_begin(void *base, size_t bytes, int device) {
+    g_stash_base = (uint8_t *)base; g_stash_cap = bytes; g_stash_off = 0;
+    g_stash_on = 1; g_stash_overflow = 0;
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    g_stash_stream = ctx ? ctx->stream : (gpuStream_t)0;
+}
+extern "C" size_t picolm_gpu_stash_used(void) {
+    return g_stash_off;
+}
+extern "C" int picolm_gpu_stash_overflowed(void) {
+    return g_stash_overflow;
+}
+extern "C" void picolm_gpu_stash_end(void) {
+    g_stash_on = 0; g_stash_base = NULL; g_stash_cap = 0; g_stash_off = 0;
+}
+/* Device pointer for `bytes` of a tensor upload: from the stash when bound
+ * (H2D on the default stream), else a fresh gpuMalloc + copy. */
+static int g5u_tensor_mem(void **dev, const void *src, size_t bytes, const char *what) {
+    if (g_stash_on) {
+        const size_t off = (g_stash_off + 255) & ~(size_t)255;
+        if (off + bytes > g_stash_cap) {
+            if (!g_stash_overflow++)
+                fprintf(stderr, "[GPU] stash too small: %s needs %zu bytes, %zu left of %zu\n",
+                        what, bytes, g_stash_cap > off ? g_stash_cap - off : 0, g_stash_cap);
+            g_stash_overflow = 1;
+            return 0;
+        }
+        *dev = g_stash_base + off;
+        g_stash_off = off + bytes;
+        /* Ordered on the device stream the prefill's kernels use: the default
+         * stream does NOT order against ctx->stream (cudaStreamNonBlocking), so
+         * a blocking gpuMemcpy() could overwrite the previous layer's weights
+         * while its kernels were still reading them. */
+        return gpu_ok(gpuMemcpyAsync(*dev, src, bytes, gpuMemcpyHostToDevice, g_stash_stream), what);
+    }
+    if (!gpu_ok(gpuMalloc(dev, bytes), what)) return 0;
+    if (!gpu_ok(gpuMemcpy(*dev, src, bytes, gpuMemcpyHostToDevice), what)) {
+        gpuFree(*dev); *dev = NULL; return 0;
+    }
+    return 1;
+}
+/* Release a tensor's memory unless it lives in the stash (then only the
+ * struct is freed). For the stash views picolm_gpu_tensor_free(t) is NOT
+ * called: it would gpuFree() the stash pointer. */
+extern "C" void picolm_gpu_stash_view_free(picolm_gpu_tensor_t *t) {
+    if (!t) return;
+    free(t);
+}
+
 extern "C"
 int picolm_gpu_tensor_upload(void **tensor,
                               const void *weights,
@@ -730,16 +792,14 @@ int picolm_gpu_tensor_upload(void **tensor,
         tr->I = I; tr->O = O; tr->device = device;
         tr->row_bytes = out_row_bytes;
         tr->block_size = 34;
-        if (!gpu_ok(gpuMalloc(&tr->weights, out_total), "tensor allocation (q8_0_r8 repack)") ||
-            !gpu_ok(gpuMemcpy(tr->weights, packed, out_total, gpuMemcpyHostToDevice),
-                    "tensor upload (q8_0_r8 repack)")) {
-            free(packed); gpuFree(tr->weights); free(tr); return 0;
+        if (!g5u_tensor_mem(&tr->weights, packed, out_total, "tensor upload (q8_0_r8 repack)")) {
+            free(packed); if (!g_stash_on && tr->weights) gpuFree(tr->weights); free(tr); return 0;
         }
         free(packed);
         tr->zero_copy = 0;
-        tr->tracked = 1;
-        ctx->tensor_count++;
-        ctx->tensor_bytes += out_total;
+        tr->tracked = g_stash_on ? 0 : 1;   /* stash views are not tracked: the memory is the stash's */
+        if (!g_stash_on) { ctx->tensor_count++;
+        ctx->tensor_bytes += out_total; }
         {
             static int r8_print = 1;
             if (r8_print) {
@@ -782,18 +842,16 @@ int picolm_gpu_tensor_upload(void **tensor,
                           (qtype == 11) ? GPU_BLOCK_Q3_K_SIZE :
                                           GPU_BLOCK_Q2_K_SIZE;
         size_t qk_total = (size_t)I / 256 * blk_size * (size_t)O;
-        if (!gpu_ok(gpuMalloc(&t->weights, qk_total), "tensor allocation (qk)") ||
-            !gpu_ok(gpuMemcpy(t->weights, weights, qk_total, gpuMemcpyHostToDevice),
-                    "tensor upload (qk)")) {
-            gpuFree(t->weights); free(t); return 0;
+        if (!g5u_tensor_mem(&t->weights, weights, qk_total, "tensor upload (qk)")) {
+            if (!g_stash_on && t->weights) gpuFree(t->weights); free(t); return 0;
         }
         t->qtype = (gguf_type_t)qtype;
         t->block_size = blk_size;
         t->row_bytes = (size_t)I / 256 * blk_size;
         t->zero_copy = 0;
-        t->tracked = 1;
-        ctx->tensor_count++;
-        ctx->tensor_bytes += qk_total;
+        t->tracked = g_stash_on ? 0 : 1;   /* stash views are not tracked: the memory is the stash's */
+        if (!g_stash_on) { ctx->tensor_count++;
+        ctx->tensor_bytes += qk_total; }
         {
             static int first_print = 1;
             if (first_print) {
@@ -868,10 +926,8 @@ int picolm_gpu_tensor_upload(void **tensor,
         free(f32_buf);
 
         /* Upload Q8_0 bytes, record as Q8_0 type */
-        if (!gpu_ok(gpuMalloc(&t->weights, q8_total), "tensor allocation (q8)") ||
-            !gpu_ok(gpuMemcpy(t->weights, q8_buf, q8_total, gpuMemcpyHostToDevice),
-                    "tensor upload (q8)")) {
-            free(q8_buf); gpuFree(t->weights); free(t); return 0;
+        if (!g5u_tensor_mem(&t->weights, q8_buf, q8_total, "tensor upload (q8)")) {
+            free(q8_buf); if (!g_stash_on && t->weights) gpuFree(t->weights); free(t); return 0;
         }
         free(q8_buf);
 
@@ -879,9 +935,9 @@ int picolm_gpu_tensor_upload(void **tensor,
         t->block_size = 34;
         t->row_bytes = ((I + 31) / 32) * 34;
         t->zero_copy = 0;
-        t->tracked = 1;
-        ctx->tensor_count++;
-        ctx->tensor_bytes += q8_total;
+        t->tracked = g_stash_on ? 0 : 1;   /* stash views are not tracked: the memory is the stash's */
+        if (!g_stash_on) { ctx->tensor_count++;
+        ctx->tensor_bytes += q8_total; }
         {
             static int first_print = 1;
             if (first_print) {
@@ -936,19 +992,17 @@ int picolm_gpu_tensor_upload(void **tensor,
         }
         free(f32_buf);
 
-        if (!gpu_ok(gpuMalloc(&t->weights, q8_total), "tensor allocation (iq4_nl->q8)") ||
-            !gpu_ok(gpuMemcpy(t->weights, q8_buf, q8_total, gpuMemcpyHostToDevice),
-                    "tensor upload (iq4_nl->q8)")) {
-            free(q8_buf); gpuFree(t->weights); free(t); return 0; }
+        if (!g5u_tensor_mem(&t->weights, q8_buf, q8_total, "tensor upload (iq4_nl->q8)")) {
+            free(q8_buf); if (!g_stash_on && t->weights) gpuFree(t->weights); free(t); return 0; }
         free(q8_buf);
 
         t->qtype = (gguf_type_t)8;
         t->block_size = 34;
         t->row_bytes = ((I + 31) / 32) * 34;
         t->zero_copy = 0;
-        t->tracked = 1;
-        ctx->tensor_count++;
-        ctx->tensor_bytes += q8_total;
+        t->tracked = g_stash_on ? 0 : 1;   /* stash views are not tracked: the memory is the stash's */
+        if (!g_stash_on) { ctx->tensor_count++;
+        ctx->tensor_bytes += q8_total; }
         static int iq4nl_print = 1;
         if (iq4nl_print) {
             size_t native_mb = ((I + 31) / 32) * 18 * (size_t)O / (1024*1024);
@@ -970,19 +1024,17 @@ int picolm_gpu_tensor_upload(void **tensor,
      * For now, skip zero-copy and always copy. The copy happens once at model
      * load time, and on SoC systems with unified memory the effective cost is
      * just a page-table walk, not a real data copy. */
-    if (!gpu_ok(gpuMalloc(&t->weights, total), "tensor allocation")) {
-        fprintf(stderr, "[GPU] OOM: I=%d O=%d qtype=%d total=%zu MB (gpu_used=%.1f MB)\n",
-                I, O, qtype, total/(1024*1024), ctx->tensor_bytes/(1024.0*1024));
+    if (!g5u_tensor_mem(&t->weights, weights, total, "tensor upload")) {
+        if (!g_stash_on)
+            fprintf(stderr, "[GPU] OOM: I=%d O=%d qtype=%d total=%zu MB (gpu_used=%.1f MB)\n",
+                    I, O, qtype, total/(1024*1024), ctx->tensor_bytes/(1024.0*1024));
+        if (!g_stash_on && t->weights) gpuFree(t->weights);
         free(t); return 0;
     }
-    if (!gpu_ok(gpuMemcpy(t->weights, weights, total, gpuMemcpyHostToDevice),
-                "tensor upload")) {
-        gpuFree(t->weights); free(t); return 0;
-    }
     t->zero_copy = 0;
-    t->tracked = 1;
-    ctx->tensor_count++;
-    ctx->tensor_bytes += total;
+    t->tracked = g_stash_on ? 0 : 1;
+    if (!g_stash_on) { ctx->tensor_count++;
+    ctx->tensor_bytes += total; }
 
     /* Per-quant-type upload summary (printed once per type) */
     {

@@ -4169,7 +4169,21 @@ static struct {
     int kda_dev;        /* device KDA states equal the host's */
     int host_stale;     /* device KDA states are ahead of the host's */
     int *kv_rows;       /* [n_mla]: device latent rows [0, kv_rows) equal the host's */
+    int n_resident;     /* -ngl: layers [0, n_resident) keep their weights in VRAM (-1 = unset: all) */
 } g5d;
+static int g5d_ngl_init;   /* g5d.n_resident initialised to -1 */
+
+/* -ngl layer weight streaming (GLM-5): the weights of a layer that is not
+ * resident are uploaded into one reusable device buffer per prefill layer
+ * (picolm_gpu_stash_begin) and dropped at the end of it; the picolm_gpu_tensor_t
+ * views live in g5s_views and only their structs are freed. g5s_on is set while
+ * g5d_layer_weights() runs in streaming mode: g5d_w()/g5d_heads() then upload
+ * directly instead of going through the matmul_batch registry. */
+static uint8_t *g5s_base;
+static size_t g5s_cap;
+static int g5s_on;
+static picolm_gpu_tensor_t *g5s_views[96];
+static int g5s_nviews;
 
 /* Weight types picolm_gpu_matmul_dev() multiplies (its generic kernel's list). */
 static int g5d_type_ok(gguf_type_t t) {
@@ -4188,9 +4202,21 @@ static int g5d_bad(const void *W, gguf_type_t qt, int n, int d, int *ok) {
     return 0;
 }
 
+static picolm_gpu_tensor_t *g5s_add(picolm_gpu_tensor_t *t) {
+    if (t && g5s_on && g5s_nviews < (int)(sizeof g5s_views / sizeof g5s_views[0]))
+        g5s_views[g5s_nviews++] = t;
+    return t;
+}
+
 static picolm_gpu_tensor_t *g5d_w(const void *W, gguf_type_t qt, int n, int d, int *ok) {
     if (!*ok) return NULL;
     if (!W || !g5d_type_ok(qt) || n < 64) { g5d_bad(W, qt, n, d, ok); return NULL; }
+    if (g5s_on) {
+        /* -ngl streamed layer: a fresh upload into the stash (never the registry) */
+        picolm_gpu_tensor_t *t = NULL;
+        if (!picolm_gpu_tensor_upload((void **)&t, W, qt, n, d, glm5_gpu_dev)) { g5d_bad(W, qt, n, d, ok); return NULL; }
+        return g5s_add(t);
+    }
     tensor_gpu_allow(W, glm5_gpu_dev);
     picolm_gpu_tensor_t *t = tensor_gpu_weight(W, qt, n, d);
     if (!t) g5d_bad(W, qt, n, d, ok);
@@ -4224,10 +4250,10 @@ static picolm_gpu_tensor_t *g5d_heads(const void *W, gguf_type_t qt, int NH, int
         }
         free(q); free(row);
         if (!up) g5d_bad(W, qt, n, d, ok);
-        return t;
+        return g5s_add(t);
     }
     if (!picolm_gpu_tensor_upload((void **)&t, W, qt, n, NH * d, glm5_gpu_dev)) g5d_bad(W, qt, n, d, ok);
-    return t;
+    return g5s_add(t);
 }
 
 static float *g5d_f32(const void *p, size_t n, int *ok) {
@@ -4242,6 +4268,149 @@ static float *g5d_alloc(size_t n, int *ok) {
     float *d = (float *)picolm_gpu_alloc_device(n * sizeof(float), glm5_gpu_dev);
     if (!d || !picolm_gpu_device_memset(d, 0, n * sizeof(float), glm5_gpu_dev)) *ok = 0;
     return d;
+}
+
+/* Per-layer small F32 vectors (norms, KDA conv/gate/bias vectors) and the KDA
+ * device state: always resident, a few hundred KB per layer. */
+static void g5d_layer_small(model_t *m, int il, g5d_layer_t *L, size_t *X, int *ok) {
+    const model_config_t *c = &m->config;
+    const layer_weights_t *lw = &m->weights.layers[il];
+    const glm5_layer_weights_t *gw = &m->weights.glm5[il];
+    const run_state_t *s = &m->state;
+    const int D = c->n_embd, S = c->glm5_hc, M = (2 + S) * S, NH = c->n_heads;
+    const int H = c->glm5_n_kda_heads, KD = c->glm5_kda_dim, DI = H * KD, CK = c->ssm_d_conv;
+    const int QL = c->glm5_q_lora, KVL = c->glm5_kv_lora, MHD = c->glm5_mla_head_dim;
+    L->hc_base[0] = g5d_f32(gw->hc_attn_base, (size_t)M, ok);
+    L->hc_base[1] = g5d_f32(gw->hc_ffn_base, (size_t)M, ok);
+    L->hc_scale[0] = g5d_f32(gw->hc_attn_scale, 3, ok);
+    L->hc_scale[1] = g5d_f32(gw->hc_ffn_scale, 3, ok);
+    L->attn_norm = g5d_f32(s->attn_norm_w[il], (size_t)D, ok);
+    L->ffn_norm = g5d_f32(s->post_attn_norm_w[il], (size_t)D, ok);
+    if (c->glm5_layer_mla_ord[il] >= 0) {
+        L->qa_norm = g5d_f32(gw->mla_q_a_norm, (size_t)QL, ok);
+        L->kva_norm = g5d_f32(gw->mla_kv_a_norm, (size_t)KVL, ok);
+        if ((size_t)NH * KVL > *X) *X = (size_t)NH * KVL;
+        if ((size_t)NH * MHD > *X) *X = (size_t)NH * MHD;
+        if ((size_t)QL > *X) *X = (size_t)QL;
+    } else {
+        if (!s->glm5.kda_state[il] || !s->glm5.kda_conv_state[il]) { *ok = 0; return; }
+        L->conv_w[0] = g5d_f32(gw->kda_conv_q, (size_t)CK * DI, ok);
+        L->conv_w[1] = g5d_f32(gw->kda_conv_k, (size_t)CK * DI, ok);
+        L->conv_w[2] = g5d_f32(gw->kda_conv_v, (size_t)CK * DI, ok);
+        L->dt_bias = g5d_f32(gw->kda_dt_bias, (size_t)DI, ok);
+        L->kda_a = g5d_f32(gw->kda_a, (size_t)H, ok);
+        L->kda_norm = g5d_f32(gw->kda_norm, (size_t)KD, ok);
+        L->conv_state = g5d_alloc((size_t)(CK - 1) * 3 * DI, ok);
+        L->state = g5d_alloc((size_t)H * KD * KD, ok);
+        if ((size_t)DI > *X) *X = (size_t)DI;
+    }
+    if (il < c->n_layer_dense_lead) {
+        if ((size_t)c->n_ffn > *X) *X = (size_t)c->n_ffn;
+    } else if (lw->ffn_gate_shexp) {
+        if ((size_t)c->n_ff_shexp > *X) *X = (size_t)c->n_ff_shexp;
+    }
+}
+
+/* One layer's matmul weight tensors. Resident (-ngl != 0): the registry upload
+ * (tensor_gpu_weight), kept for the decode too. Streamed (g5s_on, -ngl < n):
+ * fresh uploads into the stash, freed after the layer. The tiny F32 vectors and
+ * the KDA state come from g5d_layer_small() and are not touched here. */
+static void g5d_layer_weights(model_t *m, int il, g5d_layer_t *L, int *ok) {
+    const model_config_t *c = &m->config;
+    const layer_weights_t *lw = &m->weights.layers[il];
+    const glm5_layer_weights_t *gw = &m->weights.glm5[il];
+    const int D = c->n_embd, S = c->glm5_hc, M = (2 + S) * S, NH = c->n_heads;
+    const int H = c->glm5_n_kda_heads, KD = c->glm5_kda_dim, DI = H * KD;
+    const int QL = c->glm5_q_lora, KVL = c->glm5_kv_lora, MHD = c->glm5_mla_head_dim;
+    const int NE = c->n_expert, SFF = c->n_ff_shexp;
+    L->hc_fn[0] = g5d_w(gw->hc_attn_fn, gw->type_hc_attn_fn, S * D, M, ok);
+    L->hc_fn[1] = g5d_w(gw->hc_ffn_fn, gw->type_hc_ffn_fn, S * D, M, ok);
+    if (c->glm5_layer_mla_ord[il] >= 0) {
+        L->qa = g5d_w(gw->mla_q_a, gw->type_mla_q_a, D, QL, ok);
+        L->qb = g5d_w(gw->mla_q_b, gw->type_mla_q_b, QL, NH * MHD, ok);
+        L->kva = g5d_w(gw->mla_kv_a_mqa, gw->type_mla_kv_a_mqa, D, KVL, ok);
+        L->kb = g5d_heads(gw->mla_k_b, gw->type_mla_k_b, NH, MHD, KVL, ok);
+        L->vb = g5d_heads(gw->mla_v_b, gw->type_mla_v_b, NH, KVL, MHD, ok);
+        L->o = g5d_w(lw->attn_output, lw->type_attn_output, NH * MHD, D, ok);
+    } else {
+        L->q = g5d_w(lw->attn_q, lw->type_attn_q, D, DI, ok);
+        L->k = g5d_w(lw->attn_k, lw->type_attn_k, D, DI, ok);
+        L->v = g5d_w(lw->attn_v, lw->type_attn_v, D, DI, ok);
+        L->ga = g5d_w(gw->kda_g_a, gw->type_kda_g_a, D, KD, ok);
+        L->fa = g5d_w(gw->kda_f_a, gw->type_kda_f_a, D, KD, ok);
+        L->beta = g5d_w(gw->kda_beta, gw->type_kda_beta, D, H, ok);
+        L->gb = g5d_w(gw->kda_g_b, gw->type_kda_g_b, KD, DI, ok);
+        L->fb = g5d_w(gw->kda_f_b, gw->type_kda_f_b, KD, DI, ok);
+        L->o = g5d_w(lw->attn_output, lw->type_attn_output, DI, D, ok);
+    }
+    if (il < c->n_layer_dense_lead) {
+        L->gate = g5d_w(lw->ffn_gate, lw->type_ffn_gate, D, c->n_ffn, ok);
+        L->up = g5d_w(lw->ffn_up, lw->type_ffn_up, D, c->n_ffn, ok);
+        L->down = g5d_w(lw->ffn_down, lw->type_ffn_down, c->n_ffn, D, ok);
+    } else {
+        L->router = g5d_w(lw->ffn_gate_inp, lw->type_ffn_gate_inp, D, NE, ok);
+        if (lw->ffn_gate_shexp) {
+            L->sgate = g5d_w(lw->ffn_gate_shexp, lw->type_ffn_gate_shexp, D, SFF, ok);
+            L->sup = g5d_w(lw->ffn_up_shexp, lw->type_ffn_up_shexp, D, SFF, ok);
+            L->sdown = g5d_w(lw->ffn_down_shexp, lw->type_ffn_down_shexp, SFF, D, ok);
+        }
+    }
+}
+
+/* Device bytes of one 2-D weight tensor as picolm_gpu_tensor_upload() stores
+ * it (used to size the -ngl streaming stash; a little slack is added). */
+static size_t g5d_tbytes(gguf_type_t qt, int n, int d) {
+    size_t rb = gguf_type_row_size(qt, n);
+    if (!rb && (int)qt == 30) rb = (size_t)n * 2;   /* BF16 rows */
+    return rb * (size_t)d;
+}
+
+/* Bytes a streamed layer needs: the same tensors g5d_layer_weights() uploads. */
+static size_t g5d_layer_stream_bytes(model_t *m, int il) {
+    const model_config_t *c = &m->config;
+    const layer_weights_t *lw = &m->weights.layers[il];
+    const glm5_layer_weights_t *gw = &m->weights.glm5[il];
+    const int D = c->n_embd, S = c->glm5_hc, M = (2 + S) * S, NH = c->n_heads;
+    const int H = c->glm5_n_kda_heads, KD = c->glm5_kda_dim, DI = H * KD;
+    const int QL = c->glm5_q_lora, KVL = c->glm5_kv_lora, MHD = c->glm5_mla_head_dim;
+    const int NE = c->n_expert, SFF = c->n_ff_shexp;
+    size_t b = 0;
+#define BT(p, qt, n, d) do { if (p) b += g5d_tbytes((qt), (n), (d)) + 256; } while (0)
+    BT(gw->hc_attn_fn, gw->type_hc_attn_fn, S * D, M);
+    BT(gw->hc_ffn_fn, gw->type_hc_ffn_fn, S * D, M);
+    if (c->glm5_layer_mla_ord[il] >= 0) {
+        BT(gw->mla_q_a, gw->type_mla_q_a, D, QL);
+        BT(gw->mla_q_b, gw->type_mla_q_b, QL, NH * MHD);
+        BT(gw->mla_kv_a_mqa, gw->type_mla_kv_a_mqa, D, KVL);
+        /* 3-D heads: the BF16 case is quantised to Q8_0 on upload */
+        if (gw->mla_k_b) b += g5d_tbytes((int)gw->type_mla_k_b == 30 ? GGUF_TYPE_Q8_0 : gw->type_mla_k_b, MHD, NH * KVL) + 256;
+        if (gw->mla_v_b) b += g5d_tbytes((int)gw->type_mla_v_b == 30 ? GGUF_TYPE_Q8_0 : gw->type_mla_v_b, KVL, NH * MHD) + 256;
+        BT(lw->attn_output, lw->type_attn_output, NH * MHD, D);
+    } else {
+        BT(lw->attn_q, lw->type_attn_q, D, DI);
+        BT(lw->attn_k, lw->type_attn_k, D, DI);
+        BT(lw->attn_v, lw->type_attn_v, D, DI);
+        BT(gw->kda_g_a, gw->type_kda_g_a, D, KD);
+        BT(gw->kda_f_a, gw->type_kda_f_a, D, KD);
+        BT(gw->kda_beta, gw->type_kda_beta, D, H);
+        BT(gw->kda_g_b, gw->type_kda_g_b, KD, DI);
+        BT(gw->kda_f_b, gw->type_kda_f_b, KD, DI);
+        BT(lw->attn_output, lw->type_attn_output, DI, D);
+    }
+    if (il < c->n_layer_dense_lead) {
+        BT(lw->ffn_gate, lw->type_ffn_gate, D, c->n_ffn);
+        BT(lw->ffn_up, lw->type_ffn_up, D, c->n_ffn);
+        BT(lw->ffn_down, lw->type_ffn_down, c->n_ffn, D);
+    } else {
+        BT(lw->ffn_gate_inp, lw->type_ffn_gate_inp, D, NE);
+        if (lw->ffn_gate_shexp) {
+            BT(lw->ffn_gate_shexp, lw->type_ffn_gate_shexp, D, SFF);
+            BT(lw->ffn_up_shexp, lw->type_ffn_up_shexp, D, SFF);
+            BT(lw->ffn_down_shexp, lw->type_ffn_down_shexp, SFF, D);
+        }
+    }
+#undef BT
+    return b;
 }
 
 /* Uploads every weight and allocates the device state once. Returns 0 (CPU
@@ -4269,71 +4438,45 @@ static int glm5_gpu_decode_prepare(model_t *m) {
     const int n_trunk = c->n_layer_kv_from_start > 0 && c->n_layer_kv_from_start <= c->n_layers
                       ? c->n_layer_kv_from_start : c->n_layers;
     int ok = 1;
+    if (!g5d_ngl_init) { g5d_ngl_init = 1; g5d.n_resident = -1; }
+    if (g5d.n_resident < 0 || g5d.n_resident > n_trunk) g5d.n_resident = n_trunk;
     g5d.L = (g5d_layer_t *)calloc((size_t)n_trunk, sizeof(g5d_layer_t));
     if (!g5d.L) return 0;
     g5d.n_trunk = n_trunk;
-    size_t X = (size_t)D;
-    for (int il = 0; il < n_trunk && ok; il++) {
-        const layer_weights_t *lw = &w->layers[il];
-        const glm5_layer_weights_t *gw = &w->glm5[il];
-        g5d_layer_t *L = &g5d.L[il];
-        L->hc_fn[0] = g5d_w(gw->hc_attn_fn, gw->type_hc_attn_fn, S * D, M, &ok);
-        L->hc_fn[1] = g5d_w(gw->hc_ffn_fn, gw->type_hc_ffn_fn, S * D, M, &ok);
-        L->hc_base[0] = g5d_f32(gw->hc_attn_base, (size_t)M, &ok);
-        L->hc_base[1] = g5d_f32(gw->hc_ffn_base, (size_t)M, &ok);
-        L->hc_scale[0] = g5d_f32(gw->hc_attn_scale, 3, &ok);
-        L->hc_scale[1] = g5d_f32(gw->hc_ffn_scale, 3, &ok);
-        L->attn_norm = g5d_f32(s->attn_norm_w[il], (size_t)D, &ok);
-        L->ffn_norm = g5d_f32(s->post_attn_norm_w[il], (size_t)D, &ok);
-        if (c->glm5_layer_mla_ord[il] >= 0) {
-            L->qa = g5d_w(gw->mla_q_a, gw->type_mla_q_a, D, QL, &ok);
-            L->qb = g5d_w(gw->mla_q_b, gw->type_mla_q_b, QL, NH * MHD, &ok);
-            L->kva = g5d_w(gw->mla_kv_a_mqa, gw->type_mla_kv_a_mqa, D, KVL, &ok);
-            L->kb = g5d_heads(gw->mla_k_b, gw->type_mla_k_b, NH, MHD, KVL, &ok);
-            L->vb = g5d_heads(gw->mla_v_b, gw->type_mla_v_b, NH, KVL, MHD, &ok);
-            L->o = g5d_w(lw->attn_output, lw->type_attn_output, NH * MHD, D, &ok);
-            L->qa_norm = g5d_f32(gw->mla_q_a_norm, (size_t)QL, &ok);
-            L->kva_norm = g5d_f32(gw->mla_kv_a_norm, (size_t)KVL, &ok);
-            if ((size_t)NH * KVL > X) X = (size_t)NH * KVL;
-            if ((size_t)NH * MHD > X) X = (size_t)NH * MHD;
-            if ((size_t)QL > X) X = (size_t)QL;
-        } else {
-            if (!s->glm5.kda_state[il] || !s->glm5.kda_conv_state[il]) { ok = 0; break; }
-            L->q = g5d_w(lw->attn_q, lw->type_attn_q, D, DI, &ok);
-            L->k = g5d_w(lw->attn_k, lw->type_attn_k, D, DI, &ok);
-            L->v = g5d_w(lw->attn_v, lw->type_attn_v, D, DI, &ok);
-            L->ga = g5d_w(gw->kda_g_a, gw->type_kda_g_a, D, KD, &ok);
-            L->fa = g5d_w(gw->kda_f_a, gw->type_kda_f_a, D, KD, &ok);
-            L->beta = g5d_w(gw->kda_beta, gw->type_kda_beta, D, H, &ok);
-            L->gb = g5d_w(gw->kda_g_b, gw->type_kda_g_b, KD, DI, &ok);
-            L->fb = g5d_w(gw->kda_f_b, gw->type_kda_f_b, KD, DI, &ok);
-            L->o = g5d_w(lw->attn_output, lw->type_attn_output, DI, D, &ok);
-            L->conv_w[0] = g5d_f32(gw->kda_conv_q, (size_t)CK * DI, &ok);
-            L->conv_w[1] = g5d_f32(gw->kda_conv_k, (size_t)CK * DI, &ok);
-            L->conv_w[2] = g5d_f32(gw->kda_conv_v, (size_t)CK * DI, &ok);
-            L->dt_bias = g5d_f32(gw->kda_dt_bias, (size_t)DI, &ok);
-            L->kda_a = g5d_f32(gw->kda_a, (size_t)H, &ok);
-            L->kda_norm = g5d_f32(gw->kda_norm, (size_t)KD, &ok);
-            L->conv_state = g5d_alloc((size_t)(CK - 1) * 3 * DI, &ok);
-            L->state = g5d_alloc((size_t)H * KD * KD, &ok);
-            if ((size_t)DI > X) X = (size_t)DI;
+    if (g5d.n_resident < n_trunk) {
+        /* -ngl streaming stash: the largest streamed layer's weights */
+        size_t need = 0;
+        for (int il = g5d.n_resident; il < n_trunk; il++) {
+            const size_t b = g5d_layer_stream_bytes(m, il);
+            if (b > need) need = b;
         }
-        if (il < c->n_layer_dense_lead) {
-            L->gate = g5d_w(lw->ffn_gate, lw->type_ffn_gate, D, c->n_ffn, &ok);
-            L->up = g5d_w(lw->ffn_up, lw->type_ffn_up, D, c->n_ffn, &ok);
-            L->down = g5d_w(lw->ffn_down, lw->type_ffn_down, c->n_ffn, D, &ok);
-            if ((size_t)c->n_ffn > X) X = (size_t)c->n_ffn;
-        } else {
-            L->router = g5d_w(lw->ffn_gate_inp, lw->type_ffn_gate_inp, D, NE, &ok);
-            if (lw->ffn_gate_shexp) {
-                L->sgate = g5d_w(lw->ffn_gate_shexp, lw->type_ffn_gate_shexp, D, SFF, &ok);
-                L->sup = g5d_w(lw->ffn_up_shexp, lw->type_ffn_up_shexp, D, SFF, &ok);
-                L->sdown = g5d_w(lw->ffn_down_shexp, lw->type_ffn_down_shexp, SFF, D, &ok);
-                if ((size_t)SFF > X) X = (size_t)SFF;
+        {   /* the output projection is streamed too when non-resident */
+            const size_t hb = g5d_tbytes(w->type_output, D, c->vocab_size) + 256;
+            if (hb > need) need = hb;
+        }
+        need += 4096;
+        if (need > g5s_cap) {
+            g5s_base = (uint8_t *)picolm_gpu_alloc_device(need, glm5_gpu_dev);
+            if (!g5s_base) {
+                fprintf(stderr, "INFO: GLM-5 -ngl %d: no room for a %.1f MB streaming slot; prefill stays on the CPU\n",
+                        g5d.n_resident, need / 1048576.0);
+                return 0;
             }
+            g5s_cap = need;
+            fprintf(stderr, "INFO: GLM-5 -ngl %d: streaming slot %.1f MB (layers %d-%d streamed at prefill)\n",
+                    g5d.n_resident, g5s_cap / 1048576.0, g5d.n_resident, n_trunk - 1);
         }
     }
-    g5d.head = g5d_w(w->output, w->type_output, D, c->vocab_size, &ok);
+    size_t X = (size_t)D;
+    for (int il = 0; il < n_trunk && ok; il++) {
+        g5d_layer_t *L = &g5d.L[il];
+        g5d_layer_small(m, il, L, &X, &ok);
+        if (ok && il < g5d.n_resident) g5d_layer_weights(m, il, L, &ok);
+    }
+    if (g5d.n_resident >= n_trunk)
+        g5d.head = g5d_w(w->output, w->type_output, D, c->vocab_size, &ok);
+    else
+        g5d.head = NULL;   /* -ngl: streamed per prefill chunk with the stash */
     g5d.out_norm = g5d_f32(s->output_norm_w, (size_t)D, &ok);
     if (c->glm5_n_mla > 0) {
         g5d.kv16 = (uint16_t *)g5d_alloc(((size_t)c->glm5_n_mla * c->max_seq_len * KVL + 1) / 2, &ok);
@@ -4361,7 +4504,11 @@ static int glm5_gpu_decode_prepare(model_t *m) {
         return 0;
     }
     g5d.ready = 1;
-    fprintf(stderr, "INFO: GLM-5 decode on GPU %d (routed experts on the CPU)\n", glm5_gpu_dev);
+    if (g5d.n_resident < g5d.n_trunk)
+        fprintf(stderr, "INFO: GLM-5 -ngl %d: decode stays on the CPU (%d of %d layers resident; prefill streams the rest)\n",
+                g5d.n_resident, g5d.n_resident, g5d.n_trunk);
+    else
+        fprintf(stderr, "INFO: GLM-5 decode on GPU %d (routed experts on the CPU)\n", glm5_gpu_dev);
     return 1;
 }
 
@@ -4481,6 +4628,7 @@ static void g5d_chk(const char *tag, int il, const float *dev_p, const float *re
 #define G5D(x) do { if (!(x)) { fail_line = __LINE__; goto fail; } } while (0)
 
 static float *glm5_gpu_forward(model_t *m, int token, int pos) {
+    if (g5d.n_resident < g5d.n_trunk) return NULL;   /* -ngl partial: CPU decode */
     model_config_t *c = &m->config;
     model_weights_t *w = &m->weights;
     run_state_t *s = &m->state;
@@ -4730,8 +4878,31 @@ static float *glm5_gpu_prefill(model_t *m, const int *tokens, int N, int start) 
     for (int il = 0; il < n_trunk; il++) {
         const layer_weights_t *lw = &w->layers[il];
         const glm5_layer_weights_t *gw = &w->glm5[il];
+        g5d_layer_t tmpL;
         const g5d_layer_t *L = &g5d.L[il];
         const int ord = c->glm5_layer_mla_ord[il];
+        int streamed = 0, ok = 1;
+
+        if (il >= g5d.n_resident) {
+            /* -ngl: this layer's weights are not resident: upload them into the
+             * reusable stash for this layer only (the small F32 vectors and the
+             * KDA state are resident in g5d.L[il] and are copied over). */
+            if (!g5s_base || !g5s_cap) { fail_line = __LINE__; goto fail; }
+            tmpL = g5d.L[il];
+            tmpL.hc_fn[0] = tmpL.hc_fn[1] = NULL;
+            tmpL.q = tmpL.k = tmpL.v = tmpL.ga = tmpL.fa = tmpL.beta = tmpL.gb = tmpL.fb = NULL;
+            tmpL.o = tmpL.qa = tmpL.qb = tmpL.kva = tmpL.kb = tmpL.vb = NULL;
+            tmpL.gate = tmpL.up = tmpL.down = tmpL.router = tmpL.sgate = tmpL.sup = tmpL.sdown = NULL;
+            g5s_nviews = 0;
+            picolm_gpu_stash_begin(g5s_base, g5s_cap, glm5_gpu_dev);
+            g5s_on = 1;
+            g5d_layer_weights(m, il, &tmpL, &ok);
+            g5s_on = 0;
+            picolm_gpu_stash_end();
+            if (!ok || picolm_gpu_stash_overflowed()) { fail_line = __LINE__; goto fail; }
+            L = &tmpL;
+            streamed = 1;
+        }
 
         G5D(picolm_gpu_glm5_hc_pre(dev, S, D, N, g5p.hx[xi], g5p.flat, g5p.mm, L->hc_fn[0], L->hc_base[0],
                                    L->hc_scale[0], eps, c->glm5_hc_eps, c->glm5_sinkhorn_iters, g5p.cur, g5p.pc));
@@ -4802,9 +4973,30 @@ static float *glm5_gpu_prefill(model_t *m, const int *tokens, int N, int start) 
         }
         G5D(picolm_gpu_glm5_hc_post(dev, S, D, N, g5p.a, g5p.hx[xi], g5p.pc, g5p.hx[xi ^ 1]));
         xi ^= 1;
+        if (streamed) {
+            /* the layer's weights were views into the stash: free only the structs */
+            for (int v = 0; v < g5s_nviews; v++) picolm_gpu_stash_view_free(g5s_views[v]);
+            g5s_nviews = 0;
+        }
     }
     G5D(picolm_gpu_glm5_head_in(dev, S, D, g5p.hx[xi] + (size_t)(N - 1) * SD, g5d.out_norm, eps, g5d.cur));
-    G5D(picolm_gpu_matmul_dev(g5d.head, g5d.logits, g5d.cur, 1, dev, 0, 0));
+    {
+        /* -ngl: a non-resident output projection is streamed through the stash
+         * as well (g5d.head is NULL then); resident: the g5d.head handle. */
+        picolm_gpu_tensor_t *head = g5d.head;
+        int okh = 1;
+        if (!head) {
+            g5s_nviews = 0;
+            picolm_gpu_stash_begin(g5s_base, g5s_cap, glm5_gpu_dev);
+            g5s_on = 1;
+            head = g5d_w(w->output, w->type_output, D, c->vocab_size, &okh);
+            g5s_on = 0;
+            picolm_gpu_stash_end();
+            if (!okh || picolm_gpu_stash_overflowed()) { fail_line = __LINE__; goto fail; }
+        }
+        G5D(picolm_gpu_matmul_dev(head, g5d.logits, g5d.cur, 1, dev, 0, 0));
+        if (head != g5d.head) { picolm_gpu_stash_view_free(head); g5s_nviews = 0; }
+    }
     G5D(picolm_gpu_glm5_d2h(dev, s->logits, g5d.logits, (size_t)c->vocab_size * sizeof(float)));
     g5d.host_stale = 1;
     if (prof)
@@ -7089,8 +7281,34 @@ int glm5_gpu_allow_weights(model_t *m, int device) {
     glm5_gpu_dev = device;
     model_weights_t *w = &m->weights;
     int n = 0;
+    const int n_trunk = c->n_layer_kv_from_start > 0 && c->n_layer_kv_from_start <= c->n_layers
+                      ? c->n_layer_kv_from_start : c->n_layers;
+    if (!g5d_ngl_init) { g5d_ngl_init = 1; g5d.n_resident = -1; }
+    /* -ngl: how many layers keep their weights resident in VRAM. Precedence
+     * -ngl CLI > PICOLM_NGL > all. 0 = no resident weights: the prefill streams
+     * each layer through one reusable device buffer (prefill-only weight
+     * streaming) and the decode runs on the CPU; N = layers [0, N) resident
+     * (prefill and, when N == n_trunk, the decode), [N, n_trunk) streamed. */
+    {
+        int ngl = model_cli_ngl();
+        if (ngl == -9999) { const char *ne = getenv("PICOLM_NGL"); ngl = ne ? atoi(ne) : -1; }
+        if (ngl < 0 || ngl > n_trunk) ngl = n_trunk;
+        g5d.n_resident = ngl;
+        if (getenv("PICOLM_GLM5_NGL_DBG"))
+            fprintf(stderr, "DBG ngl=%d n_resident=%d n_trunk=%d n_layers=%d kv_from_start=%d\n",
+                    ngl, g5d.n_resident, n_trunk, c->n_layers, c->n_layer_kv_from_start);
+        if (ngl == 0)
+            fprintf(stderr, "INFO: GLM-5 -ngl 0: no resident weights, layers 0-%d, the head and the experts streamed at prefill; decode on the CPU\n",
+                    n_trunk - 1);
+        else if (ngl < n_trunk)
+            fprintf(stderr, "INFO: GLM-5 -ngl %d: layers 0-%d weights resident on GPU, %d-%d streamed at prefill; decode on the CPU\n",
+                    ngl, ngl - 1, ngl, n_trunk - 1);
+    }
 #define ALLOW(p) do { if (p) { tensor_gpu_allow((p), device); n++; } } while (0)
-    for (int l = 0; l < c->n_layers; l++) {
+    const int n_allow = g5d.n_resident >= n_trunk ? c->n_layers : g5d.n_resident;
+    for (int l = 0; l < n_allow; l++) {
+        /* -ngl: only the resident layers are allowed into the matmul_batch
+         * registry (streamed layers are uploaded per prefill chunk instead) */
         const layer_weights_t *lw = &w->layers[l];
         ALLOW(lw->attn_q); ALLOW(lw->attn_k); ALLOW(lw->attn_v); ALLOW(lw->attn_output);
         ALLOW(lw->ffn_gate); ALLOW(lw->ffn_up); ALLOW(lw->ffn_down);
@@ -7105,7 +7323,7 @@ int glm5_gpu_allow_weights(model_t *m, int device) {
         ALLOW(gw->mla_q_a); ALLOW(gw->mla_q_b); ALLOW(gw->mla_kv_a_mqa); ALLOW(gw->mla_o);
         ALLOW(gw->idx_proj); ALLOW(gw->idx_attn_k); ALLOW(gw->idx_q_b); ALLOW(gw->idx_gate);
     }
-    ALLOW(w->output);
+    if (g5d.n_resident >= n_trunk) ALLOW(w->output);
 #undef ALLOW
     /* Pin the model mapping, so the prefill's expert streaming DMAs straight
      * from it at full PCIe speed (pageable mmap'd memory gave ~5 GB/s).

@@ -445,6 +445,13 @@ void model_set_ngl(int ngl) {
     g_cli_ngl = ngl;
 }
 
+/* -ngl as given on the CLI (-9999 = not set), for the GLM-5 GPU hybrid which
+ * resolves its own layer residency: 0 = stream every layer's weights at
+ * prefill, N = layers [0, N) resident, < 0 = all resident. */
+int model_cli_ngl(void) {
+    return g_cli_ngl;
+}
+
 /* Apply CLI overrides on top of whatever parse_gguf() (or the safetensors
  * config loader) already populated. Must run before init_rope_tables().
  * Not static: also called from safetensors.c's model_load_safetensors(). */

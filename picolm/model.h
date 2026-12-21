@@ -1303,6 +1303,8 @@ extern void apply_rope_cli_overrides(model_config_t *cfg);
  * 0 or negative = all layers on GPU (same as PICOLM_NGL unset).
  * Positive value = upload that many layers to GPU, rest on CPU. */
 void model_set_ngl(int ngl);
+/* The -ngl value model_set_ngl() was given, or -9999 when unset. */
+int model_cli_ngl(void);
 
 /* Load a GGUF model file. Returns 0 on success. */
 int model_scan_neg128(const char *path);

@@ -48,6 +48,19 @@ int picolm_gpu_tensor_upload(void **tensor,
                               const void *weights,
                               gguf_type_t qtype, int I, int O, int device);
 
+/* Layer weight stash (GLM-5 -ngl streaming): while a stash is bound,
+ * picolm_gpu_tensor_upload() carves its device memory out of the given buffer
+ * instead of gpuMalloc()ing each tensor. The returned tensors are views into
+ * the stash (tracked = 0) and must be released with picolm_gpu_stash_view_free()
+ * (only the struct is freed; picolm_gpu_tensor_free() would gpuFree() the stash
+ * pointer). Carve out is sequential with 256-byte alignment; overflow is
+ * reported by picolm_gpu_stash_overflowed(). */
+void   picolm_gpu_stash_begin(void *base, size_t bytes, int device);
+void   picolm_gpu_stash_end(void);
+size_t picolm_gpu_stash_used(void);
+int    picolm_gpu_stash_overflowed(void);
+void   picolm_gpu_stash_view_free(picolm_gpu_tensor_t *t);
+
 /* Matrix multiply on GPU: y[S*O] = x[S*I] @ W[O,I]^T
  * Weights are already resident on device via tensor_upload.
  * Activations x are transferred H2D, result y D2H.
