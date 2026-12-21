@@ -169,6 +169,18 @@ static void pp_report(int n_tokens, int n_layers) {
 static int g_ubatch_default = PICOLM_PREFILL_UBATCH_DEFAULT;
 void picolm_prefill_ubatch_set_default(int n) { if (n > 0) g_ubatch_default = n; }
 
+int glm5_prefill_max_tokens(void) {
+    static int cached = 0;
+    if (cached > 0) return cached;
+    const char *ev = getenv("PICOLM_GLM5_UBATCH");
+    int n = ev ? atoi(ev) : 0;
+    if (n <= 0) n = 512;
+    if (n < 16) n = 16;
+    if (n > 8192) n = 8192;
+    cached = n;
+    return cached;
+}
+
 int picolm_prefill_ubatch(void) {
     static int cached = 0;
     if (cached > 0) return cached;

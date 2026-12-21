@@ -620,6 +620,8 @@ static int gguf_block_size(gguf_type_t qtype) {
     case 41: return 18;   /* Q1_0: 18 bytes per 128 values */
     case 42: return 34;   /* Q2_0: 34 bytes per 128 values */
     case 133: return 26;  /* Q6_0: 26 bytes per 32 values (F16 d + 8 qh + 16 qs) */
+    case 6:  return 22;   /* Q5_0: 22 bytes per 32 values (F16 d + 4 qh + 16 qs) */
+    case 7:  return 24;   /* Q5_1: 24 bytes per 32 values (F16 d, m + 4 qh + 16 qs) */
     /* Q8_0_R8 is 8 rows interleaved into 272 bytes, i.e. 34 bytes per row per
      * 32 values -- the same per-row density as Q8_0. It has no native GPU
      * kernel; picolm_gpu_tensor_upload repacks it to Q8_0 on the way in (see
@@ -2588,6 +2590,7 @@ static int matmul_dev_prof_slot(const picolm_gpu_tensor_t *t, int S) {
     case GGUF_TYPE_Q6_K: return picolm_gpu_prof_slot("pf_matmul_q6_K");
     case GGUF_TYPE_Q5_K: return picolm_gpu_prof_slot("pf_matmul_q5_K");
     case GGUF_TYPE_Q4_K: return picolm_gpu_prof_slot("pf_matmul_q4_K");
+    case GGUF_TYPE_IQ6_K: return picolm_gpu_prof_slot("pf_matmul_iq6_K");
     case GGUF_TYPE_Q4_0: return picolm_gpu_prof_slot("pf_matmul_q4_0");
     case PICOLM_ACT_Q8_K: return picolm_gpu_prof_slot("pf_matmul_q8_K");
     case GGUF_TYPE_F16:  return picolm_gpu_prof_slot("pf_matmul_f16");
@@ -3464,7 +3467,7 @@ extern "C" int picolm_gpu_pin_host(const void *p, size_t n) {
  * and then both prefill and decode must be able to run it. */
 static int moe_plain_type(int qt) {
     return qt == 0 || qt == 1 || qt == 2 || qt == 8 || qt == 10 || qt == 11 ||
-           qt == 12 || qt == 13 || qt == 14;
+           qt == 12 || qt == 13 || qt == 14 || qt == 141;   /* 141: IQ6_K (GLM-5.3-Flash IQ6_K experts) */
 }
 /* Expert types only the fp16 path of moe_expert_loop runs (Volta tensor cores):
  * IQ2_XXS / IQ2_XS / IQ3_XXS / IQ4_NL / IQ2_S. */
@@ -4154,4 +4157,172 @@ picolm_gpu_moe_part_dev(int device, int n, const void *const *gate_h, const void
         return 0;
     picolm_moe_combine_kernel<<<(unsigned)((D + 255) / 256), 256, 0, ctx->stream>>>(out_dev, dn, wd, one, n, D, 0);
     return gpu_ok(gpuGetLastError(), "moe part (dev)");
+}
+
+/* ================================================================
+ * GLM-5 routed experts of a prefill chunk on the GPU
+ * ================================================================
+ *
+ * glm5_moe_ffn_batch_ep() routes and gathers the chunk's (token, slot) rows
+ * sorted by expert: expert e owns rows [cursor[e], cursor[e] + count[e]) of
+ * xg. This uploads the layer's three expert tensors (weights stay in host RAM
+ * between chunks: it streams them, about 4 GB per layer at GLM-5.3-Flash Q4)
+ * and the rows, runs gate/up, the clamped SwiGLU and down per expert on views
+ * into the uploaded tensors, and returns the down rows in the same order, so
+ * the CPU reduce and shared expert run unchanged. Only types whose GPU layout
+ * is a plain copy of the GGUF one; returns 0 (CPU path) otherwise. */
+extern "C" int
+picolm_gpu_moe_experts(int device, int NE, const int *count, const int *cursor, int pairs,
+                       int D, int FF, const float *xg,
+                       const void *gate_w, const void *up_w, const void *down_w,
+                       int qt_gate, int qt_up, int qt_down,
+                       size_t gate_stride, size_t down_stride, float clamp_v, float *dwn) {
+    if (NE < 1 || pairs < 1 || D < 1 || FF < 1) return 0;
+    if (!moe_plain_type(qt_gate) || !moe_plain_type(qt_up) || !moe_plain_type(qt_down)) return 0;
+    if (!gguf_block_size((gguf_type_t)qt_gate) && qt_gate > 1) return 0;
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    const size_t wbytes = (size_t)NE * (2 * gate_stride + down_stride);
+    const size_t abytes = ((size_t)pairs * (2 * (size_t)D + 2 * (size_t)FF)) * sizeof(float);
+    static uint8_t *wbuf[PICOLM_GPU_MAX_DEVICES]; static size_t wcap[PICOLM_GPU_MAX_DEVICES];
+    static float *abuf[PICOLM_GPU_MAX_DEVICES]; static size_t acap[PICOLM_GPU_MAX_DEVICES];
+    const int di = device < PICOLM_GPU_MAX_DEVICES ? device : 0;
+    if (wcap[di] < wbytes) {
+        if (wbuf[di]) gpuFree(wbuf[di]);
+        wbuf[di] = NULL; wcap[di] = 0;
+        if (!gpu_ok(gpuMalloc((void **)&wbuf[di], wbytes), "moe experts weight buffer")) return 0;
+        wcap[di] = wbytes;
+    }
+    if (acap[di] < abytes) {
+        if (abuf[di]) gpuFree(abuf[di]);
+        abuf[di] = NULL; acap[di] = 0;
+        if (!gpu_ok(gpuMalloc((void **)&abuf[di], abytes), "moe experts act buffer")) return 0;
+        acap[di] = abytes;
+    }
+    uint8_t *dg = wbuf[di], *du = dg + (size_t)NE * gate_stride, *dd = du + (size_t)NE * gate_stride;
+    float *dxg = abuf[di], *dgu = dxg + (size_t)pairs * D, *dgu2 = dgu + (size_t)pairs * FF,
+          *ddwn = dgu2 + (size_t)pairs * FF;
+    /* Weights go up on a second stream, one expert at a time, so expert e's
+     * GEMMs run while e+1 is in flight, and only experts this chunk routes to.
+     * At full PCIe speed when the model mapping is pinned (picolm_gpu_pin_host),
+     * ~5 GB/s from pageable mmap'd memory otherwise. */
+    static gpuStream_t cs[PICOLM_GPU_MAX_DEVICES];
+    static gpuEvent_t cev[PICOLM_GPU_MAX_DEVICES];
+    if (!cs[di] && (!gpu_ok(gpuStreamCreateWithFlags(&cs[di], gpuStreamNonBlocking), "moe copy stream") ||
+                    !gpu_ok(gpuEventCreateWithFlags(&cev[di], gpuEventDisableTiming), "moe copy event"))) {
+        cs[di] = 0; return 0;
+    }
+    if (!gpu_ok(gpuMemcpyAsync(dxg, xg, (size_t)pairs * D * sizeof(float), gpuMemcpyHostToDevice, ctx->stream), "moe H2D x"))
+        return 0;
+    picolm_gpu_tensor_t tg, tu, td;
+    memset(&tg, 0, sizeof tg); tg.qtype = (gguf_type_t)qt_gate; tg.I = D; tg.O = FF; tg.device = device;
+    tg.row_bytes = gate_stride / FF; tg.block_size = gguf_block_size((gguf_type_t)qt_gate);
+    tu = tg; tu.qtype = (gguf_type_t)qt_up; tu.block_size = gguf_block_size((gguf_type_t)qt_up);
+    memset(&td, 0, sizeof td); td.qtype = (gguf_type_t)qt_down; td.I = FF; td.O = D; td.device = device;
+    td.row_bytes = down_stride / D; td.block_size = gguf_block_size((gguf_type_t)qt_down);
+    for (int e = 0; e < NE; e++) {
+        if (!count[e]) continue;
+        const size_t pos = (size_t)cursor[e], n = (size_t)count[e];
+        if (!gpu_ok(gpuMemcpyAsync(dg + e * gate_stride, (const uint8_t *)gate_w + e * gate_stride, gate_stride,
+                                   gpuMemcpyHostToDevice, cs[di]), "moe H2D gate") ||
+            !gpu_ok(gpuMemcpyAsync(du + e * gate_stride, (const uint8_t *)up_w + e * gate_stride, gate_stride,
+                                   gpuMemcpyHostToDevice, cs[di]), "moe H2D up") ||
+            !gpu_ok(gpuMemcpyAsync(dd + e * down_stride, (const uint8_t *)down_w + e * down_stride, down_stride,
+                                   gpuMemcpyHostToDevice, cs[di]), "moe H2D down") ||
+            !gpu_ok(gpuEventRecord(cev[di], cs[di]), "moe copy record") ||
+            !gpu_ok(gpuStreamWaitEvent(ctx->stream, cev[di], 0), "moe copy wait"))
+            return 0;
+        tg.weights = dg + (size_t)e * gate_stride;
+        tu.weights = du + (size_t)e * gate_stride;
+        td.weights = dd + (size_t)e * down_stride;
+        if (!picolm_gpu_matmul_dev(&tg, dgu + pos * FF, dxg + pos * D, (int)n, device, 0, 0) ||
+            !picolm_gpu_matmul_dev(&tu, dgu2 + pos * FF, dxg + pos * D, (int)n, device, 0, 0)) return 0;
+        const size_t m = n * FF;
+        unsigned nb = (unsigned)((m + 255) / 256); if (nb > 4096) nb = 4096;
+        picolm_glm5_swiglu_kernel<<<nb, 256, 0, ctx->stream>>>(dgu + pos * FF, dgu2 + pos * FF, m, clamp_v);
+        if (!gpu_ok(gpuGetLastError(), "moe swiglu")) return 0;
+        if (!picolm_gpu_matmul_dev(&td, ddwn + pos * D, dgu + pos * FF, (int)n, device, 0, 0)) return 0;
+    }
+    if (!gpu_ok(gpuStreamSynchronize(ctx->stream), "moe sync")) return 0;
+    return gpu_ok(gpuMemcpy(dwn, ddwn, (size_t)pairs * D * sizeof(float), gpuMemcpyDeviceToHost), "moe D2H");
+}
+
+/* G independent decode products back to back: t holds G*Og rows of I (a 3-D
+ * per-head weight such as GLM-5's attn_k_b uploaded whole), group g multiplies
+ * rows [g*Og, (g+1)*Og) by x[g*I..] into y[g*Og..]. Q8_0 is one quantise and
+ * one grouped GEMV launch; other plain-layout types run per group on views.
+ * Device pointers, no sync. 0 if the type is not a plain copy. */
+/* S tokens of the same: token rows of x every x_stride floats (group g at
+ * g*I within the row), of y every y_stride (group g at g*Og). */
+extern "C" int
+picolm_gpu_matmul_dev_grouped_s(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev, int G, int S,
+                                int x_stride, int y_stride, int device) {
+    if (!t || G < 1 || S < 1 || t->O % G || !moe_plain_type((int)t->qtype)) return 0;
+    const int I = t->I, Og = t->O / G;
+    picolm_gpu_tensor_t v = *t;
+    v.O = Og;
+    for (int g = 0; g < G; g++) {
+        v.weights = (uint8_t *)t->weights + (size_t)g * Og * t->row_bytes;
+        if (!picolm_gpu_matmul_dev(&v, y_dev + (size_t)g * Og, x_dev + (size_t)g * I, S, device,
+                                   y_stride, x_stride)) return 0;
+    }
+    return 1;
+}
+
+extern "C" int
+picolm_gpu_matmul_dev_grouped(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev, int G, int device) {
+    if (!t || G < 1 || t->O % G || !moe_plain_type((int)t->qtype)) return 0;
+    const int I = t->I, Og = t->O / G;
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    if (t->qtype == GGUF_TYPE_Q8_0 && I % 32 == 0 && !picolm_gpu_force_f32() && !picolm_gpu_no_gemv()) {
+        const int nb = G * I / 32;
+        if (!reserve_i8(&ctx->q8_xq, &ctx->q8_xq_cap, (size_t)G * I) ||
+            !reserve(&ctx->q8_xd, &ctx->q8_xd_cap, (size_t)nb * sizeof(float))) return 0;
+        picolm_quantize_q8_0<<<dim3((unsigned)nb, 1), 32, 32 * sizeof(float), ctx->stream>>>(
+            ctx->q8_xq, ctx->q8_xd, x_dev, G * I, 1);
+        if (!gpu_ok(gpuGetLastError(), "grouped q8 quantize")) return 0;
+        picolm_q8_0_gemv<<<dim3((unsigned)Og, (unsigned)G), 32 * GEMV_WARPS, 0, ctx->stream>>>(
+            y_dev, ctx->q8_xq, ctx->q8_xd, t->weights, I, Og, (int)t->row_bytes, Og);
+        return gpu_ok(gpuGetLastError(), "grouped q8 gemv");
+    }
+    /* K-quants (MLA k_b/v_b in a Q4_K_M): one Q8_K quantise of all G inputs
+     * (I is a multiple of 256, so the superblocks fall per group) and one
+     * GEMV launch over all heads, instead of 2 * G launches. */
+    const int kq = t->qtype == GGUF_TYPE_Q4_K ? 4 : t->qtype == GGUF_TYPE_Q5_K ? 5 :
+                   t->qtype == GGUF_TYPE_Q6_K ? 6 : (int)t->qtype == 10 ? 2 : (int)t->qtype == 11 ? 3 : 0;
+    static int kq_off = -1;
+    if (kq_off < 0) kq_off = getenv("PICOLM_GPU_NO_KQ_GROUP") ? 1 : 0;   /* A/B: per-head loop */
+    if (kq && !kq_off && I % 256 == 0 && !picolm_gpu_no_gemv()) {
+        const int n_super = G * I / 256;
+        const size_t bsums_bytes = (size_t)n_super * 16 * sizeof(int16_t);
+        if (!reserve_i8(&ctx->q8_xq, &ctx->q8_xq_cap, (size_t)n_super * 256) ||
+            !reserve(&ctx->q8_xd, &ctx->q8_xd_cap, (size_t)n_super * sizeof(float))) return 0;
+        if (ctx->q8_k_bsums_cap < bsums_bytes) {
+            if (ctx->q8_k_bsums) gpuFree(ctx->q8_k_bsums);
+            if (!gpu_ok(gpuMalloc(&ctx->q8_k_bsums, bsums_bytes), "q8_k bsums alloc")) {
+                ctx->q8_k_bsums = NULL; ctx->q8_k_bsums_cap = 0; return 0;
+            }
+            ctx->q8_k_bsums_cap = bsums_bytes;
+        }
+        picolm_quantize_q8_K<<<dim3((unsigned)n_super, 1), 256, 0, ctx->stream>>>(
+            ctx->q8_xd, ctx->q8_xq, ctx->q8_k_bsums, x_dev, G * I, 1, 0);
+        if (!gpu_ok(gpuGetLastError(), "grouped q8_K quantize")) return 0;
+        const dim3 grid((unsigned)Og, (unsigned)G);
+        const int rb = (int)t->row_bytes;
+        int16_t *bs = (int16_t *)ctx->q8_k_bsums;
+        switch (kq) {
+        case 2: picolm_q2_K_gemv<<<grid, 32 * GEMV_WARPS, 0, ctx->stream>>>(y_dev, ctx->q8_xq, ctx->q8_xd, bs, t->weights, I, Og, rb, Og); break;
+        case 3: picolm_q3_K_gemv<<<grid, 32 * GEMV_WARPS, 0, ctx->stream>>>(y_dev, ctx->q8_xq, ctx->q8_xd, bs, t->weights, I, Og, rb, Og); break;
+        default: picolm_kquant_gemv_w_launch_g(kq, ctx->stream, y_dev, ctx->q8_xq, ctx->q8_xd, t->weights, I, Og, rb, G); break;
+        }
+        return gpu_ok(gpuGetLastError(), "grouped K-quant gemv");
+    }
+    picolm_gpu_tensor_t v = *t;
+    v.O = Og;
+    for (int g = 0; g < G; g++) {
+        v.weights = (uint8_t *)t->weights + (size_t)g * Og * t->row_bytes;
+        if (!picolm_gpu_matmul_dev(&v, y_dev + (size_t)g * Og, x_dev + (size_t)g * I, 1, device, 0, 0)) return 0;
+    }
+    return 1;
 }

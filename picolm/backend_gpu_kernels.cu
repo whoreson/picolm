@@ -44,6 +44,8 @@ picolm_quant_matmul(float *y, const float *x, const void *weights,
         case 42:             bytes_per_block = 34; break;      /* Q2_0 */
         case GGUF_TYPE_IQ4_NL: bytes_per_block = GPU_BLOCK_Q4_0_SIZE; break;  /* IQ4_NL: 18 */
         case 133:              bytes_per_block = 26; break;                      /* Q6_0: 26 */
+        case 6:                bytes_per_block = 22; break;                      /* Q5_0: 22 */
+        case 7:                bytes_per_block = 24; break;                      /* Q5_1: 24 */
         default: bytes_per_block = 18; break;
     }
     int o = gpuBlockIdx_x;
@@ -420,6 +422,18 @@ picolm_quant_matmul(float *y, const float *x, const void *weights,
                     int i = bi * 128 + j;
                     sum += x[rs*s+i] * dequant_q2_0(blk, j);
                 }
+            }
+        }
+        break;
+
+    case 6: /* GGUF_TYPE_Q5_0 (llama-quantize's fallback for rows not a multiple of 256) */
+    case 7: /* GGUF_TYPE_Q5_1 */
+        {
+            int n_blocks = I / 32;
+            for (int bi = gpuThreadIdx_x; bi < n_blocks; bi += gpuBlockDim_x) {
+                const void *blk = wrow + (size_t)bi * bytes_per_block;
+                for (int j = 0; j < 32; j++)
+                    sum += x[rs*s + bi * 32 + j] * (qtype == 6 ? dequant_q5_0(blk, j) : dequant_q5_1(blk, j));
             }
         }
         break;
@@ -989,9 +1003,16 @@ picolm_q8_0_gemv(float *y,
                  const int8_t *xq, const float *xd,
                  const void *weights,
                  int I, int O, int row_bytes, int y_stride) {
-    (void)y_stride;
     const int o = (int)gpuBlockIdx_x;
     if (o >= O) return;
+    /* gridDim.y > 1: independent products laid out back to back (a 3-D
+     * per-head weight), blockIdx.y picks the weights, input and output. */
+    {
+        const int g = (int)gpuBlockIdx_y;
+        const int ys = y_stride > 0 ? y_stride : O;
+        weights = (const uint8_t *)weights + (size_t)g * O * row_bytes;
+        xq += (size_t)g * I; xd += (size_t)g * (I / 32); y += (size_t)g * ys;
+    }
     q8_0_gemv_row(y + o, xq, xd, (const uint8_t *)weights + (size_t)o * row_bytes, I);
 }
 
@@ -1076,6 +1097,16 @@ __device__ static inline float gemvw_warp_sum(float v) {
     weights = wtab[g_]; \
     if (!x_shared) { xq += (size_t)g_ * I; xd += (size_t)g_ * (I / 256); } \
     y += (size_t)g_ * O; } while (0)
+/* gridDim.y > 1, non-MoE: independent K-quant GEMVs laid out back to back (a 3-D
+ * per-head weight, picolm_gpu_matmul_dev_grouped): blockIdx.y picks the
+ * group's O rows, its I-long slice of the Q8_K input and its O outputs.
+ * KQW_ for the warp-per-row kernels, which take no bsums. */
+#define KQW_GROUP_OFFSETS() do { const int g_ = (int)gpuBlockIdx_y; \
+    weights = (const uint8_t *)weights + (size_t)g_ * O * row_bytes; \
+    xq += (size_t)g_ * I; xd += (size_t)g_ * (I / 256); \
+    y += (size_t)g_ * O; } while (0)
+#define KQ_GROUP_OFFSETS() do { KQW_GROUP_OFFSETS(); \
+    xbsums += (size_t)gpuBlockIdx_y * (I / 256) * 16; } while (0)
 
 template <int wpr, bool MOE>
 __device__ static inline void
@@ -1085,7 +1116,7 @@ gemvw_q6_row(float *y, const int8_t *xq, const float *xd, const void *weights, i
     const int o = (int)gpuBlockIdx_x * (GEMVW_ROWS / wpr) + warp / wpr, ws = warp % wpr;
     __shared__ float part[GEMVW_ROWS];
     if (wpr == 1 && o >= O) return;
-    if (MOE) KQW_MOE_OFFSETS();
+    if (MOE) KQW_MOE_OFFSETS(); else KQW_GROUP_OFFSETS();
     const int n_super = I / 256;
     const uint8_t *wrow = (const uint8_t *)weights + (size_t)(o < O ? o : O - 1) * row_bytes;
     const int half = lane >> 4, u = lane & 15, n = u >> 3, h = (u >> 2) & 1, l = 8 * (u & 3);
@@ -1163,7 +1194,7 @@ gemvw_q45_row(float *y, const int8_t *xq, const float *xd, const void *weights,
     const int o = (int)gpuBlockIdx_x * (GEMVW_ROWS / wpr) + warp / wpr, ws = warp % wpr;
     __shared__ float part[GEMVW_ROWS];
     if (wpr == 1 && o >= O) return;
-    if (MOE) KQW_MOE_OFFSETS();
+    if (MOE) KQW_MOE_OFFSETS(); else KQW_GROUP_OFFSETS();
     const int n_super = I / 256;
     const int bsz = Q5 ? GPU_BLOCK_Q5_K_SIZE : GPU_BLOCK_Q4_K_SIZE;
     const uint8_t *wrow = (const uint8_t *)weights + (size_t)(o < O ? o : O - 1) * row_bytes;
@@ -1228,11 +1259,12 @@ picolm_q5_K_gemv_w(float *y, const int8_t *xq, const float *xd, const int16_t *x
 
 /* wpr from the shape (V100 sweep): 1 warp per row unless the matrix has few
  * rows or long ones (Q4_K/Q5_K: 2); Q6_K was fastest at 4 (2 for few rows). */
-int picolm_kquant_gemv_w_launch(int which, gpuStream_t stream, float *y,
-                                const int8_t *xq, const float *xd, const void *weights,
-                                int I, int O, int row_bytes) {
+/* G > 1: G independent products back to back (KQW_GROUP_OFFSETS), one launch. */
+int picolm_kquant_gemv_w_launch_g(int which, gpuStream_t stream, float *y,
+                                  const int8_t *xq, const float *xd, const void *weights,
+                                  int I, int O, int row_bytes, int G) {
     int wpr = which == 6 ? (O <= 2048 ? 2 : 4) : (I >= 8192 || O <= 2048 ? 2 : 1);
-    dim3 grid((unsigned)((O + GEMVW_ROWS / wpr - 1) / (GEMVW_ROWS / wpr)));
+    dim3 grid((unsigned)((O + GEMVW_ROWS / wpr - 1) / (GEMVW_ROWS / wpr)), (unsigned)G);
 #define GEMVW_GO(K) \
     (wpr == 1 ? K<1><<<grid, 32 * GEMVW_ROWS, 0, stream>>>(y, xq, xd, NULL, weights, I, O, row_bytes, O) : \
      wpr == 2 ? K<2><<<grid, 32 * GEMVW_ROWS, 0, stream>>>(y, xq, xd, NULL, weights, I, O, row_bytes, O) : \
@@ -1243,6 +1275,12 @@ int picolm_kquant_gemv_w_launch(int which, gpuStream_t stream, float *y,
     else return 0;
 #undef GEMVW_GO
     return 1;
+}
+
+int picolm_kquant_gemv_w_launch(int which, gpuStream_t stream, float *y,
+                                const int8_t *xq, const float *xd, const void *weights,
+                                int I, int O, int row_bytes) {
+    return picolm_kquant_gemv_w_launch_g(which, stream, y, xq, xd, weights, I, O, row_bytes, 1);
 }
 
 /* Q3_K: 256 weights in 110 bytes -- hmask[32] qs[64] scales[12] d(2).
@@ -1288,7 +1326,7 @@ picolm_q3_K_gemv_row(float *y, const int8_t *xq, const float *xd, const void *we
     const int tid  = warp * 32 + lane;
     const int o    = (int)gpuBlockIdx_x;
     if (o >= O) return;
-    if (MOE) KQW_MOE_OFFSETS();
+    if (MOE) KQW_MOE_OFFSETS(); else KQW_GROUP_OFFSETS();
 
     const int n_super = I / 256;
     const uint8_t *wrow = (const uint8_t *)weights + (size_t)o * row_bytes;
@@ -1397,7 +1435,7 @@ picolm_q2_K_gemv_row(float *y, const int8_t *xq, const float *xd, int16_t *xbsum
             xbsums += (size_t)g_ * (I / 256) * 16;
         }
         y += (size_t)g_ * O;
-    }
+    } else KQ_GROUP_OFFSETS();
 
     const int n_super = I / 256;
     const uint8_t *wrow = (const uint8_t *)weights + (size_t)o * row_bytes;
@@ -1656,7 +1694,7 @@ picolm_iq6_K_gemv_row(float *y,
     const int tid  = warp * 32 + lane;
     const int o    = (int)gpuBlockIdx_x;
     if (o >= O) return;
-    if (MOE) KQW_MOE_OFFSETS();
+    if (MOE) KQW_MOE_OFFSETS(); else KQW_GROUP_OFFSETS();
 
     const int n_super = I / 256;
     const uint8_t *wrow = (const uint8_t *)weights + (size_t)o * row_bytes;
@@ -2074,7 +2112,7 @@ picolm_iq_gemv(float *y, const int8_t *xq, const float *xd, const int16_t *xbsum
     const int tid  = warp * 32 + lane;
     const int o    = (int)gpuBlockIdx_x;
     if (o >= O) return;
-    if (MOE) KQW_MOE_OFFSETS();
+    if (MOE) KQW_MOE_OFFSETS(); else KQW_GROUP_OFFSETS();
 
     const int n_super = I / 256;
     /* Block size is a per-type constant; the compiler folds the switch away

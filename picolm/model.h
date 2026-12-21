@@ -702,7 +702,12 @@ typedef struct {
 #define GLM5_FAST_F16 1
 #endif
 
-#define GLM5_PREFILL_MAX_TOKENS 512
+/* Tokens per batched GLM-5 prefill chunk: PICOLM_GLM5_UBATCH (16..8192),
+ * default 512. Larger chunks pay off with the PICOLM_GPU hybrid, whose
+ * expert streaming costs a fixed upload per chunk; the scratch arena grows
+ * with it (roughly linearly, ~1 GB per 2K tokens at GLM-5.3 width). Read once. */
+int glm5_prefill_max_tokens(void);
+#define GLM5_PREFILL_MAX_TOKENS glm5_prefill_max_tokens()
 
 /* Tokens per batched-prefill compute chunk ("ubatch" in llama.cpp terms).
  *
@@ -1500,6 +1505,10 @@ void picolm_gpu_kv_cache_clear(int device);
  * conv/recurrent states. Returns 0 for non-GLM5 models. */
 /* KDA-only recurrent state (no MLA latents) -- what the generic checkpoint
  * layer uses; see model_recurrent_state_size() above for why. */
+/* GPU decode state hand-over (no-op without it): call before the host reads
+ * the GLM-5 state (write = 0) or after it rewrote it (write = 1; kv_from = the
+ * first latent cache row that changed, or a large value). */
+void model_glm5_gpu_state_sync(model_t *m, int write, int kv_from);
 size_t model_glm5_kda_state_size(const model_t *m);
 size_t model_glm5_kda_state_save(const model_t *m, uint8_t *buf, size_t buf_size);
 size_t model_glm5_kda_state_restore(model_t *m, const uint8_t *buf, size_t buf_size);

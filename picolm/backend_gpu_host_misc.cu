@@ -3313,3 +3313,733 @@ extern "C" void picolm_gpu_prof_report(void) {
                 g_prof[k].calls ? g_prof[k].total_ms / g_prof[k].calls : 0.0);
     }
 }
+
+/* ================================================================
+ * GLM-5 KDA tail (prefill): conv1d + SiLU, L2 norm, gated delta-rule
+ * recurrence, RMSNorm and sigmoid gate, for n_tokens in order.
+ * ================================================================
+ *
+ * GPU port of glm5_kda_head_task() (model_glm5.c), the sequential part of a
+ * KDA layer's prefill after its batched projections. One block per head, one
+ * thread per state row / channel (KD = 128); the head's KD x KD state
+ * (column-major, Sh[col*KD + row], as on the CPU) lives in shared memory for
+ * the whole chunk. Inputs and outputs are host arrays: the state is read and
+ * written back so the CPU decode continues from it. Not bit-identical to the
+ * CPU (summation order, FMA); within ~1e-5, make test-glm5-kda-gpu. */
+#define G5K_KD 128
+
+__device__ static inline float g5k_block_sum(float v, float *red) {
+    for (int o = 16; o > 0; o >>= 1) v += gpuShflXorSync(0xFFFFFFFFu, v, o);
+    const int lane = gpuThreadIdx_x & 31, w = gpuThreadIdx_x >> 5;
+    __syncthreads();
+    if (lane == 0) red[w] = v;
+    __syncthreads();
+    float t = 0.0f;
+    for (int i = 0; i < G5K_KD / 32; i++) t += red[i];
+    return t;
+}
+
+__global__ void __launch_bounds__(G5K_KD)
+picolm_glm5_kda_tail_kernel(const float *q, const float *k, const float *v,
+                            const float *z, const float *raw, const float *beta_raw,
+                            const float *wq, const float *wk, const float *wv,
+                            const float *dt_bias, const float *a, const float *norm_w,
+                            float *conv_state, float *state, float *out,
+                            int N, int H, int CK, float lower_bound, float eps) {
+    extern __shared__ float g5k_sh[];
+    float *S = g5k_sh;                       /* [KD*KD] */
+    float *kd = S + G5K_KD * G5K_KD, *qd = kd + G5K_KD, *kk = qd + G5K_KD, *dd = kk + G5K_KD;
+    float *red = dd + G5K_KD;                /* [KD/32] */
+    const int h = gpuBlockIdx_x, i = gpuThreadIdx_x, KD = G5K_KD, DI = H * KD, CD = 3 * DI;
+    const int ch = h * KD + i;
+    float *Sh = state + (size_t)h * KD * KD;
+    for (int c = 0; c < KD; c++) S[c * KD + i] = Sh[c * KD + i];
+    float cs[3][3];                          /* conv state, CK <= 4 */
+    for (int p = 0; p < 3; p++)
+        for (int t = 0; t < CK - 1; t++) cs[p][t] = conv_state[(size_t)t * CD + p * DI + ch];
+    const float scale = 1.0f / sqrtf((float)KD), a_h = a[h], dtb = dt_bias[ch], nw = norm_w[i];
+    const float *w3[3] = { wq, wk, wv };
+    for (int t = 0; t < N; t++) {
+        const size_t o = (size_t)t * DI + ch;
+        const float beta = 1.0f / (1.0f + expf(-beta_raw[(size_t)t * H + h]));
+        const float g = lower_bound * (1.0f / (1.0f + expf(a_h * (raw[o] + dtb))));
+        float xv[3] = { q[o], k[o], v[o] }, co[3];
+        for (int p = 0; p < 3; p++) {
+            float acc = 0.0f;
+            for (int tt = 0; tt < CK - 1; tt++) acc += cs[p][tt] * w3[p][tt + ch * CK];
+            acc += xv[p] * w3[p][(CK - 1) + ch * CK];
+            co[p] = acc / (1.0f + expf(-acc));
+            for (int tt = 0; tt < CK - 2; tt++) cs[p][tt] = cs[p][tt + 1];
+            cs[p][CK - 2] = xv[p];
+        }
+        const float sq = g5k_block_sum(co[0] * co[0], red);
+        const float sk = g5k_block_sum(co[1] * co[1], red);
+        const float qi = co[0] * (1.0f / fmaxf(sqrtf(sq), 1e-5f));
+        const float ki = co[1] * (1.0f / fmaxf(sqrtf(sk), 1e-5f));
+        const float vi = co[2];
+        const float attn = g5k_block_sum(ki * qi, red) * scale;
+        const float dec = expf(fminf(g, 50.0f));
+        kd[i] = ki * dec; qd[i] = qi * dec; kk[i] = ki; dd[i] = dec;
+        __syncthreads();
+        float vp = 0.0f, ov = 0.0f;
+        for (int c = 0; c < KD; c++) {
+            const float st = S[c * KD + i];
+            vp += st * kd[c];
+            ov += st * qd[c];
+        }
+        const float vn = beta * (vi - vp);
+        ov = ov * scale + vn * attn;
+        for (int c = 0; c < KD; c++) {
+            const float st = dd[c] * S[c * KD + i] + vn * kk[c];
+            S[c * KD + i] = fminf(fmaxf(st, -1e6f), 1e6f);
+        }
+        const float ss = g5k_block_sum(ov * ov, red);
+        const float inv = 1.0f / sqrtf(ss / KD + eps);
+        out[o] = ov * inv * nw * (1.0f / (1.0f + expf(-z[o])));
+        __syncthreads();   /* kd/qd/kk/dd are rewritten next token */
+    }
+    for (int c = 0; c < KD; c++) Sh[c * KD + i] = S[c * KD + i];
+    for (int p = 0; p < 3; p++)
+        for (int t = 0; t < CK - 1; t++) conv_state[(size_t)t * CD + p * DI + ch] = cs[p][t];
+}
+
+/* Host wrapper: all pointers are host memory. Returns 0 (caller keeps the CPU
+ * path) if the shape is unsupported or a CUDA call fails. */
+extern "C" int
+picolm_gpu_glm5_kda_tail(int device, int N, int H, int KD, int CK,
+                         const float *q, const float *k, const float *v,
+                         const float *z, const float *raw, const float *beta_raw,
+                         const float *wq, const float *wk, const float *wv,
+                         const float *dt_bias, const float *a, const float *norm_w,
+                         float lower_bound, float eps,
+                         float *conv_state, float *state, float *out) {
+    if (KD != G5K_KD || CK < 2 || CK > 4 || N < 1 || H < 1) return 0;
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    const size_t DI = (size_t)H * KD, act = (size_t)N * DI, cw = DI * CK;
+    const size_t cst = (size_t)(CK - 1) * 3 * DI, st = (size_t)H * KD * KD;
+    const size_t total = 6 * act + (size_t)N * H + 3 * cw + DI + H + KD + cst + st;
+    static float *buf[PICOLM_GPU_MAX_DEVICES]; static size_t cap[PICOLM_GPU_MAX_DEVICES];
+    const int di = device < PICOLM_GPU_MAX_DEVICES ? device : 0;
+    if (cap[di] < total) {
+        if (buf[di]) gpuFree(buf[di]);
+        buf[di] = NULL; cap[di] = 0;
+        if (!gpu_ok(gpuMalloc((void **)&buf[di], total * sizeof(float)), "glm5 kda tail alloc")) return 0;
+        cap[di] = total;
+    }
+    float *p = buf[di];
+    float *dq = p; p += act; float *dk = p; p += act; float *dv = p; p += act;
+    float *dz = p; p += act; float *draw = p; p += act; float *dout = p; p += act;
+    float *dbeta = p; p += (size_t)N * H;
+    float *dwq = p; p += cw; float *dwk = p; p += cw; float *dwv = p; p += cw;
+    float *ddt = p; p += DI; float *da = p; p += H; float *dnw = p; p += KD;
+    float *dcs = p; p += cst; float *dst = p;
+    const struct { float *d; const float *h; size_t n; } up[] = {
+        { dq, q, act }, { dk, k, act }, { dv, v, act }, { dz, z, act }, { draw, raw, act },
+        { dbeta, beta_raw, (size_t)N * H }, { dwq, wq, cw }, { dwk, wk, cw }, { dwv, wv, cw },
+        { ddt, dt_bias, DI }, { da, a, (size_t)H }, { dnw, norm_w, (size_t)KD },
+        { dcs, conv_state, cst }, { dst, state, st } };
+    for (size_t j = 0; j < sizeof up / sizeof up[0]; j++)
+        if (!gpu_ok(gpuMemcpyAsync(up[j].d, up[j].h, up[j].n * sizeof(float), gpuMemcpyHostToDevice, ctx->stream), "glm5 kda tail H2D")) return 0;
+    const size_t smem = ((size_t)KD * KD + 4 * KD + KD / 32) * sizeof(float);
+    static int attr_set[PICOLM_GPU_MAX_DEVICES];
+    if (!attr_set[di]) {
+        if (!gpu_ok(gpuFuncSetAttribute((const void *)picolm_glm5_kda_tail_kernel,
+                    gpuFuncAttributeMaxDynamicSharedMemorySize, (int)smem), "glm5 kda tail smem")) return 0;
+        attr_set[di] = 1;
+    }
+    picolm_glm5_kda_tail_kernel<<<H, KD, smem, ctx->stream>>>(dq, dk, dv, dz, draw, dbeta, dwq, dwk, dwv,
+        ddt, da, dnw, dcs, dst, dout, N, H, CK, lower_bound, eps);
+    if (!gpu_ok(gpuGetLastError(), "glm5 kda tail kernel")) return 0;
+    if (!gpu_ok(gpuMemcpyAsync(out, dout, act * sizeof(float), gpuMemcpyDeviceToHost, ctx->stream), "glm5 kda tail D2H") ||
+        !gpu_ok(gpuMemcpyAsync(state, dst, st * sizeof(float), gpuMemcpyDeviceToHost, ctx->stream), "glm5 kda tail D2H") ||
+        !gpu_ok(gpuMemcpyAsync(conv_state, dcs, cst * sizeof(float), gpuMemcpyDeviceToHost, ctx->stream), "glm5 kda tail D2H"))
+        return 0;
+    return gpu_ok(gpuStreamSynchronize(ctx->stream), "glm5 kda tail sync");
+}
+
+/* ================================================================
+ * GLM-5 decode on the GPU (model_glm5.c: glm5_gpu_forward)
+ * ================================================================
+ *
+ * One token per call, everything on device pointers and on the device stream,
+ * no sync: the hyper-connection pre/post mixes, the MLA attention over an F16
+ * latent cache, and the small element-wise steps between the GEMVs. The
+ * projections are picolm_gpu_matmul_dev() and the KDA step is the prefill tail
+ * kernel above with N = 1. Same formulas and order as the CPU decode in
+ * model_glm5.c; not bit-identical (summation order, FMA, expf). */
+
+/* flat = x / sqrt(mean(x^2) + eps) over n values, sum of squares in double
+ * like glm5_hc_pre(). One block. */
+__global__ void __launch_bounds__(1024)
+picolm_glm5_hc_norm_kernel(const float *x, float *flat, int n, float eps) {
+    x += (size_t)gpuBlockIdx_x * n; flat += (size_t)gpuBlockIdx_x * n;   /* token */
+    __shared__ double red[1024];
+    __shared__ float inv_s;
+    double ss = 0.0;
+    for (int i = gpuThreadIdx_x; i < n; i += gpuBlockDim_x) ss += (double)x[i] * (double)x[i];
+    red[gpuThreadIdx_x] = ss;
+    __syncthreads();
+    for (int o = gpuBlockDim_x / 2; o > 0; o >>= 1) {
+        if ((int)gpuThreadIdx_x < o) red[gpuThreadIdx_x] += red[gpuThreadIdx_x + o];
+        __syncthreads();
+    }
+    if (gpuThreadIdx_x == 0) inv_s = 1.0f / (float)sqrt(red[0] / (double)n + (double)eps);
+    __syncthreads();
+    const float inv = inv_s;
+    for (int i = gpuThreadIdx_x; i < n; i += gpuBlockDim_x) flat[i] = x[i] * inv;
+}
+
+/* From the M = (2+S)*S mixes: pre (sigmoid + eps), post (2*sigmoid) and the
+ * Sinkhorn-normalised S x S comb, then cur[d] = sum_s pre[s] * x[s][d].
+ * Every block derives pre itself (S sigmoids); warp 0 of block 0 also runs
+ * the Sinkhorn with one lane per comb element (row and column sums by
+ * shuffles, in the CPU's order) and stores pc = [post S][comb S*S]. */
+#define G5_HC_SMAX 5    /* S*S <= 32 lanes */
+__global__ void picolm_glm5_hc_mix_kernel(const float *mm, const float *base, const float *scale,
+                                          const float *x, float *cur, float *pc,
+                                          int S, int D, float hc_eps, int iters) {
+    __shared__ float pre[G5_HC_SMAX];
+    const int tid = gpuThreadIdx_x, tok = gpuBlockIdx_y;
+    mm += (size_t)tok * (2 + S) * S; x += (size_t)tok * S * D; cur += (size_t)tok * D;
+    pc += (size_t)tok * (S + S * S);
+    if (tid < S) {
+        const float v = mm[tid] * scale[0] + base[tid];
+        pre[tid] = 1.0f / (1.0f + expf(-v)) + hc_eps;
+    }
+    if (gpuBlockIdx_x == 0 && tid < 32) {
+        const int i = tid, r = i / S, cc = i % S, on = i < S * S;
+        const unsigned F = 0xFFFFFFFFu;
+        if (i < S) {
+            const float v = mm[S + i] * scale[1] + base[S + i];
+            pc[i] = 2.0f * (1.0f / (1.0f + expf(-v)));
+        }
+        float v = on ? mm[2 * S + i] * scale[2] + base[2 * S + i] : 0.0f;
+        float mx = gpuShflSync(F, v, r * S);
+        for (int c = 1; c < S; c++) { const float o = gpuShflSync(F, v, r * S + c); if (o > mx) mx = o; }
+        const float e = expf(v - mx);
+        float sum = 0.f;
+        for (int c = 0; c < S; c++) sum += gpuShflSync(F, e, r * S + c);
+        v = e / sum + hc_eps;
+        sum = hc_eps;
+        for (int q = 0; q < S; q++) sum += gpuShflSync(F, v, q * S + cc);
+        v /= sum;
+        for (int it = 1; it < iters; it++) {
+            sum = hc_eps;
+            for (int c = 0; c < S; c++) sum += gpuShflSync(F, v, r * S + c);
+            v /= sum;
+            sum = hc_eps;
+            for (int q = 0; q < S; q++) sum += gpuShflSync(F, v, q * S + cc);
+            v /= sum;
+        }
+        if (on) pc[S + i] = v;
+    }
+    __syncthreads();
+    const int d = gpuBlockIdx_x * gpuBlockDim_x + tid;
+    if (d >= D) return;
+    float acc = 0.f;
+    for (int s = 0; s < S; s++) acc += pre[s] * x[(size_t)s * D + d];
+    cur[d] = acc;
+}
+
+/* out[i][d] = a[d]*post[i] + sum_j comb[j*S+i] * res[j][d]  (glm5_hc_post) */
+__global__ void picolm_glm5_hc_post_kernel(const float *a, const float *res, const float *pc,
+                                           float *out, int S, int D) {
+    const int tok = gpuBlockIdx_y;
+    const int idx = gpuBlockIdx_x * gpuBlockDim_x + gpuThreadIdx_x;
+    if (idx >= S * D) return;
+    a += (size_t)tok * D; res += (size_t)tok * S * D; pc += (size_t)tok * (S + S * S);
+    out += (size_t)tok * S * D;
+    const int i = idx / D, d = idx - i * D;
+    float o = a[d] * pc[i];
+    for (int j = 0; j < S; j++) o += pc[S + j * S + i] * res[(size_t)j * D + d];
+    out[idx] = o;
+}
+
+/* Final norm input: mean over the S streams, then RMSNorm with w. One block. */
+__global__ void __launch_bounds__(1024)
+picolm_glm5_head_in_kernel(const float *x, const float *w, float *cur, int S, int D, float eps) {
+    __shared__ float red[32];
+    __shared__ float inv_s;
+    const float inv_S = 1.0f / (float)S;
+    float ss = 0.f;
+    for (int d = gpuThreadIdx_x; d < D; d += gpuBlockDim_x) {
+        float acc = 0.f;
+        for (int i = 0; i < S; i++) acc += x[(size_t)i * D + d];
+        acc *= inv_S;
+        cur[d] = acc;
+        ss += acc * acc;
+    }
+    for (int o = 16; o > 0; o >>= 1) ss += gpuShflXorSync(0xFFFFFFFFu, ss, o);
+    if ((gpuThreadIdx_x & 31) == 0) red[gpuThreadIdx_x >> 5] = ss;
+    __syncthreads();
+    if (gpuThreadIdx_x == 0) {
+        float t = 0.f;
+        for (int k = 0; k < (int)(gpuBlockDim_x >> 5); k++) t += red[k];
+        inv_s = 1.0f / sqrtf(t / D + eps);
+    }
+    __syncthreads();
+    for (int d = gpuThreadIdx_x; d < D; d += gpuBlockDim_x) cur[d] *= inv_s * w[d];
+}
+
+__global__ void picolm_glm5_add_kernel(float *y, const float *x, int n) {
+    const int i = gpuBlockIdx_x * gpuBlockDim_x + gpuThreadIdx_x;
+    if (i < n) y[i] += x[i];
+}
+
+/* This token's latent into the F16 cache row. */
+__global__ void picolm_glm5_kv16_kernel(const float *kv, uint16_t *row, int n) {
+    const int i = gpuBlockIdx_x * gpuBlockDim_x + gpuThreadIdx_x;
+    if (i < n) row[i] = gpu_fp32_to_fp16(kv[i]);
+}
+
+/* MLA decode attention, K == V == the F16 latent (KVL = 512), NH query heads.
+ *
+ * Split over the cache: block (c, g) takes keys [c*T, c*T+T) for heads
+ * [g*8, g*8+8), one warp per key for the scores (lane holds 16 of the 512
+ * latent values, kept for all 8 dots), one warp per head for the chunk's
+ * softmax, and one thread per two latent columns for the weighted sum.
+ * Partials (m, l, o) go to part; picolm_glm5_mla_merge_kernel combines them
+ * per head. */
+#define G5A_KVL 512
+#define G5A_HG  8
+#define G5A_TMAX 512
+__global__ void __launch_bounds__(256)
+picolm_glm5_mla_part_kernel(const uint16_t *cache, const float *qabs, float *part,
+                            int NH, int n_kv, int T, float scale) {
+    extern __shared__ float g5a_sh[];
+    float *q = g5a_sh;                       /* [HG][KVL] */
+    float *sc = q + G5A_HG * G5A_KVL;        /* [HG][T]   */
+    float *ml = sc + G5A_HG * T;             /* [HG][2]   */
+    const int c = gpuBlockIdx_x, g = gpuBlockIdx_y, tid = gpuThreadIdx_x;
+    const int lane = tid & 31, w = tid >> 5;
+    const int t0 = c * T, nt = min(T, n_kv - t0);
+    for (int i = tid; i < G5A_HG * G5A_KVL; i += 256)
+        q[i] = qabs[(size_t)g * G5A_HG * G5A_KVL + i];
+    __syncthreads();
+    for (int t = w; t < nt; t += 8) {
+        const uint16_t *row = cache + (size_t)(t0 + t) * G5A_KVL;
+        float kv[16];
+        const uint4 a = *(const uint4 *)(row + lane * 8);
+        const uint4 b = *(const uint4 *)(row + 256 + lane * 8);
+        const uint16_t *ah = (const uint16_t *)&a, *bh = (const uint16_t *)&b;
+        for (int j = 0; j < 8; j++) { kv[j] = gpu_fp16_to_fp32(ah[j]); kv[8 + j] = gpu_fp16_to_fp32(bh[j]); }
+        for (int h = 0; h < G5A_HG; h++) {
+            const float *qh = q + h * G5A_KVL;
+            float s = 0.f;
+            for (int j = 0; j < 8; j++) s += kv[j] * qh[lane * 8 + j];
+            for (int j = 0; j < 8; j++) s += kv[8 + j] * qh[256 + lane * 8 + j];
+            for (int o = 16; o > 0; o >>= 1) s += gpuShflXorSync(0xFFFFFFFFu, s, o);
+            if (lane == 0) sc[h * T + t] = s * scale;
+        }
+    }
+    __syncthreads();
+    {   /* warp w: softmax numerators of head w over this chunk */
+        float *sh = sc + w * T;
+        float mx = -INFINITY;
+        for (int t = lane; t < nt; t += 32) mx = fmaxf(mx, sh[t]);
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, gpuShflXorSync(0xFFFFFFFFu, mx, o));
+        float l = 0.f;
+        for (int t = lane; t < nt; t += 32) { const float p = expf(sh[t] - mx); sh[t] = p; l += p; }
+        for (int o = 16; o > 0; o >>= 1) l += gpuShflXorSync(0xFFFFFFFFu, l, o);
+        if (lane == 0) { ml[w * 2] = mx; ml[w * 2 + 1] = l; }
+    }
+    __syncthreads();
+    float acc[G5A_HG][2];
+    for (int h = 0; h < G5A_HG; h++) acc[h][0] = acc[h][1] = 0.f;
+    for (int t = 0; t < nt; t++) {
+        const uint16_t *row = cache + (size_t)(t0 + t) * G5A_KVL;
+        const float x0 = gpu_fp16_to_fp32(row[tid]), x1 = gpu_fp16_to_fp32(row[256 + tid]);
+        for (int h = 0; h < G5A_HG; h++) {
+            const float p = sc[h * T + t];
+            acc[h][0] += p * x0;
+            acc[h][1] += p * x1;
+        }
+    }
+    const size_t stride = 2 + G5A_KVL;     /* per (chunk, head): m, l, o[KVL] */
+    for (int h = 0; h < G5A_HG; h++) {
+        float *pp = part + ((size_t)c * NH + g * G5A_HG + h) * stride;
+        if (tid == 0) { pp[0] = ml[h * 2]; pp[1] = ml[h * 2 + 1]; }
+        pp[2 + tid] = acc[h][0];
+        pp[2 + 256 + tid] = acc[h][1];
+    }
+}
+
+__global__ void __launch_bounds__(256)
+picolm_glm5_mla_merge_kernel(const float *part, float *ctx, int NH, int nc) {
+    const int h = gpuBlockIdx_x, tid = gpuThreadIdx_x;
+    const size_t stride = 2 + G5A_KVL;
+    float M = -INFINITY;
+    for (int c = 0; c < nc; c++) M = fmaxf(M, part[((size_t)c * NH + h) * stride]);
+    float L = 0.f, o0 = 0.f, o1 = 0.f;
+    for (int c = 0; c < nc; c++) {
+        const float *pp = part + ((size_t)c * NH + h) * stride;
+        const float f = expf(pp[0] - M);
+        L += pp[1] * f;
+        o0 += pp[2 + tid] * f;
+        o1 += pp[2 + 256 + tid] * f;
+    }
+    const float inv = 1.0f / L;
+    ctx[(size_t)h * G5A_KVL + tid] = o0 * inv;
+    ctx[(size_t)h * G5A_KVL + 256 + tid] = o1 * inv;
+}
+
+extern "C" int
+picolm_gpu_glm5_hc_pre(int device, int S, int D, int N, const float *x, float *flat, float *mm,
+                       picolm_gpu_tensor_t *fn, const float *base, const float *scale,
+                       float eps, float hc_eps, int iters, float *cur, float *pc) {
+    if (S < 1 || S > G5_HC_SMAX || N < 1) return 0;
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    picolm_glm5_hc_norm_kernel<<<N, 1024, 0, ctx->stream>>>(x, flat, S * D, eps);
+    if (!gpu_ok(gpuGetLastError(), "glm5 hc norm")) return 0;
+    if (!picolm_gpu_matmul_dev(fn, mm, flat, N, device, 0, 0)) return 0;
+    picolm_glm5_hc_mix_kernel<<<dim3((D + 255) / 256, N), 256, 0, ctx->stream>>>(mm, base, scale, x, cur, pc,
+                                                                                S, D, hc_eps, iters);
+    return gpu_ok(gpuGetLastError(), "glm5 hc mix");
+}
+
+extern "C" int
+picolm_gpu_glm5_hc_post(int device, int S, int D, int N, const float *a, const float *res,
+                        const float *pc, float *out) {
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    picolm_glm5_hc_post_kernel<<<dim3((S * D + 255) / 256, N), 256, 0, ctx->stream>>>(a, res, pc, out, S, D);
+    return gpu_ok(gpuGetLastError(), "glm5 hc post");
+}
+
+extern "C" int
+picolm_gpu_glm5_head_in(int device, int S, int D, const float *x, const float *w, float eps, float *cur) {
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    picolm_glm5_head_in_kernel<<<1, 1024, 0, ctx->stream>>>(x, w, cur, S, D, eps);
+    return gpu_ok(gpuGetLastError(), "glm5 head in");
+}
+
+extern "C" int picolm_gpu_glm5_add(int device, float *y, const float *x, int n) {
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    picolm_glm5_add_kernel<<<(n + 255) / 256, 256, 0, ctx->stream>>>(y, x, n);
+    return gpu_ok(gpuGetLastError(), "glm5 add");
+}
+
+__global__ void picolm_glm5_swiglu_kernel(float *g, const float *u, size_t n, float clamp_v);
+extern "C" int picolm_gpu_glm5_swiglu(int device, float *g, const float *u, int n, float clamp_v) {
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    picolm_glm5_swiglu_kernel<<<(n + 255) / 256, 256, 0, ctx->stream>>>(g, u, (size_t)n, clamp_v);
+    return gpu_ok(gpuGetLastError(), "glm5 swiglu");
+}
+
+extern "C" int picolm_gpu_glm5_kv16(int device, const float *kv, uint16_t *row, int n) {
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    picolm_glm5_kv16_kernel<<<(n + 255) / 256, 256, 0, ctx->stream>>>(kv, row, n);
+    return gpu_ok(gpuGetLastError(), "glm5 kv16");
+}
+
+/* MLA prefill attention on tensor cores (WMMA m16n16k16, f16 in, f32 acc).
+ *
+ * Block (t, g): 32 query rows = heads [g*32, g*32+32) of prefill token t, all
+ * with the causal bound L = start + t + 1 over the F16 latent cache (K == V,
+ * KVL = 512). Two passes over 32-key tiles: the first finds each row's max
+ * and sum, the second accumulates softmax(S) . V with the O tile held in
+ * fragments (no per-row rescale, which WMMA accumulators cannot do). The
+ * extra QK pass costs 1.5x the flops of one-pass flash attention.
+ * qabs and ctx are [n_tokens][NH][KVL] F32 on the device. */
+#if !defined(__HIP__)
+#include <mma.h>
+#endif
+#define G5P_BM 32
+#define G5P_BN 32
+#define G5P_LD (G5A_KVL + 8)       /* half stride of the Q and K tiles */
+#define G5P_LS (G5P_BN + 4)        /* float stride of the score tiles */
+#define G5P_LP (G5P_BN + 8)        /* half stride of the P tile */
+#define G5P_SMEM ((size_t)2 * G5P_BM * G5P_LD * 2 + (size_t)2 * G5P_BM * G5P_LS * 4 \
+                  + (size_t)G5P_BM * G5P_LP * 2 + (size_t)2 * G5P_BM * 4)
+
+__global__ void __launch_bounds__(256)
+picolm_glm5_mla_prefill_kernel(const uint16_t *cache, const float *qabs, float *ctx,
+                               float *part_ml, int NH, int start, float scale, int kchunk) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIP__)
+    using namespace nvcuda;
+    extern __shared__ __align__(32) unsigned char g5p_sh[];
+    __half *Qs = (__half *)g5p_sh;                         /* [BM][LD] */
+    __half *Ks = Qs + G5P_BM * G5P_LD;                     /* [BN][LD] */
+    float *Sp = (float *)(Ks + G5P_BN * G5P_LD);           /* [2][BM][LS] split-K halves */
+    __half *Ps = (__half *)(Sp + 2 * G5P_BM * G5P_LS);     /* [BM][LP] */
+    float *rm = (float *)(Ps + G5P_BM * G5P_LP), *rl = rm + G5P_BM;
+    /* part_ml == NULL: prefill, block x = token, all keys of its causal range,
+     * normalised ctx. Else decode split over keys: block x = key chunk of
+     * kchunk keys of the single query token (pos = start), unnormalised
+     * partial o to ctx[x][NH][KVL] and (max, sum) to part_ml[x][NH][2]. */
+    const int g = gpuBlockIdx_y, tid = gpuThreadIdx_x;
+    const int w = tid >> 5, lane = tid & 31, KVL = G5A_KVL;
+    const int split = part_ml != NULL;
+    const int t = split ? 0 : gpuBlockIdx_x;
+    const int kb = split ? gpuBlockIdx_x * kchunk : 0;
+    const int L = split ? min(start + 1, kb + kchunk) : start + t + 1;
+    const int ntile = (L - kb + G5P_BN - 1) / G5P_BN;
+    const size_t row0 = (size_t)t * NH + (size_t)g * G5P_BM;
+    const size_t orow0 = split ? (size_t)gpuBlockIdx_x * NH + (size_t)g * G5P_BM : row0;
+    for (int i = tid; i < G5P_BM * KVL; i += 256) {
+        const int r = i / KVL, d = i - r * KVL;
+        Qs[r * G5P_LD + d] = __float2half(qabs[(row0 + r) * KVL + d]);
+    }
+    if (tid < G5P_BM) { rm[tid] = -INFINITY; rl[tid] = 0.f; }
+    const int fr = (w & 3) >> 1, fc = w & 1, kh = w >> 2;  /* QK: S fragment, k half */
+    const int rb = w >> 2, cb0 = (w & 3) * 8;              /* PV: row block, 8 col blocks */
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> o[8];
+    for (int j = 0; j < 8; j++) wmma::fill_fragment(o[j], 0.0f);
+    for (int pass = 0; pass < 2; pass++) {
+        for (int kt = 0; kt < ntile; kt++) {
+            const int k0 = kb + kt * G5P_BN;
+            __syncthreads();   /* previous tile's K/P reads are done */
+            for (int i = tid; i < G5P_BN * (KVL / 8); i += 256) {
+                const int r = i / (KVL / 8), c8 = (i - r * (KVL / 8)) * 8;
+                uint4 v = make_uint4(0, 0, 0, 0);
+                if (k0 + r < L) v = *(const uint4 *)(cache + (size_t)(k0 + r) * KVL + c8);
+                *(uint4 *)(Ks + r * G5P_LD + c8) = v;
+            }
+            __syncthreads();
+            {   /* S = Q K^T, warp (fr, fc) over half of the 512 dims */
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> sa;
+                wmma::fill_fragment(sa, 0.0f);
+                for (int kk = kh * 16; kk < kh * 16 + 16; kk++) {
+                    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
+                    wmma::load_matrix_sync(a, Qs + fr * 16 * G5P_LD + kk * 16, G5P_LD);
+                    wmma::load_matrix_sync(b, Ks + fc * 16 * G5P_LD + kk * 16, G5P_LD);
+                    wmma::mma_sync(sa, a, b, sa);
+                }
+                wmma::store_matrix_sync(Sp + kh * G5P_BM * G5P_LS + fr * 16 * G5P_LS + fc * 16,
+                                        sa, G5P_LS, wmma::mem_row_major);
+            }
+            __syncthreads();
+            for (int r = w * 4; r < w * 4 + 4; r++) {   /* warp: 4 rows, lane: key */
+                const int key = k0 + lane;
+                const float sv = key < L ? (Sp[r * G5P_LS + lane] + Sp[G5P_BM * G5P_LS + r * G5P_LS + lane]) * scale
+                                         : -INFINITY;
+                if (pass == 0) {
+                    float mx = sv;
+                    for (int of = 16; of > 0; of >>= 1) mx = fmaxf(mx, gpuShflXorSync(0xFFFFFFFFu, mx, of));
+                    const float m0 = rm[r], l0 = rl[r], mn = fmaxf(m0, mx);
+                    float e = sv == -INFINITY ? 0.f : expf(sv - mn);
+                    for (int of = 16; of > 0; of >>= 1) e += gpuShflXorSync(0xFFFFFFFFu, e, of);
+                    __syncwarp();   /* every lane has read rm/rl before lane 0 updates them */
+                    if (lane == 0) {
+                        rl[r] = (m0 == -INFINITY ? 0.f : l0 * expf(m0 - mn)) + e;
+                        rm[r] = mn;
+                    }
+                } else {
+                    float p = sv == -INFINITY ? 0.f : expf(sv - rm[r]);
+                    if (!split) p /= rl[r];
+                    Ps[r * G5P_LP + lane] = __float2half(p);
+                }
+            }
+            if (pass == 0) continue;
+            __syncthreads();
+            for (int ks = 0; ks < G5P_BN / 16; ks++) {   /* O += P V */
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+                wmma::load_matrix_sync(a, Ps + rb * 16 * G5P_LP + ks * 16, G5P_LP);
+                for (int j = 0; j < 8; j++) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b;
+                    wmma::load_matrix_sync(b, Ks + ks * 16 * G5P_LD + (cb0 + j) * 16, G5P_LD);
+                    wmma::mma_sync(o[j], a, b, o[j]);
+                }
+            }
+        }
+    }
+    for (int j = 0; j < 8; j++)
+        wmma::store_matrix_sync(ctx + (orow0 + rb * 16) * KVL + (cb0 + j) * 16, o[j], KVL, wmma::mem_row_major);
+    if (split && tid < G5P_BM) {
+        part_ml[(orow0 + tid) * 2] = rm[tid];
+        part_ml[(orow0 + tid) * 2 + 1] = rl[tid];
+    }
+#else
+    (void)cache; (void)qabs; (void)ctx; (void)part_ml; (void)NH; (void)start; (void)scale; (void)kchunk;
+#endif
+}
+
+/* Merge of the split decode partials above: per head, rescale each chunk's
+ * (max, sum, o) to the global max and normalise. */
+__global__ void __launch_bounds__(256)
+picolm_glm5_mla_merge2_kernel(const float *ml, const float *po, float *ctx, int NH, int nc) {
+    const int h = gpuBlockIdx_x, tid = gpuThreadIdx_x;
+    float M = -INFINITY;
+    for (int c = 0; c < nc; c++) M = fmaxf(M, ml[((size_t)c * NH + h) * 2]);
+    float Lsum = 0.f, o0 = 0.f, o1 = 0.f;
+    for (int c = 0; c < nc; c++) {
+        const size_t r = (size_t)c * NH + h;
+        const float f = expf(ml[r * 2] - M);
+        Lsum += ml[r * 2 + 1] * f;
+        o0 += po[r * G5A_KVL + tid] * f;
+        o1 += po[r * G5A_KVL + 256 + tid] * f;
+    }
+    const float inv = 1.0f / Lsum;
+    ctx[(size_t)h * G5A_KVL + tid] = o0 * inv;
+    ctx[(size_t)h * G5A_KVL + 256 + tid] = o1 * inv;
+}
+
+/* ctx[NH][KVL] = softmax(scale * cache . qabs[h]) . cache over n_kv rows.
+ * part is scratch from picolm_gpu_glm5_mla_part_size(). 0 if the shape is
+ * unsupported (KVL != 512 or NH not a multiple of 8). */
+static int g5a_chunk(int n_kv, int *nc) {
+    int T = 64;
+    if ((n_kv + T - 1) / T > 256) T = ((n_kv + 255) / 256 + 31) & ~31;
+    if (T > G5A_TMAX) T = G5A_TMAX;
+    *nc = (n_kv + T - 1) / T;
+    return T;
+}
+
+extern "C" size_t picolm_gpu_glm5_mla_part_size(int NH, int n_kv) {
+    int nc; g5a_chunk(n_kv, &nc);
+    const int nc2 = (n_kv + 255) / 256;     /* the tensor-core split, 256 keys a chunk */
+    return (size_t)(nc > nc2 ? nc : nc2) * NH * (2 + G5A_KVL) * sizeof(float);
+}
+
+extern "C" int
+picolm_gpu_glm5_mla_attn(int device, int NH, int KVL, int n_kv, float scale,
+                         const uint16_t *cache, const float *qabs, float *part, float *ctx_out) {
+    if (KVL != G5A_KVL || NH % G5A_HG || n_kv < 1) return 0;
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+#if !defined(__HIP__)
+    /* Long contexts: the tensor-core kernel split over 256-key chunks reads the
+     * cache once per 32 heads instead of once per 8, at f16 q precision
+     * (~3e-4 instead of ~1e-6). Partials fit in the scratch: fewer chunks. */
+    static int wmma_min = -1;
+    if (wmma_min < 0) { const char *e = getenv("PICOLM_GLM5_MLA_WMMA_MIN"); wmma_min = e ? atoi(e) : 4096; }
+    if (wmma_min > 0 && n_kv >= wmma_min && ctx->compute_major >= 7 && NH % G5P_BM == 0) {
+        const int kc = 256, nc2 = (n_kv + kc - 1) / kc;
+        static int attr2[PICOLM_GPU_MAX_DEVICES];
+        const int d2 = device < PICOLM_GPU_MAX_DEVICES ? device : 0;
+        if (!attr2[d2]) {
+            if (!gpu_ok(gpuFuncSetAttribute((const void *)picolm_glm5_mla_prefill_kernel,
+                        gpuFuncAttributeMaxDynamicSharedMemorySize, (int)G5P_SMEM), "glm5 mla split smem")) return 0;
+            attr2[d2] = 1;
+        }
+        float *po = part, *pml = part + (size_t)nc2 * NH * G5A_KVL;
+        dim3 grid2((unsigned)nc2, (unsigned)(NH / G5P_BM));
+        picolm_glm5_mla_prefill_kernel<<<grid2, 256, G5P_SMEM, ctx->stream>>>(cache, qabs, po, pml, NH,
+                                                                             n_kv - 1, scale, kc);
+        if (!gpu_ok(gpuGetLastError(), "glm5 mla split")) return 0;
+        picolm_glm5_mla_merge2_kernel<<<NH, 256, 0, ctx->stream>>>(pml, po, ctx_out, NH, nc2);
+        return gpu_ok(gpuGetLastError(), "glm5 mla merge2");
+    }
+#endif
+    int nc; const int T = g5a_chunk(n_kv, &nc);
+    const size_t smem = ((size_t)G5A_HG * G5A_KVL + (size_t)G5A_HG * T + 2 * G5A_HG) * sizeof(float);
+    static int attr_set[PICOLM_GPU_MAX_DEVICES];
+    const int di = device < PICOLM_GPU_MAX_DEVICES ? device : 0;
+    if (!attr_set[di]) {
+        const size_t mx = ((size_t)G5A_HG * G5A_KVL + (size_t)G5A_HG * G5A_TMAX + 2 * G5A_HG) * sizeof(float);
+        if (!gpu_ok(gpuFuncSetAttribute((const void *)picolm_glm5_mla_part_kernel,
+                    gpuFuncAttributeMaxDynamicSharedMemorySize, (int)mx), "glm5 mla smem")) return 0;
+        attr_set[di] = 1;
+    }
+    dim3 grid((unsigned)nc, (unsigned)(NH / G5A_HG));
+    picolm_glm5_mla_part_kernel<<<grid, 256, smem, ctx->stream>>>(cache, qabs, part, NH, n_kv, T, scale);
+    if (!gpu_ok(gpuGetLastError(), "glm5 mla part")) return 0;
+    picolm_glm5_mla_merge_kernel<<<NH, 256, 0, ctx->stream>>>(part, ctx_out, NH, nc);
+    return gpu_ok(gpuGetLastError(), "glm5 mla merge");
+}
+
+/* Device-pointer form for the device-resident prefill; no sync. */
+extern "C" int
+picolm_gpu_glm5_mla_prefill_dev(int device, int NH, int KVL, int n_tokens, int start, float scale,
+                                const uint16_t *cache, const float *qabs, float *ctx_out) {
+#if defined(__HIP__)
+    (void)device; (void)NH; (void)KVL; (void)n_tokens; (void)start; (void)scale;
+    (void)cache; (void)qabs; (void)ctx_out;
+    return 0;
+#else
+    if (KVL != G5A_KVL || NH % G5P_BM || n_tokens < 1) return 0;
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx) || ctx->compute_major < 7) return 0;
+    static int attr_set[PICOLM_GPU_MAX_DEVICES];
+    const int di = device < PICOLM_GPU_MAX_DEVICES ? device : 0;
+    if (!attr_set[di]) {
+        if (!gpu_ok(gpuFuncSetAttribute((const void *)picolm_glm5_mla_prefill_kernel,
+                    gpuFuncAttributeMaxDynamicSharedMemorySize, (int)G5P_SMEM), "glm5 mla prefill smem")) return 0;
+        attr_set[di] = 1;
+    }
+    dim3 grid((unsigned)n_tokens, (unsigned)(NH / G5P_BM));
+    picolm_glm5_mla_prefill_kernel<<<grid, 256, G5P_SMEM, ctx->stream>>>(cache, qabs, ctx_out, NULL, NH, start, scale, 0);
+    return gpu_ok(gpuGetLastError(), "glm5 mla prefill dev");
+#endif
+}
+
+/* ctx[t][h] = softmax over keys [0, start + t] of the F16 latent cache, for
+ * the n_tokens prefill rows of qabs; host arrays in and out, cache on the
+ * device. 0 if unsupported (HIP, pre-Volta, KVL != 512, NH % 32). */
+extern "C" int
+picolm_gpu_glm5_mla_prefill(int device, int NH, int KVL, int n_tokens, int start, float scale,
+                            const uint16_t *cache, const float *qabs, float *ctx_out) {
+#if defined(__HIP__)
+    (void)device; (void)NH; (void)KVL; (void)n_tokens; (void)start; (void)scale;
+    (void)cache; (void)qabs; (void)ctx_out;
+    return 0;
+#else
+    if (KVL != G5A_KVL || NH % G5P_BM || n_tokens < 1) return 0;
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx) || ctx->compute_major < 7) return 0;
+    const size_t n = (size_t)n_tokens * NH * KVL;
+    static float *buf[PICOLM_GPU_MAX_DEVICES]; static size_t cap[PICOLM_GPU_MAX_DEVICES];
+    static int attr_set[PICOLM_GPU_MAX_DEVICES];
+    const int di = device < PICOLM_GPU_MAX_DEVICES ? device : 0;
+    if (cap[di] < 2 * n) {
+        if (buf[di]) gpuFree(buf[di]);
+        buf[di] = NULL; cap[di] = 0;
+        if (!gpu_ok(gpuMalloc((void **)&buf[di], 2 * n * sizeof(float)), "glm5 mla prefill alloc")) return 0;
+        cap[di] = 2 * n;
+    }
+    if (!attr_set[di]) {
+        if (!gpu_ok(gpuFuncSetAttribute((const void *)picolm_glm5_mla_prefill_kernel,
+                    gpuFuncAttributeMaxDynamicSharedMemorySize, (int)G5P_SMEM), "glm5 mla prefill smem")) return 0;
+        attr_set[di] = 1;
+    }
+    float *dq = buf[di], *dc = dq + n;
+    if (!gpu_ok(gpuMemcpyAsync(dq, qabs, n * sizeof(float), gpuMemcpyHostToDevice, ctx->stream), "glm5 mla prefill H2D"))
+        return 0;
+    dim3 grid((unsigned)n_tokens, (unsigned)(NH / G5P_BM));
+    picolm_glm5_mla_prefill_kernel<<<grid, 256, G5P_SMEM, ctx->stream>>>(cache, dq, dc, NULL, NH, start, scale, 0);
+    if (!gpu_ok(gpuGetLastError(), "glm5 mla prefill kernel")) return 0;
+    if (!gpu_ok(gpuMemcpyAsync(ctx_out, dc, n * sizeof(float), gpuMemcpyDeviceToHost, ctx->stream), "glm5 mla prefill D2H"))
+        return 0;
+    return gpu_ok(gpuStreamSynchronize(ctx->stream), "glm5 mla prefill sync");
+#endif
+}
+
+/* N tokens of a KDA layer on device pointers (the prefill tail kernel);
+ * conv_state and state stay on the device. */
+extern "C" int
+picolm_gpu_glm5_kda_step(int device, int N, int H, int KD, int CK,
+                         const float *q, const float *k, const float *v,
+                         const float *z, const float *raw, const float *beta_raw,
+                         const float *wq, const float *wk, const float *wv,
+                         const float *dt_bias, const float *a, const float *norm_w,
+                         float lower_bound, float eps, float *conv_state, float *state, float *out) {
+    if (KD != G5K_KD || CK < 2 || CK > 4 || H < 1 || N < 1) return 0;
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    const size_t smem = ((size_t)KD * KD + 4 * KD + KD / 32) * sizeof(float);
+    static int attr_set[PICOLM_GPU_MAX_DEVICES];
+    const int di = device < PICOLM_GPU_MAX_DEVICES ? device : 0;
+    if (!attr_set[di]) {
+        if (!gpu_ok(gpuFuncSetAttribute((const void *)picolm_glm5_kda_tail_kernel,
+                    gpuFuncAttributeMaxDynamicSharedMemorySize, (int)smem), "glm5 kda step smem")) return 0;
+        attr_set[di] = 1;
+    }
+    picolm_glm5_kda_tail_kernel<<<H, KD, smem, ctx->stream>>>(q, k, v, z, raw, beta_raw, wq, wk, wv,
+        dt_bias, a, norm_w, conv_state, state, out, N, H, CK, lower_bound, eps);
+    return gpu_ok(gpuGetLastError(), "glm5 kda step");
+}
+
+/* Device-to-host copy ordered on the device stream, then wait for it. */
+extern "C" int picolm_gpu_glm5_d2h(int device, void *dst, const void *src, size_t bytes) {
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    if (!gpu_ok(gpuMemcpyAsync(dst, src, bytes, gpuMemcpyDeviceToHost, ctx->stream), "glm5 D2H")) return 0;
+    return gpu_ok(gpuStreamSynchronize(ctx->stream), "glm5 D2H sync");
+}

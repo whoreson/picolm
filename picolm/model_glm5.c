@@ -21,6 +21,11 @@
 #include <stdio.h>
 #include <time.h>
 #include <assert.h>
+#ifdef PICOLM_GPU
+#include "backend_gpu.h"
+/* >= 0: PICOLM_GPU hybrid active on this device (glm5_gpu_allow_weights). */
+static int glm5_gpu_dev = -1;
+#endif
 
 #ifdef PICOLM_VIZ
 #include "viz.h"
@@ -112,10 +117,10 @@ static double glm5_prof_now(void) {
 #endif
 }
 
-typedef enum { GP_KDA = 0, GP_MLA, GP_ATTN, GP_IDX, GP_MOE, GP_HEAD, GP_N } glm5_prof_region_t;
+typedef enum { GP_KDA = 0, GP_MLA, GP_ATTN, GP_IDX, GP_MOE, GP_HEAD, GP_GPU, GP_GPUW, GP_N } glm5_prof_region_t;
 static const char *const glm5_prof_names[GP_N] = {
     "kda", "mla (qkv/o proj)", "mla attn (ctx loop)",
-    "dsa indexer", "moe/ffn", "head",
+    "dsa indexer", "moe/ffn", "head", "gpu decode: launches", "gpu decode: waits",
 };
 static struct { double ms[GP_N]; int tokens; int printed; } g_gp;
 
@@ -2784,11 +2789,12 @@ void glm5_moe_shared_expert(const model_t *m, const layer_weights_t *lw,
     for (int i = 0; i < D; i++) out[i] += s->glm5.moe_down[i];
 }
 
-/* Non-static: reused verbatim by the DeepSeek V3 forward pass
- * (model_deepseek2.c), whose routing semantics are identical. */
-void glm5_moe_ffn(const model_t *m, const glm5_layer_weights_t *gw,
-                  const layer_weights_t *lw, run_state_t *s,
-                  const float *cur, float *out, int layer_idx)
+/* logits_in: router logits computed elsewhere (the GPU decode), else NULL.
+ * shexp = 0 leaves out the shared expert (the GPU decode runs it). */
+static void glm5_moe_ffn_ex(const model_t *m, const glm5_layer_weights_t *gw,
+                            const layer_weights_t *lw, run_state_t *s,
+                            const float *cur, float *out, int layer_idx,
+                            const float *logits_in, int shexp)
 {
     if (moe_dbg_on < 0) {
         const char *e = getenv("PICOLM_DBG_MOE_OUT");
@@ -2820,7 +2826,8 @@ void glm5_moe_ffn(const model_t *m, const glm5_layer_weights_t *gw,
     }
 
     float *logits = s->expert_logits;
-    matmul(logits, cur, lw->ffn_gate_inp, D, NE, lw->type_ffn_gate_inp);
+    if (logits_in) memcpy(logits, logits_in, (size_t)NE * sizeof(float));
+    else matmul(logits, cur, lw->ffn_gate_inp, D, NE, lw->type_ffn_gate_inp);
 
     /* sigmoid router (p), then + bias for SELECTION only (GLM-5 semantics).
      * Keep the pre-bias sigmoid values around: they are the expert weights. */
@@ -2914,6 +2921,7 @@ void glm5_moe_ffn(const model_t *m, const glm5_layer_weights_t *gw,
     memset(out, 0, D * sizeof(float));
     {
         const size_t gate_stride = (size_t)FF * gguf_type_row_size(lw->type_ffn_gate_exps, D);
+        const size_t up_stride   = (size_t)FF * gguf_type_row_size(lw->type_ffn_up_exps, D);
         const size_t down_stride = (size_t)D * gguf_type_row_size(lw->type_ffn_down_exps, FF);
         float *gate_b = s->gate_batch;                  /* [FF][AK] */
         float *up_b   = s->up_batch;                    /* [FF][AK] */
@@ -2933,7 +2941,7 @@ void glm5_moe_ffn(const model_t *m, const glm5_layer_weights_t *gw,
             nj++;
             jobs[nj].out   = up_b + (size_t)k * FF;
             jobs[nj].x     = cur;
-            jobs[nj].W     = (const uint8_t *)lw->ffn_up_exps + (size_t)e * gate_stride;
+            jobs[nj].W     = (const uint8_t *)lw->ffn_up_exps + (size_t)e * up_stride;
             jobs[nj].n     = D;
             jobs[nj].d     = FF;
             jobs[nj].qtype = lw->type_ffn_up_exps;
@@ -3022,7 +3030,7 @@ void glm5_moe_ffn(const model_t *m, const glm5_layer_weights_t *gw,
     }
 
     /* shared expert (no sigmoid gate for GLM-5) */
-    if (lw->ffn_gate_shexp) {
+    if (lw->ffn_gate_shexp && shexp) {
         glm5_moe_shared_expert(m, lw, s, cur, out, SFF);
         snprintf(t, sizeof(t), "x.moe.shexp");
         glm5_stats(t, s->glm5.moe_down, D);
@@ -3033,6 +3041,15 @@ void glm5_moe_ffn(const model_t *m, const glm5_layer_weights_t *gw,
         snprintf(tc, sizeof tc, "x.moe.out-l%d", layer_idx);
         glm5_chk(tc, out, D, -1e4f, 1e4f);
     }
+}
+
+/* Non-static: reused verbatim by the DeepSeek V3 forward pass
+ * (model_deepseek2.c), whose routing semantics are identical. */
+void glm5_moe_ffn(const model_t *m, const glm5_layer_weights_t *gw,
+                  const layer_weights_t *lw, run_state_t *s,
+                  const float *cur, float *out, int layer_idx)
+{
+    glm5_moe_ffn_ex(m, gw, lw, s, cur, out, layer_idx, NULL, 1);
 }
 
 /* Batched MoE for prefill.
@@ -3082,7 +3099,8 @@ void glm5_moe_ffn(const model_t *m, const glm5_layer_weights_t *gw,
  */
 static void glm5_moe_ffn_batch_ref(const model_t *m, const glm5_layer_weights_t *gw,
                                const layer_weights_t *lw, run_state_t *s,
-                               const float *cur_b, float *out_b, int n_tokens, int layer_idx)
+                               const float *cur_b, float *out_b, int n_tokens, int layer_idx,
+                               int shexp)
 {
     const model_config_t *c = &m->config;
     const int D = c->n_embd;
@@ -3114,7 +3132,7 @@ static void glm5_moe_ffn_batch_ref(const model_t *m, const glm5_layer_weights_t 
         /* Fall back to the per-token path rather than producing garbage.
          * glm5_moe_ffn() zeroes `out` itself, so no pre-clearing is needed. */
         for (int t = 0; t < NT; t++)
-            glm5_moe_ffn(m, gw, lw, s, cur_b + (size_t)t*D, out_b + (size_t)t*D, layer_idx);
+            glm5_moe_ffn_ex(m, gw, lw, s, cur_b + (size_t)t*D, out_b + (size_t)t*D, layer_idx, NULL, shexp);
         return;
     }
 
@@ -3161,6 +3179,7 @@ static void glm5_moe_ffn_batch_ref(const model_t *m, const glm5_layer_weights_t 
     memset(out_b, 0, (size_t)NT * D * sizeof(float));
 
     size_t gate_stride = (size_t)FF * gguf_type_row_size(lw->type_ffn_gate_exps, D);
+    size_t up_stride   = (size_t)FF * gguf_type_row_size(lw->type_ffn_up_exps, D);
     size_t down_stride = (size_t)D * gguf_type_row_size(lw->type_ffn_down_exps, FF);
 
     /* Gather activations for one expert into a contiguous [count][D] block so
@@ -3175,7 +3194,7 @@ static void glm5_moe_ffn_batch_ref(const model_t *m, const glm5_layer_weights_t 
                        (size_t)D * sizeof(float));
 
             const void *gate_w = (const uint8_t *)lw->ffn_gate_exps + (size_t)e * gate_stride;
-            const void *up_w   = (const uint8_t *)lw->ffn_up_exps   + (size_t)e * gate_stride;
+            const void *up_w   = (const uint8_t *)lw->ffn_up_exps   + (size_t)e * up_stride;
             const void *down_w = (const uint8_t *)lw->ffn_down_exps + (size_t)e * down_stride;
 
             /* One read of this expert's gate+up, GEMM'd against all its tokens.
@@ -3233,7 +3252,7 @@ static void glm5_moe_ffn_batch_ref(const model_t *m, const glm5_layer_weights_t 
         }
 
     /* Shared expert, still per token (1/8 the flops, 36 ms/layer total). */
-    if (lw->ffn_gate_shexp) {
+    if (lw->ffn_gate_shexp && shexp) {
         const int SFF = c->n_ff_shexp;
         if (getenv("PICOLM_DBG_HCVEC") && atoi(getenv("PICOLM_DBG_HCVEC")) == layer_idx) {
             for (int q=0;q<D;q++) s->glm5.moe_down[q]=out_b[q];   /* save routed */
@@ -3356,14 +3375,14 @@ static void ep_swiglu_task(int b, void *vp) {
 }
 
 typedef struct { const layer_weights_t *lw; const int *single; const int *cursor;
-                 const float *xg; float *gu, *gu2, *dwn; size_t gate_stride, down_stride;
+                 const float *xg; float *gu, *gu2, *dwn; size_t gate_stride, up_stride, down_stride;
                  int D, FF; int phase; } ep_single_t;
 static void ep_single_task(int i, void *vp) {
     const ep_single_t *x = (const ep_single_t *)vp;
     const int e = x->single[i], pos = x->cursor[e];
     if (x->phase == 0) {
         const void *gate_w = (const uint8_t *)x->lw->ffn_gate_exps + (size_t)e * x->gate_stride;
-        const void *up_w   = (const uint8_t *)x->lw->ffn_up_exps   + (size_t)e * x->gate_stride;
+        const void *up_w   = (const uint8_t *)x->lw->ffn_up_exps   + (size_t)e * x->up_stride;
         matmul(x->gu  + (size_t)pos * x->FF, x->xg + (size_t)pos * x->D, gate_w, x->D, x->FF, x->lw->type_ffn_gate_exps);
         matmul(x->gu2 + (size_t)pos * x->FF, x->xg + (size_t)pos * x->D, up_w,   x->D, x->FF, x->lw->type_ffn_up_exps);
     } else {
@@ -3417,7 +3436,7 @@ static int ep_grow(void **p, size_t *cap, size_t bytes) {
 typedef struct {
     const float *cur_b; const int *bucket; const int *count; const int *cursor;
     float *xbuf, *gu, *gu2, *dwn, *slot_out;
-    size_t gate_stride, down_stride;
+    size_t gate_stride, up_stride, down_stride;
     int D, FF, AK; gguf_type_t gate_t, up_t, down_t;
     float clamp_v;
     const void *gate_exps, *up_exps, *down_exps;
@@ -3453,7 +3472,7 @@ static void glm5_ep_expert_task(int e, void *vp)
                (size_t)x->D * sizeof(float));
 
     const void *gate_w = (const uint8_t *)x->gate_exps + (size_t)e * x->gate_stride;
-    const void *up_w   = (const uint8_t *)x->up_exps   + (size_t)e * x->gate_stride;
+    const void *up_w   = (const uint8_t *)x->up_exps   + (size_t)e * x->up_stride;
     const void *down_w = (const uint8_t *)x->down_exps + (size_t)e * x->down_stride;
 
     if (n_e == 1) {
@@ -3491,7 +3510,8 @@ static void glm5_ep_expert_task(int e, void *vp)
 /* Returns 1 if it handled the layer, 0 to fall back to the reference path. */
 static int glm5_moe_ffn_batch_ep_any(const model_t *m, const glm5_layer_weights_t *gw,
                                      const layer_weights_t *lw, run_state_t *s,
-                                     const float *cur_b, float *out_b, int NT, int layer_idx)
+                                     const float *cur_b, float *out_b, int NT, int layer_idx,
+                                     int shexp)
 {
     const model_config_t *c = &m->config;
     const int D = c->n_embd, NE = c->n_expert, AK = c->n_expert_used, FF = c->n_ff_exp;
@@ -3605,6 +3625,7 @@ static int glm5_moe_ffn_batch_ep_any(const model_t *m, const glm5_layer_weights_
      * The batched path needs a gather buffer laid out exactly like the bucket
      * (pos, not i) because the job list addresses experts by cursor[e]. */
     const size_t gate_stride = (size_t)FF * gguf_type_row_size(lw->type_ffn_gate_exps, D);
+    const size_t up_stride   = (size_t)FF * gguf_type_row_size(lw->type_ffn_up_exps, D);
     const size_t down_stride = (size_t)D  * gguf_type_row_size(lw->type_ffn_down_exps, FF);
 
     int use_batched = tensor_matmul_batch_multi_ok(lw->type_ffn_gate_exps, D, FF) &&
@@ -3650,7 +3671,7 @@ static int glm5_moe_ffn_batch_ep_any(const model_t *m, const glm5_layer_weights_
                                       (const uint8_t *)lw->ffn_gate_exps + (size_t)e * gate_stride,
                                       n_e, D, FF, lw->type_ffn_gate_exps };
             jobs[nj++] = (mm_bjob_t){ gu2 + (size_t)pos * FF, xbuf + (size_t)pos * D,
-                                      (const uint8_t *)lw->ffn_up_exps + (size_t)e * gate_stride,
+                                      (const uint8_t *)lw->ffn_up_exps + (size_t)e * up_stride,
                                       n_e, D, FF, lw->type_ffn_up_exps };
         }
         /* Single-row experts still need matmul() -- but that is a serial call,
@@ -3673,7 +3694,7 @@ static int glm5_moe_ffn_batch_ep_any(const model_t *m, const glm5_layer_weights_
             const float *xin = xbuf + (size_t)pos * D;
             matmul(g, xin, (const uint8_t *)lw->ffn_gate_exps + (size_t)e * gate_stride,
                    D, FF, lw->type_ffn_gate_exps);
-            matmul(u, xin, (const uint8_t *)lw->ffn_up_exps + (size_t)e * gate_stride,
+            matmul(u, xin, (const uint8_t *)lw->ffn_up_exps + (size_t)e * up_stride,
                    D, FF, lw->type_ffn_up_exps);
             for (int j = 0; j < FF; j++) {
                 float gv = g[j], uv = u[j];
@@ -3751,7 +3772,7 @@ static int glm5_moe_ffn_batch_ep_any(const model_t *m, const glm5_layer_weights_
         /* Per-expert fallback (see the comment above on why this is slow). */
         ep_task_t ctx = { cur_b, bucket, count, cursor,
                           xbuf, gu, gu2, dwn, slot_out,
-                          gate_stride, down_stride,
+                          gate_stride, up_stride, down_stride,
                           D, FF, AK, lw->type_ffn_gate_exps, lw->type_ffn_up_exps, lw->type_ffn_down_exps,
                           clamp_v, lw->ffn_gate_exps, lw->ffn_up_exps, lw->ffn_down_exps };
         tensor_parallel_for(NE, glm5_ep_expert_task, &ctx);
@@ -3769,8 +3790,8 @@ static int glm5_moe_ffn_batch_ep_any(const model_t *m, const glm5_layer_weights_
 
     EPP_END(t_rd, EPP_REDUCE);
     EPP_BEGIN(t_sh);
-    /* Shared expert, batched */
-    if (lw->ffn_gate_shexp) {
+    /* Shared expert, batched (shexp = 0: the GPU prefill runs it) */
+    if (lw->ffn_gate_shexp && shexp) {
         const int SFF = c->n_ff_shexp;
         if (glm5_shexp_batch_enabled()) {
             matmul_batch(gu,  cur_b, NT, lw->ffn_gate_shexp, D, SFF, lw->type_ffn_gate_shexp);
@@ -3791,15 +3812,19 @@ static int glm5_moe_ffn_batch_ep_any(const model_t *m, const glm5_layer_weights_
 /* Returns 1 if it handled the layer, 0 to fall back to the reference path (nothing was written). */
 static int glm5_moe_ffn_batch_ep(const model_t *m, const glm5_layer_weights_t *gw,
                                  const layer_weights_t *lw, run_state_t *s,
-                                 const float *cur_b, float *out_b, int NT, int layer_idx)
+                                 const float *cur_b, float *out_b, int NT, int layer_idx,
+                                 int gpu_moe_try, int shexp)
 {
     const model_config_t *c = &m->config;
     const int D = c->n_embd, NE = c->n_expert, AK = c->n_expert_used, FF = c->n_ff_exp;
     const float clamp_v = glm5_clamp_value(c);
     if (NT < 2 || NE > 512 || NE < 1 || AK < 1) return 0;
-    if (!tensor_matmul_batch_multi_ok(lw->type_ffn_gate_exps, D, FF) ||
-        !tensor_matmul_batch_multi_ok(lw->type_ffn_up_exps, D, FF) ||
-        !tensor_matmul_batch_multi_ok(lw->type_ffn_down_exps, FF, D)) return 0;
+    /* The CPU expert GEMMs below need tensor_matmul_batch_multi; the GPU path
+     * does not, so with the hybrid on this only decides the fallback. */
+    const int cpu_multi_ok = tensor_matmul_batch_multi_ok(lw->type_ffn_gate_exps, D, FF) &&
+                             tensor_matmul_batch_multi_ok(lw->type_ffn_up_exps, D, FF) &&
+                             tensor_matmul_batch_multi_ok(lw->type_ffn_down_exps, FF, D);
+    if (!cpu_multi_ok && !gpu_moe_try) return 0;
 
     /* persistent buffers: no malloc/free (and page faults) per layer */
     static int *sel, *count, *cursor, *bucket, *inv, *single, *multi; static float *wts, *xg, *gu, *gu2, *dwn;
@@ -3841,8 +3866,29 @@ static int glm5_moe_ffn_batch_ep(const model_t *m, const glm5_layer_weights_t *g
     EPP_END(t1, EPP_BUCKET);
 
     const size_t gate_stride = (size_t)FF * gguf_type_row_size(lw->type_ffn_gate_exps, D);
+    const size_t up_stride   = (size_t)FF * gguf_type_row_size(lw->type_ffn_up_exps, D);
     const size_t down_stride = (size_t)D  * gguf_type_row_size(lw->type_ffn_down_exps, FF);
-    ep_single_t sc = { lw, single, cursor, xg, gu, gu2, dwn, gate_stride, down_stride, D, FF, 0 };
+    ep_single_t sc = { lw, single, cursor, xg, gu, gu2, dwn, gate_stride, up_stride, down_stride, D, FF, 0 };
+    int moe_gpu_done = 0;
+#ifdef PICOLM_GPU
+    /* PICOLM_GPU hybrid: gate/up, SwiGLU and down of every routed expert on the
+     * GPU, streaming the layer's expert weights from RAM. Pays for its upload
+     * only with enough tokens per chunk (PICOLM_GLM5_GPU_MOE_MIN, default 64). */
+    {
+      /* The GPU expert kernels address up with the gate stride and row size:
+       * files that quantise gate and up differently (bartowski GLM-Steam v2
+       * Q6_K: gate Q6_K, up Q8_0) stay on the CPU here. */
+      if (gpu_moe_try && up_stride == gate_stride && lw->type_ffn_up_exps == lw->type_ffn_gate_exps) {
+          EPP_BEGIN(tg);
+          moe_gpu_done = picolm_gpu_moe_experts(glm5_gpu_dev, NE, count, cursor, (int)pairs, D, FF, xg,
+              lw->ffn_gate_exps, lw->ffn_up_exps, lw->ffn_down_exps,
+              (int)lw->type_ffn_gate_exps, (int)lw->type_ffn_up_exps, (int)lw->type_ffn_down_exps,
+              gate_stride, down_stride, clamp_v, dwn);
+          EPP_END(tg, EPP_GATEUP);
+      } }
+#endif
+    if (!moe_gpu_done && !cpu_multi_ok) return 0;   /* reference path takes over */
+    if (!moe_gpu_done) {
 
     /* 3. gate/up: single-token experts via matmul() (as the reference), the rest in ONE call */
     EPP_BEGIN(t2);
@@ -3855,7 +3901,7 @@ static int glm5_moe_ffn_batch_ep(const model_t *m, const glm5_layer_weights_t *g
           jobs[nj++] = (mm_bjob_t){ gu  + (size_t)pos * FF, xg + (size_t)pos * D,
                                     (const uint8_t *)lw->ffn_gate_exps + (size_t)e * gate_stride, count[e], D, FF, lw->type_ffn_gate_exps };
           jobs[nj++] = (mm_bjob_t){ gu2 + (size_t)pos * FF, xg + (size_t)pos * D,
-                                    (const uint8_t *)lw->ffn_up_exps   + (size_t)e * gate_stride, count[e], D, FF, lw->type_ffn_up_exps };
+                                    (const uint8_t *)lw->ffn_up_exps   + (size_t)e * up_stride, count[e], D, FF, lw->type_ffn_up_exps };
       }
       if (nj && !tensor_matmul_batch_multi(jobs, nj))
           for (int j = 0; j < nj; j++) matmul_batch(jobs[j].out, jobs[j].x, jobs[j].n_batch, jobs[j].W, jobs[j].n, jobs[j].d, jobs[j].qtype); }
@@ -3881,6 +3927,7 @@ static int glm5_moe_ffn_batch_ep(const model_t *m, const glm5_layer_weights_t *g
     EPP_BEGIN(t6);
     if (n_single) { sc.phase = 1; tensor_parallel_for_dyn(n_single, ep_single_task, &sc); }
     EPP_END(t6, EPP_SINGLES);
+    }
 
     /* 6. reduce slots in order 0..AK-1 per token, exactly like the reference */
     EPP_BEGIN(t7);
@@ -3894,7 +3941,7 @@ static int glm5_moe_ffn_batch_ep(const model_t *m, const glm5_layer_weights_t *g
         double ss=0; for (int q=0;q<D;q++) ss+=(double)out_b[q]*out_b[q];
         fprintf(stderr, "[moechk L%d] routed-only rms=%.6f\n", layer_idx, (float)sqrt(ss/D));
     }
-    if (lw->ffn_gate_shexp) {
+    if (lw->ffn_gate_shexp && shexp) {
         const int SFF = c->n_ff_shexp;
         if (glm5_shexp_batch_enabled()) {
             static float *shg, *shu, *shd; static size_t c_shg, c_shu, c_shd;
@@ -3925,15 +3972,15 @@ static int glm5_moe_ffn_batch_ep(const model_t *m, const glm5_layer_weights_t *g
         fprintf(stderr, "[moechk L%d] out_b rms=%.6f (routed+shared)\n", layer_idx, (float)sqrt(ss/m->config.n_embd));
     }
     EPP_END(t_all, EPP_TOTAL);
-    return 1;
+    return moe_gpu_done ? 2 : 1;   /* 2: the experts ran on the GPU */
 }
 
 /* Dispatcher: the expert-parallel path when enabled and applicable, else the reference. */
-/* Batched MoE for prefill (exported: reused by the DeepSeek V3 prefill, same
- * sigmoid routing; see model_internal.h). */
-void glm5_moe_ffn_batch(const model_t *m, const glm5_layer_weights_t *gw,
-                        const layer_weights_t *lw, run_state_t *s,
-                        const float *cur_b, float *out_b, int n_tokens, int layer_idx)
+/* shexp = 0 leaves out the shared expert (the GPU prefill runs it). */
+static void glm5_moe_ffn_batch_ex(const model_t *m, const glm5_layer_weights_t *gw,
+                                  const layer_weights_t *lw, run_state_t *s,
+                                  const float *cur_b, float *out_b, int n_tokens, int layer_idx,
+                                  int shexp)
 {
     const int prof = glm5_moe_prof_on();
     if (prof && g_epp_calls == 0) atexit(glm5_moe_prof_print);
@@ -3942,7 +3989,44 @@ void glm5_moe_ffn_batch(const model_t *m, const glm5_layer_weights_t *gw,
         fprintf(stderr, "[moechk L%d] moe_in rms=%.6f  ep_enabled=%d\n", layer_idx,
                 (float)sqrt(ss/m->config.n_embd), glm5_moe_ep_enabled());
     }
-    if (glm5_moe_ep_enabled()) {
+    int gpu_try = 0;
+#ifdef PICOLM_GPU
+    /* Streaming a layer's experts to the GPU costs a fixed upload (bytes /
+     * PCIe), the CPU a cost per token, so the GPU only wins above a break-even
+     * chunk size that depends on the machine (the rental's PCIe 5 vs a home
+     * V100's PCIe 3 against a many-core EPYC). Measure it: the first eligible
+     * call runs on the GPU (its time ~ the upload), the next on the CPU path
+     * that would otherwise run (ms per token), then the GPU takes chunks of
+     * >= upload / cpu_per_token tokens. PICOLM_GLM5_GPU_MOE=0/1 forces it
+     * off/on; PICOLM_GLM5_GPU_MOE_MIN (64) is the smallest chunk considered. */
+    static int moe_force = -2, moe_min = 0, moe_phase = 0;
+    static double moe_gpu_ms = 0.0, moe_cpu_ms_tok = 0.0;
+    if (moe_force == -2) {
+        const char *e = getenv("PICOLM_GLM5_GPU_MOE"); moe_force = e ? atoi(e) != 0 : -1;
+        e = getenv("PICOLM_GLM5_GPU_MOE_MIN"); moe_min = e && atoi(e) > 0 ? atoi(e) : 64;
+    }
+    const int moe_elig = glm5_gpu_dev >= 0 && n_tokens >= moe_min && moe_force != 0;
+    if (moe_elig) {
+        if (moe_force == 1 || moe_phase == 0) gpu_try = 1;
+        else if (moe_phase == 1) gpu_try = 0;
+        else gpu_try = moe_gpu_ms <= moe_cpu_ms_tok * n_tokens;
+    }
+    const int moe_measure = moe_elig && moe_force == -1 && moe_phase < 2;
+    const double moe_t0 = moe_measure ? glm5_prof_now() : 0.0;
+#define MOE_MEASURE_END(gpu_used) do { if (moe_measure) { const double ms_ = glm5_prof_now() - moe_t0; \
+        if (moe_phase == 0 && (gpu_used)) { moe_gpu_ms = ms_; moe_phase = 1; } \
+        else if (moe_phase == 1 && !(gpu_used)) { moe_cpu_ms_tok = ms_ / n_tokens; moe_phase = 2; \
+            fprintf(stderr, "INFO: GLM-5 expert streaming: GPU %.1f ms/layer vs CPU %.3f ms/token -> GPU for chunks >= %d tokens\n", \
+                    moe_gpu_ms, moe_cpu_ms_tok, moe_cpu_ms_tok > 0 ? (int)(moe_gpu_ms / moe_cpu_ms_tok) + 1 : 0); } } } while (0)
+#else
+#define MOE_MEASURE_END(gpu_used) do { } while (0)
+#endif
+    int ep_rc = 0;
+    /* GPU hybrid first when the break-even above picked it (2 = the experts ran
+     * on the GPU, 1 = it fell back to the CPU multi-GEMM inside), then the CPU
+     * engines in the order explained below. */
+    if (gpu_try) ep_rc = glm5_moe_ffn_batch_ep(m, gw, lw, s, cur_b, out_b, n_tokens, layer_idx, 1, shexp);
+    if (!ep_rc && glm5_moe_ep_enabled()) {
         /* Order matters. glm5_moe_ffn_batch_ep() is the engine with parallel routing, gather,
          * SwiGLU and reduce (one pool dispatch each, no scatter copy) and one multi-GEMM per
          * phase, but it only accepts quant types on tensor_matmul_batch_multi_ok()'s trust list
@@ -3953,26 +4037,29 @@ void glm5_moe_ffn_batch(const model_t *m, const glm5_layer_weights_t *gw,
          * fast engine was unreachable for any model whose experts it could have handled. */
         static int any_first = -1;   /* PICOLM_GLM5_MOE_ANY_FIRST=1: old order, for A/B timing */
         if (any_first < 0) { const char *e = getenv("PICOLM_GLM5_MOE_ANY_FIRST"); any_first = (e && atoi(e) > 0); }
-        if (any_first
-              ? (glm5_moe_ffn_batch_ep_any(m, gw, lw, s, cur_b, out_b, n_tokens, layer_idx) ||
-                 glm5_moe_ffn_batch_ep(m, gw, lw, s, cur_b, out_b, n_tokens, layer_idx))
-              : (glm5_moe_ffn_batch_ep(m, gw, lw, s, cur_b, out_b, n_tokens, layer_idx) ||
-                 glm5_moe_ffn_batch_ep_any(m, gw, lw, s, cur_b, out_b, n_tokens, layer_idx))) {
-            if (prof) { g_epp_mode = 1; g_epp_calls++; }
-            /* Report the batched MoE output so a prefill can be diffed against
-             * ik's ffn_moe_out-<il> at all; without this the whole FFN was
-             * invisible on the batched path and only the per-token decode path
-             * emitted x.moe.* tags. */
-            if (glm5_stats_wanted()) {
-                char t2[96];
-                snprintf(t2, sizeof(t2), "l%02d.moe.out", layer_idx);
-                glm5_stats(t2, out_b, m->config.n_embd);
-            }
-            return;
+        ep_rc = any_first
+              ? (glm5_moe_ffn_batch_ep_any(m, gw, lw, s, cur_b, out_b, n_tokens, layer_idx, shexp) ||
+                 glm5_moe_ffn_batch_ep(m, gw, lw, s, cur_b, out_b, n_tokens, layer_idx, 0, shexp))
+              : (glm5_moe_ffn_batch_ep(m, gw, lw, s, cur_b, out_b, n_tokens, layer_idx, 0, shexp) ||
+                 glm5_moe_ffn_batch_ep_any(m, gw, lw, s, cur_b, out_b, n_tokens, layer_idx, shexp));
+    }
+    if (ep_rc) {
+        MOE_MEASURE_END(ep_rc == 2);
+        if (prof) { g_epp_mode = 1; g_epp_calls++; }
+        /* Report the batched MoE output so a prefill can be diffed against
+         * ik's ffn_moe_out-<il> at all; without this the whole FFN was
+         * invisible on the batched path and only the per-token decode path
+         * emitted x.moe.* tags. */
+        if (glm5_stats_wanted()) {
+            char t2[96];
+            snprintf(t2, sizeof(t2), "l%02d.moe.out", layer_idx);
+            glm5_stats(t2, out_b, m->config.n_embd);
         }
+        return;
     }
     const double t0 = prof ? glm5_prof_now() : 0.0;
-    glm5_moe_ffn_batch_ref(m, gw, lw, s, cur_b, out_b, n_tokens, layer_idx);
+    glm5_moe_ffn_batch_ref(m, gw, lw, s, cur_b, out_b, n_tokens, layer_idx, shexp);
+    MOE_MEASURE_END(0);
     if (prof) { g_epp_mode = 0; g_epp_calls++; g_epp_ms[EPP_TOTAL] += glm5_prof_now() - t0; }
     if (glm5_stats_wanted()) {
         char t2[96];
@@ -3991,6 +4078,15 @@ void glm5_moe_ffn_batch(const model_t *m, const glm5_layer_weights_t *gw,
             if (fp) { fwrite(out_b, sizeof(float), (size_t)m->config.n_embd, fp); fclose(fp); }
         }
     }
+}
+
+/* Batched MoE for prefill (exported: reused by the DeepSeek V3 prefill, same
+ * sigmoid routing; see model_internal.h). */
+void glm5_moe_ffn_batch(const model_t *m, const glm5_layer_weights_t *gw,
+                        const layer_weights_t *lw, run_state_t *s,
+                        const float *cur_b, float *out_b, int n_tokens, int layer_idx)
+{
+    glm5_moe_ffn_batch_ex(m, gw, lw, s, cur_b, out_b, n_tokens, layer_idx, 1);
 }
 
 /* ---- Batched dense FFN (the first n_layer_dense_lead layers) --------------------------------
@@ -4031,8 +4127,737 @@ static int glm5_dense_ffn_batch(const model_t *m, const layer_weights_t *lw, con
 
 /* Single-token decode forward for GLM-5.3-Flash.
  * Returns logits [n_vocab] in s->logits. */
+#ifdef PICOLM_GPU
+/* ------------------------------------------------------------------ */
+/* Decode on the GPU (PICOLM_GPU hybrid)                               */
+/* ------------------------------------------------------------------ */
+
+/* One token with everything but the routed experts on the device: the hc
+ * mixes, norms, KDA projections and recurrence, MLA projections and attention
+ * over a device F16 latent cache, dense FFN, shared expert, router and head.
+ * Per MoE layer the normed input and router logits come back to the host for
+ * the routed experts (glm5_moe_ffn_ex), whose sum goes up again while the
+ * GPU runs the shared expert. Same formulas and order as model_forward_glm5;
+ * not bit-identical to it (GPU summation order).
+ *
+ * State: the device holds its own KDA conv/recurrent states and latent cache.
+ * The latents of each token are copied to the host cache straight away; the
+ * KDA states are copied back only when the host needs them (prefill, CPU
+ * decode, state save), see glm5_gpu_state_host(). PICOLM_GLM5_GPU_DECODE=0
+ * keeps the decode on the CPU. */
+typedef struct {
+    picolm_gpu_tensor_t *hc_fn[2], *q, *k, *v, *ga, *fa, *beta, *gb, *fb, *o,
+                        *qa, *qb, *kva, *kb, *vb, *gate, *up, *down, *router, *sgate, *sup, *sdown;
+    float *hc_base[2], *hc_scale[2], *attn_norm, *ffn_norm, *conv_w[3], *dt_bias, *kda_a, *kda_norm,
+          *qa_norm, *kva_norm, *conv_state, *state;
+} g5d_layer_t;
+
+static struct {
+    int ready;          /* 0 not tried, 1 usable, -1 CPU decode */
+    g5d_layer_t *L;     /* [n_trunk] */
+    int n_trunk;
+    picolm_gpu_tensor_t *head;
+    float *out_norm;
+    uint16_t *kv16;     /* [n_mla][max_seq][KVL] */
+    float *kv_new;      /* [n_mla][KVL] this token's latents */
+    float *hx[2], *flat, *mm, *pc, *cur, *a, *ffn, *t[7], *logits;
+    float *part;        /* MLA attention partials for max_seq_len */
+    float *h_cur;       /* host [D + n_expert]: normed input, router logits */
+    float *h_out;       /* host [D] routed expert sum */
+    uint16_t *h_kv16;   /* host staging, 4096 latent rows */
+    float *h_kv;        /* host [n_mla][KVL] this token's latents */
+    int kda_dev;        /* device KDA states equal the host's */
+    int host_stale;     /* device KDA states are ahead of the host's */
+    int *kv_rows;       /* [n_mla]: device latent rows [0, kv_rows) equal the host's */
+} g5d;
+
+/* Weight types picolm_gpu_matmul_dev() multiplies (its generic kernel's list). */
+static int g5d_type_ok(gguf_type_t t) {
+    switch ((int)t) {
+    case 0: case 1: case 30: case 2: case 3: case 6: case 7: case 8: case 10: case 11: case 12: case 13: case 14:
+    case 20: case 41: case 42: case 133: case 141: return 1;
+    case 203: return 1;   /* Q8_0_R8: picolm_gpu_tensor_upload() repacks it to Q8_0 */
+    default: return 0;
+    }
+}
+
+static int g5d_bad(const void *W, gguf_type_t qt, int n, int d, int *ok) {
+    fprintf(stderr, "INFO: GLM-5 GPU decode: no GPU weight for %stype %d, %d -> %d\n",
+            W ? "" : "a missing tensor, ", (int)qt, n, d);
+    *ok = 0;
+    return 0;
+}
+
+static picolm_gpu_tensor_t *g5d_w(const void *W, gguf_type_t qt, int n, int d, int *ok) {
+    if (!*ok) return NULL;
+    if (!W || !g5d_type_ok(qt) || n < 64) { g5d_bad(W, qt, n, d, ok); return NULL; }
+    tensor_gpu_allow(W, glm5_gpu_dev);
+    picolm_gpu_tensor_t *t = tensor_gpu_weight(W, qt, n, d);
+    if (!t) g5d_bad(W, qt, n, d, ok);
+    return t;
+}
+
+/* A 3-D k_b/v_b as one tensor of NH*d rows, multiplied per head with
+ * picolm_gpu_matmul_dev_grouped(). Not in the registry: the prefill multiplies
+ * the same heads on the CPU, with the head-0 slice at the same pointer. */
+static picolm_gpu_tensor_t *g5d_heads(const void *W, gguf_type_t qt, int NH, int n, int d, int *ok) {
+    if (!*ok) return NULL;
+    const int plain = qt == 0 || qt == 1 || qt == 2 || qt == 8 || (qt >= 10 && qt <= 14) || (int)qt == 203;   /* Q8_0_R8: repacked to Q8_0 at upload */
+    /* BF16 k_b/v_b (as some Q4_K_M files ship them): the grouped GEMVs and the
+     * prefill's per-head GEMMs have no BF16 kernels, so the device copy is
+     * Q8_0, quantised here once (the activations are int8 on those paths anyway). */
+    const int bf16 = (int)qt == 30 && n % 32 == 0;
+    if (!W || !(plain || bf16) || n < 64) { g5d_bad(W, qt, n, d, ok); return NULL; }
+    picolm_gpu_tensor_t *t = NULL;
+    if (bf16) {
+        const size_t rows = (size_t)NH * d, rb = gguf_type_row_size(GGUF_TYPE_Q8_0, n);
+        uint8_t *q = (uint8_t *)malloc(rows * rb);
+        float *row = (float *)malloc((size_t)n * sizeof(float));
+        int up = 0;
+        if (q && row) {
+            const uint16_t *src = (const uint16_t *)W;
+            for (size_t r = 0; r < rows; r++) {
+                for (int i = 0; i < n; i++) row[i] = bf16_to_fp32(src[r * n + i]);
+                quantize_row_q8_0(row, q + r * rb, n);
+            }
+            up = picolm_gpu_tensor_upload((void **)&t, q, GGUF_TYPE_Q8_0, n, (int)rows, glm5_gpu_dev);
+        }
+        free(q); free(row);
+        if (!up) g5d_bad(W, qt, n, d, ok);
+        return t;
+    }
+    if (!picolm_gpu_tensor_upload((void **)&t, W, qt, n, NH * d, glm5_gpu_dev)) g5d_bad(W, qt, n, d, ok);
+    return t;
+}
+
+static float *g5d_f32(const void *p, size_t n, int *ok) {
+    if (!*ok) return NULL;
+    float *d = p ? picolm_gpu_upload_f32((const float *)p, n, glm5_gpu_dev) : NULL;
+    if (!d) *ok = 0;
+    return d;
+}
+
+static float *g5d_alloc(size_t n, int *ok) {
+    if (!*ok) return NULL;
+    float *d = (float *)picolm_gpu_alloc_device(n * sizeof(float), glm5_gpu_dev);
+    if (!d || !picolm_gpu_device_memset(d, 0, n * sizeof(float), glm5_gpu_dev)) *ok = 0;
+    return d;
+}
+
+/* Uploads every weight and allocates the device state once. Returns 0 (CPU
+ * decode) if something is unsupported; nothing has run on the GPU then. */
+static int glm5_gpu_decode_prepare(model_t *m) {
+    if (g5d.ready) return g5d.ready > 0;
+    g5d.ready = -1;
+    const char *e = getenv("PICOLM_GLM5_GPU_DECODE");
+    if (glm5_gpu_dev < 0 || (e && atoi(e) == 0)) return 0;
+    const model_config_t *c = &m->config;
+    const model_weights_t *w = &m->weights;
+    const run_state_t *s = &m->state;
+    const char *why = NULL;
+    if (c->glm5_use_dsa) why = "DSA indexer";
+    else if (glm5_noattn_enabled() || glm5_stop_layer() >= 0) why = "diagnostic switch set";
+    else if (c->glm5_hc < 1 || c->glm5_hc > 5) why = "hc streams";
+    else if (c->glm5_n_mla > 0 && (c->glm5_kv_lora != 512 || c->n_heads % 8)) why = "MLA shape";
+    else if (c->glm5_n_kda > 0 && c->glm5_kda_dim != 128) why = "KDA head dim";
+    if (why) { fprintf(stderr, "INFO: GLM-5 decode stays on the CPU (%s)\n", why); return 0; }
+
+    const int D = c->n_embd, S = c->glm5_hc, M = (2 + S) * S, NH = c->n_heads;
+    const int H = c->glm5_n_kda_heads, KD = c->glm5_kda_dim, DI = H * KD, CK = c->ssm_d_conv;
+    const int QL = c->glm5_q_lora, KVL = c->glm5_kv_lora, MHD = c->glm5_mla_head_dim;
+    const int NE = c->n_expert, SFF = c->n_ff_shexp;
+    const int n_trunk = c->n_layer_kv_from_start > 0 && c->n_layer_kv_from_start <= c->n_layers
+                      ? c->n_layer_kv_from_start : c->n_layers;
+    int ok = 1;
+    g5d.L = (g5d_layer_t *)calloc((size_t)n_trunk, sizeof(g5d_layer_t));
+    if (!g5d.L) return 0;
+    g5d.n_trunk = n_trunk;
+    size_t X = (size_t)D;
+    for (int il = 0; il < n_trunk && ok; il++) {
+        const layer_weights_t *lw = &w->layers[il];
+        const glm5_layer_weights_t *gw = &w->glm5[il];
+        g5d_layer_t *L = &g5d.L[il];
+        L->hc_fn[0] = g5d_w(gw->hc_attn_fn, gw->type_hc_attn_fn, S * D, M, &ok);
+        L->hc_fn[1] = g5d_w(gw->hc_ffn_fn, gw->type_hc_ffn_fn, S * D, M, &ok);
+        L->hc_base[0] = g5d_f32(gw->hc_attn_base, (size_t)M, &ok);
+        L->hc_base[1] = g5d_f32(gw->hc_ffn_base, (size_t)M, &ok);
+        L->hc_scale[0] = g5d_f32(gw->hc_attn_scale, 3, &ok);
+        L->hc_scale[1] = g5d_f32(gw->hc_ffn_scale, 3, &ok);
+        L->attn_norm = g5d_f32(s->attn_norm_w[il], (size_t)D, &ok);
+        L->ffn_norm = g5d_f32(s->post_attn_norm_w[il], (size_t)D, &ok);
+        if (c->glm5_layer_mla_ord[il] >= 0) {
+            L->qa = g5d_w(gw->mla_q_a, gw->type_mla_q_a, D, QL, &ok);
+            L->qb = g5d_w(gw->mla_q_b, gw->type_mla_q_b, QL, NH * MHD, &ok);
+            L->kva = g5d_w(gw->mla_kv_a_mqa, gw->type_mla_kv_a_mqa, D, KVL, &ok);
+            L->kb = g5d_heads(gw->mla_k_b, gw->type_mla_k_b, NH, MHD, KVL, &ok);
+            L->vb = g5d_heads(gw->mla_v_b, gw->type_mla_v_b, NH, KVL, MHD, &ok);
+            L->o = g5d_w(lw->attn_output, lw->type_attn_output, NH * MHD, D, &ok);
+            L->qa_norm = g5d_f32(gw->mla_q_a_norm, (size_t)QL, &ok);
+            L->kva_norm = g5d_f32(gw->mla_kv_a_norm, (size_t)KVL, &ok);
+            if ((size_t)NH * KVL > X) X = (size_t)NH * KVL;
+            if ((size_t)NH * MHD > X) X = (size_t)NH * MHD;
+            if ((size_t)QL > X) X = (size_t)QL;
+        } else {
+            if (!s->glm5.kda_state[il] || !s->glm5.kda_conv_state[il]) { ok = 0; break; }
+            L->q = g5d_w(lw->attn_q, lw->type_attn_q, D, DI, &ok);
+            L->k = g5d_w(lw->attn_k, lw->type_attn_k, D, DI, &ok);
+            L->v = g5d_w(lw->attn_v, lw->type_attn_v, D, DI, &ok);
+            L->ga = g5d_w(gw->kda_g_a, gw->type_kda_g_a, D, KD, &ok);
+            L->fa = g5d_w(gw->kda_f_a, gw->type_kda_f_a, D, KD, &ok);
+            L->beta = g5d_w(gw->kda_beta, gw->type_kda_beta, D, H, &ok);
+            L->gb = g5d_w(gw->kda_g_b, gw->type_kda_g_b, KD, DI, &ok);
+            L->fb = g5d_w(gw->kda_f_b, gw->type_kda_f_b, KD, DI, &ok);
+            L->o = g5d_w(lw->attn_output, lw->type_attn_output, DI, D, &ok);
+            L->conv_w[0] = g5d_f32(gw->kda_conv_q, (size_t)CK * DI, &ok);
+            L->conv_w[1] = g5d_f32(gw->kda_conv_k, (size_t)CK * DI, &ok);
+            L->conv_w[2] = g5d_f32(gw->kda_conv_v, (size_t)CK * DI, &ok);
+            L->dt_bias = g5d_f32(gw->kda_dt_bias, (size_t)DI, &ok);
+            L->kda_a = g5d_f32(gw->kda_a, (size_t)H, &ok);
+            L->kda_norm = g5d_f32(gw->kda_norm, (size_t)KD, &ok);
+            L->conv_state = g5d_alloc((size_t)(CK - 1) * 3 * DI, &ok);
+            L->state = g5d_alloc((size_t)H * KD * KD, &ok);
+            if ((size_t)DI > X) X = (size_t)DI;
+        }
+        if (il < c->n_layer_dense_lead) {
+            L->gate = g5d_w(lw->ffn_gate, lw->type_ffn_gate, D, c->n_ffn, &ok);
+            L->up = g5d_w(lw->ffn_up, lw->type_ffn_up, D, c->n_ffn, &ok);
+            L->down = g5d_w(lw->ffn_down, lw->type_ffn_down, c->n_ffn, D, &ok);
+            if ((size_t)c->n_ffn > X) X = (size_t)c->n_ffn;
+        } else {
+            L->router = g5d_w(lw->ffn_gate_inp, lw->type_ffn_gate_inp, D, NE, &ok);
+            if (lw->ffn_gate_shexp) {
+                L->sgate = g5d_w(lw->ffn_gate_shexp, lw->type_ffn_gate_shexp, D, SFF, &ok);
+                L->sup = g5d_w(lw->ffn_up_shexp, lw->type_ffn_up_shexp, D, SFF, &ok);
+                L->sdown = g5d_w(lw->ffn_down_shexp, lw->type_ffn_down_shexp, SFF, D, &ok);
+                if ((size_t)SFF > X) X = (size_t)SFF;
+            }
+        }
+    }
+    g5d.head = g5d_w(w->output, w->type_output, D, c->vocab_size, &ok);
+    g5d.out_norm = g5d_f32(s->output_norm_w, (size_t)D, &ok);
+    if (c->glm5_n_mla > 0) {
+        g5d.kv16 = (uint16_t *)g5d_alloc(((size_t)c->glm5_n_mla * c->max_seq_len * KVL + 1) / 2, &ok);
+        g5d.kv_new = g5d_alloc((size_t)c->glm5_n_mla * KVL, &ok);
+        g5d.kv_rows = (int *)calloc((size_t)c->glm5_n_mla, sizeof(int));
+        if (!g5d.kv_rows) ok = 0;
+        g5d.part = g5d_alloc(picolm_gpu_glm5_mla_part_size(NH, c->max_seq_len) / sizeof(float), &ok);
+    }
+    for (int i = 0; i < 2; i++) g5d.hx[i] = g5d_alloc((size_t)S * D, &ok);
+    g5d.flat = g5d_alloc((size_t)S * D, &ok);
+    g5d.mm = g5d_alloc((size_t)M, &ok);
+    g5d.pc = g5d_alloc((size_t)S + S * S, &ok);
+    g5d.cur = g5d_alloc((size_t)D + NE, &ok);
+    g5d.a = g5d_alloc((size_t)D, &ok);
+    g5d.ffn = g5d_alloc((size_t)D, &ok);
+    for (int i = 0; i < 7; i++) g5d.t[i] = g5d_alloc(X, &ok);
+    g5d.logits = g5d_alloc((size_t)c->vocab_size, &ok);
+    g5d.h_cur = (float *)malloc(((size_t)D + NE) * sizeof(float));
+    g5d.h_out = (float *)malloc((size_t)D * sizeof(float));
+    g5d.h_kv16 = (uint16_t *)malloc((size_t)KVL * 4096 * sizeof(uint16_t));
+    g5d.h_kv = (float *)malloc(((size_t)c->glm5_n_mla * KVL + 1) * sizeof(float));
+    if (!g5d.h_cur || !g5d.h_out || !g5d.h_kv16 || !g5d.h_kv) ok = 0;
+    if (!ok) {
+        fprintf(stderr, "INFO: GLM-5 decode stays on the CPU (a weight type or a GPU allocation is unsupported)\n");
+        return 0;
+    }
+    g5d.ready = 1;
+    fprintf(stderr, "INFO: GLM-5 decode on GPU %d (routed experts on the CPU)\n", glm5_gpu_dev);
+    return 1;
+}
+
+/* Copies the device KDA states to the host if they are ahead. */
+static int glm5_gpu_kda_download(model_t *m) {
+    if (!g5d.host_stale) return 1;
+    const model_config_t *c = &m->config;
+    const size_t DI = (size_t)c->glm5_n_kda_heads * c->glm5_kda_dim;
+    const size_t cs = (size_t)(c->ssm_d_conv - 1) * 3 * DI, st = DI * c->glm5_kda_dim;
+    for (int il = 0; il < g5d.n_trunk; il++) {
+        if (c->glm5_layer_mla_ord[il] >= 0 || !g5d.L[il].state) continue;
+        if (!picolm_gpu_glm5_d2h(glm5_gpu_dev, m->state.glm5.kda_conv_state[il], g5d.L[il].conv_state, cs * sizeof(float)) ||
+            !picolm_gpu_glm5_d2h(glm5_gpu_dev, m->state.glm5.kda_state[il], g5d.L[il].state, st * sizeof(float)))
+            return 0;
+    }
+    g5d.host_stale = 0;
+    return 1;
+}
+
+/* The host is about to read the state (save), or to advance or rewrite it from
+ * position kv_from on (prefill, CPU decode, restore: write = 1). */
+static void glm5_gpu_state_host(model_t *m, int write, int kv_from) {
+    if (g5d.ready <= 0) return;
+    if (!write || g5d.host_stale) {
+        if (!glm5_gpu_kda_download(m)) {
+            fprintf(stderr, "FATAL: GLM-5 GPU decode: KDA state download failed\n");
+            exit(1);
+        }
+    }
+    if (write) {
+        g5d.kda_dev = 0;
+        for (int o = 0; o < m->config.glm5_n_mla; o++)
+            if (g5d.kv_rows[o] > kv_from) g5d.kv_rows[o] = kv_from;
+    }
+}
+
+/* Device latent rows of MLA ordinal ord up to `upto` (exclusive), copied from
+ * the host's F32 cache as F16. Rows past `upto` are left as they are. */
+static int g5d_kv_upload(model_t *m, int ord, int upto) {
+    const model_config_t *c = &m->config;
+    const run_state_t *s = &m->state;
+    const int KVL = c->glm5_kv_lora;
+    if (g5d.kv_rows[ord] > upto) g5d.kv_rows[ord] = upto;
+    const size_t base = (size_t)ord * c->max_seq_len * KVL;
+    for (int r = g5d.kv_rows[ord]; r < upto; r += 4096) {
+        const int nr = upto - r < 4096 ? upto - r : 4096;
+        const size_t n = (size_t)nr * KVL, off = base + (size_t)r * KVL;
+        for (size_t i = 0; i < n; i++) g5d.h_kv16[i] = fp32_to_fp16(s->glm5.mla_kv[off + i]);
+        if (!picolm_gpu_memcpy(g5d.kv16 + off, g5d.h_kv16, n * sizeof(uint16_t), 1, glm5_gpu_dev)) return 0;
+    }
+    g5d.kv_rows[ord] = upto;
+    return 1;
+}
+
+/* Prefill MLA attention of one layer on the GPU (picolm_gpu_glm5_mla_prefill),
+ * once the context reaches PICOLM_GLM5_GPU_ATTN_MIN (2048) positions; below
+ * that the transfers outweigh the CPU's work. Brings the device latent rows of
+ * this layer up to the end of the chunk first (the chunk's rows are already in
+ * the host cache). 0: the CPU runs it. */
+static int glm5_gpu_mla_prefill(model_t *m, int ord, const float *qabs_b, float *ctx_b,
+                                int n_tokens, int start_pos) {
+    static int min_kv = -1;
+    if (min_kv < 0) { const char *e = getenv("PICOLM_GLM5_GPU_ATTN_MIN"); min_kv = e ? atoi(e) : 2048; }
+    if (glm5_gpu_dev < 0 || min_kv <= 0 || start_pos + n_tokens < min_kv) return 0;
+    if (!glm5_gpu_decode_prepare(m)) return 0;
+    const model_config_t *c = &m->config;
+    const int KVL = c->glm5_kv_lora;
+    if (!g5d_kv_upload(m, ord, start_pos + n_tokens)) return 0;
+    return picolm_gpu_glm5_mla_prefill(glm5_gpu_dev, c->n_heads, KVL, n_tokens, start_pos,
+                                       1.0f / sqrtf((float)c->glm5_mla_head_dim),
+                                       g5d.kv16 + (size_t)ord * c->max_seq_len * KVL, qabs_b, ctx_b);
+}
+
+/* Brings the device state to the host's at position pos. */
+static int glm5_gpu_state_device(model_t *m, int pos) {
+    const model_config_t *c = &m->config;
+    const run_state_t *s = &m->state;
+    const int KVL = c->glm5_kv_lora;
+    if (!g5d.kda_dev) {
+        const size_t DI = (size_t)c->glm5_n_kda_heads * c->glm5_kda_dim;
+        const size_t cs = (size_t)(c->ssm_d_conv - 1) * 3 * DI, st = DI * c->glm5_kda_dim;
+        for (int il = 0; il < g5d.n_trunk; il++) {
+            if (c->glm5_layer_mla_ord[il] >= 0 || !g5d.L[il].state) continue;
+            if (!picolm_gpu_memcpy(g5d.L[il].conv_state, s->glm5.kda_conv_state[il], cs * sizeof(float), 1, glm5_gpu_dev) ||
+                !picolm_gpu_memcpy(g5d.L[il].state, s->glm5.kda_state[il], st * sizeof(float), 1, glm5_gpu_dev))
+                return 0;
+        }
+        g5d.kda_dev = 1;
+    }
+    for (int ord = 0; ord < c->glm5_n_mla; ord++)
+        if (!g5d_kv_upload(m, ord, pos)) return 0;
+    return 1;
+}
+
+/* PICOLM_GLM5_GPU_CHECK=1: on the first GPU token, recompute each stage on
+ * the CPU from the GPU's own input and print the relative difference.
+ * Debugging aid; it advances the host state, so the run's output is not
+ * meaningful afterwards. */
+static float *g5d_chk_buf(size_t n) {
+    static float *b; static size_t cap;
+    if (n > cap) { free(b); b = (float *)malloc(n * sizeof(float)); cap = b ? n : 0; }
+    return b;
+}
+
+static void g5d_chk(const char *tag, int il, const float *dev_p, const float *ref, int n) {
+    float *g = g5d_chk_buf((size_t)n * 2);
+    if (!g || !picolm_gpu_glm5_d2h(glm5_gpu_dev, g, dev_p, (size_t)n * sizeof(float))) return;
+    double md = 0, mr = 0;
+    for (int i = 0; i < n; i++) {
+        double d = fabs((double)g[i] - ref[i]), r = fabs((double)ref[i]);
+        if (d > md) md = d;
+        if (r > mr) mr = r;
+    }
+    fprintf(stderr, "[g5chk] l%02d %-10s rel %.2e\n", il, tag, mr > 0 ? md / mr : md);
+}
+
+#define G5D(x) do { if (!(x)) { fail_line = __LINE__; goto fail; } } while (0)
+
+static float *glm5_gpu_forward(model_t *m, int token, int pos) {
+    model_config_t *c = &m->config;
+    model_weights_t *w = &m->weights;
+    run_state_t *s = &m->state;
+    const int dev = glm5_gpu_dev;
+    const int D = c->n_embd, S = c->glm5_hc, NH = c->n_heads, NE = c->n_expert;
+    const int H = c->glm5_n_kda_heads, KD = c->glm5_kda_dim, CK = c->ssm_d_conv;
+    const int QL = c->glm5_q_lora, KVL = c->glm5_kv_lora, MHD = c->glm5_mla_head_dim;
+    const float eps = c->rms_norm_eps;
+    const int n_trunk = c->n_layer_kv_from_start > 0 && c->n_layer_kv_from_start <= c->n_layers
+                      ? c->n_layer_kv_from_start : c->n_layers;
+    const int was_stale = g5d.host_stale;
+    const double t_tok = glm5_prof_mode() ? glm5_prof_now() : 0.0;
+    double t_wait = 0.0;   /* profiled regions inside the token */
+    int fail_line = 0;
+    float **t = g5d.t;
+    static int chk = -1;
+    if (chk < 0) { const char *ce = getenv("PICOLM_GLM5_GPU_CHECK"); chk = ce && atoi(ce) ? 1 : 0; }
+    const int ck = chk == 1;
+    if (ck) chk = 2;
+    if (ck && !glm5_gpu_kda_download(m)) goto fail;   /* the CPU stages start from the device state */
+    const int SD = S * D;
+    float *hin = ck ? (float *)malloc((size_t)SD * 2 * sizeof(float) + (size_t)(D + 64) * sizeof(float)) : NULL;
+    float *cref = hin ? hin + SD : NULL, *pref = hin ? hin + SD + D : NULL;
+    G5D(glm5_gpu_state_device(m, pos));
+    {
+        const size_t rb = gguf_type_row_size(w->type_token_embd, D);
+        dequantize_row((const uint8_t *)w->token_embd + (size_t)token * rb, s->x, D, w->type_token_embd);
+        for (int i = 0; i < S; i++) memcpy(s->glm5.hc_x + (size_t)i * D, s->x, (size_t)D * sizeof(float));
+        G5D(picolm_gpu_memcpy(g5d.hx[0], s->glm5.hc_x, (size_t)S * D * sizeof(float), 1, dev));
+    }
+    int xi = 0;
+    for (int il = 0; il < n_trunk; il++) {
+        const layer_weights_t *lw = &w->layers[il];
+        const glm5_layer_weights_t *gw = &w->glm5[il];
+        const g5d_layer_t *L = &g5d.L[il];
+        const int ord = c->glm5_layer_mla_ord[il];
+
+        G5D(picolm_gpu_glm5_hc_pre(dev, S, D, 1, g5d.hx[xi], g5d.flat, g5d.mm, L->hc_fn[0], L->hc_base[0],
+                                   L->hc_scale[0], eps, c->glm5_hc_eps, c->glm5_sinkhorn_iters, g5d.cur, g5d.pc));
+        if (hin) {
+            G5D(picolm_gpu_glm5_d2h(dev, hin, g5d.hx[xi], (size_t)SD * sizeof(float)));
+            glm5_hc_pre(m, gw, 1, hin, cref, pref, pref + S, s->glm5.hc_scratch);
+            g5d_chk("hc_pre", il, g5d.cur, cref, D);
+            g5d_chk("post/comb", il, g5d.pc, pref, S + S * S);
+        }
+        G5D(picolm_gpu_rmsnorm_dev(g5d.cur, g5d.cur, L->attn_norm, D, eps, dev));
+        if (hin) {
+            G5D(picolm_gpu_glm5_d2h(dev, s->glm5.cur, g5d.cur, (size_t)D * sizeof(float)));
+            if (ord >= 0) glm5_mla_forward(m, gw, lw, s, s->glm5.cur, pos, c->max_seq_len, il, ord, s->glm5.attn_out, NULL);
+            else glm5_kda_forward(m, gw, lw, s, s->glm5.cur, pos, il, s->glm5.attn_out);
+        }
+        if (ord >= 0) {
+            /* t0 = q_a, t1 = q, t2 = qabs, t3 = ctx, t4 = o_concat, t5 = kv */
+            float *kv = g5d.kv_new + (size_t)ord * KVL;
+            G5D(picolm_gpu_matmul_dev(L->qa, t[0], g5d.cur, 1, dev, 0, 0));
+            G5D(picolm_gpu_rmsnorm_dev(t[0], t[0], L->qa_norm, QL, eps, dev));
+            G5D(picolm_gpu_matmul_dev(L->qb, t[1], t[0], 1, dev, 0, 0));
+            G5D(picolm_gpu_matmul_dev_grouped(L->kb, t[2], t[1], NH, dev));
+            G5D(picolm_gpu_matmul_dev(L->kva, kv, g5d.cur, 1, dev, 0, 0));
+            G5D(picolm_gpu_rmsnorm_dev(kv, kv, L->kva_norm, KVL, eps, dev));
+            uint16_t *cache = g5d.kv16 + (size_t)ord * c->max_seq_len * KVL;
+            G5D(picolm_gpu_glm5_kv16(dev, kv, cache + (size_t)pos * KVL, KVL));
+            G5D(picolm_gpu_glm5_mla_attn(dev, NH, KVL, pos + 1, 1.0f / sqrtf((float)MHD),
+                                         cache, t[2], g5d.part, t[3]));
+            G5D(picolm_gpu_matmul_dev_grouped(L->vb, t[4], t[3], NH, dev));
+            G5D(picolm_gpu_matmul_dev(L->o, g5d.a, t[4], 1, dev, 0, 0));
+        } else {
+            /* t0..t4 = q, k, v, z, raw; t5 = [g_a | f_a | beta_raw]; t6 = gated heads */
+            float *ga = t[5], *fa = t[5] + KD, *br = t[5] + 2 * KD;
+            G5D(picolm_gpu_matmul_dev(L->q, t[0], g5d.cur, 1, dev, 0, 0));
+            G5D(picolm_gpu_matmul_dev(L->k, t[1], g5d.cur, 1, dev, 0, 0));
+            G5D(picolm_gpu_matmul_dev(L->v, t[2], g5d.cur, 1, dev, 0, 0));
+            G5D(picolm_gpu_matmul_dev(L->ga, ga, g5d.cur, 1, dev, 0, 0));
+            G5D(picolm_gpu_matmul_dev(L->fa, fa, g5d.cur, 1, dev, 0, 0));
+            G5D(picolm_gpu_matmul_dev(L->beta, br, g5d.cur, 1, dev, 0, 0));
+            G5D(picolm_gpu_matmul_dev(L->gb, t[3], ga, 1, dev, 0, 0));
+            G5D(picolm_gpu_matmul_dev(L->fb, t[4], fa, 1, dev, 0, 0));
+            G5D(picolm_gpu_glm5_kda_step(dev, 1, H, KD, CK, t[0], t[1], t[2], t[3], t[4], br,
+                                         L->conv_w[0], L->conv_w[1], L->conv_w[2], L->dt_bias, L->kda_a,
+                                         L->kda_norm, c->glm5_kda_lower_bound, eps,
+                                         L->conv_state, L->state, t[6]));
+            G5D(picolm_gpu_matmul_dev(L->o, g5d.a, t[6], 1, dev, 0, 0));
+        }
+        if (hin) g5d_chk(ord >= 0 ? "mla" : "kda", il, g5d.a, s->glm5.attn_out, D);
+        G5D(picolm_gpu_glm5_hc_post(dev, S, D, 1, g5d.a, g5d.hx[xi], g5d.pc, g5d.hx[xi ^ 1]));
+        if (hin) {
+            float *ga = g5d_chk_buf((size_t)D * 2) + D;
+            G5D(picolm_gpu_glm5_d2h(dev, ga, g5d.a, (size_t)D * sizeof(float)));
+            G5D(picolm_gpu_glm5_d2h(dev, pref, g5d.pc, (size_t)(S + S * S) * sizeof(float)));
+            float *ref = (float *)malloc((size_t)SD * sizeof(float));
+            glm5_hc_post(m, ga, hin, pref, pref + S, ref);
+            g5d_chk("hc_post", il, g5d.hx[xi ^ 1], ref, SD);
+            free(ref);
+        }
+        xi ^= 1;
+
+        G5D(picolm_gpu_glm5_hc_pre(dev, S, D, 1, g5d.hx[xi], g5d.flat, g5d.mm, L->hc_fn[1], L->hc_base[1],
+                                   L->hc_scale[1], eps, c->glm5_hc_eps, c->glm5_sinkhorn_iters, g5d.cur, g5d.pc));
+        G5D(picolm_gpu_rmsnorm_dev(g5d.cur, g5d.cur, L->ffn_norm, D, eps, dev));
+        if (hin) {
+            G5D(picolm_gpu_glm5_d2h(dev, s->glm5.cur, g5d.cur, (size_t)D * sizeof(float)));
+            if (il < c->n_layer_dense_lead) glm5_dense_ffn(m, lw, s, s->glm5.cur, s->glm5.attn_out);
+            else glm5_moe_ffn(m, gw, lw, s, s->glm5.cur, s->glm5.attn_out, il);
+        }
+        if (il < c->n_layer_dense_lead) {
+            G5D(picolm_gpu_matmul_dev(L->gate, t[0], g5d.cur, 1, dev, 0, 0));
+            G5D(picolm_gpu_matmul_dev(L->up, t[1], g5d.cur, 1, dev, 0, 0));
+            G5D(picolm_gpu_glm5_swiglu(dev, t[0], t[1], c->n_ffn, glm5_clamp_value(c)));
+            G5D(picolm_gpu_matmul_dev(L->down, g5d.a, t[0], 1, dev, 0, 0));
+        } else {
+            G5D(picolm_gpu_matmul_dev(L->router, g5d.cur + D, g5d.cur, 1, dev, 0, 0));
+            double tw = glm5_prof_mode() ? glm5_prof_now() : 0.0;
+            G5D(picolm_gpu_glm5_d2h(dev, g5d.h_cur, g5d.cur, ((size_t)D + NE) * sizeof(float)));
+            if (tw) { glm5_prof_add(GP_GPUW, tw); t_wait += glm5_prof_now() - tw; }
+            if (L->sgate) {   /* queued behind the copy: runs while the CPU does the experts */
+                G5D(picolm_gpu_matmul_dev(L->sgate, t[0], g5d.cur, 1, dev, 0, 0));
+                G5D(picolm_gpu_matmul_dev(L->sup, t[1], g5d.cur, 1, dev, 0, 0));
+                G5D(picolm_gpu_glm5_swiglu(dev, t[0], t[1], c->n_ff_shexp, glm5_clamp_value_shexp(c)));
+                G5D(picolm_gpu_matmul_dev(L->sdown, g5d.a, t[0], 1, dev, 0, 0));
+            } else {
+                G5D(picolm_gpu_device_memset(g5d.a, 0, (size_t)D * sizeof(float), dev));
+            }
+            double te = glm5_prof_mode() ? glm5_prof_now() : 0.0;
+            glm5_moe_ffn_ex(m, gw, lw, s, g5d.h_cur, g5d.h_out, il, g5d.h_cur + D, 0);
+            if (te) { glm5_prof_add(GP_MOE, te); t_wait += glm5_prof_now() - te; }
+            G5D(picolm_gpu_memcpy(g5d.ffn, g5d.h_out, (size_t)D * sizeof(float), 1, dev));
+            G5D(picolm_gpu_glm5_add(dev, g5d.a, g5d.ffn, D));
+        }
+        if (hin) g5d_chk(il < c->n_layer_dense_lead ? "dense" : "moe", il, g5d.a, s->glm5.attn_out, D);
+        G5D(picolm_gpu_glm5_hc_post(dev, S, D, 1, g5d.a, g5d.hx[xi], g5d.pc, g5d.hx[xi ^ 1]));
+        xi ^= 1;
+    }
+    free(hin);
+    G5D(picolm_gpu_glm5_head_in(dev, S, D, g5d.hx[xi], g5d.out_norm, eps, g5d.cur));
+    G5D(picolm_gpu_matmul_dev(g5d.head, g5d.logits, g5d.cur, 1, dev, 0, 0));
+    double th = glm5_prof_mode() ? glm5_prof_now() : 0.0;
+    G5D(picolm_gpu_glm5_d2h(dev, s->logits, g5d.logits, (size_t)c->vocab_size * sizeof(float)));
+    if (th) { glm5_prof_add(GP_GPUW, th); t_wait += glm5_prof_now() - th; }
+    if (c->glm5_n_mla > 0) {
+        G5D(picolm_gpu_glm5_d2h(dev, g5d.h_kv, g5d.kv_new, (size_t)c->glm5_n_mla * KVL * sizeof(float)));
+        for (int ord = 0; ord < c->glm5_n_mla; ord++) {
+            const float *kvh = g5d.h_kv + (size_t)ord * KVL;
+            const size_t off = (size_t)ord * c->max_seq_len * KVL + (size_t)pos * KVL;
+            memcpy(s->glm5.mla_kv + off, kvh, (size_t)KVL * sizeof(float));
+            if (s->glm5.mla_kv16)
+                for (int d = 0; d < KVL; d++) s->glm5.mla_kv16[off + d] = fp32_to_fp16(kvh[d]);
+        }
+    }
+    for (int o = 0; o < c->glm5_n_mla; o++) g5d.kv_rows[o] = pos + 1;
+    g5d.host_stale = 1;
+    if (t_tok) {
+        g_gp.ms[GP_GPU] += glm5_prof_now() - t_tok - t_wait;
+        if (g_gp.tokens++ == 0) atexit(glm5_prof_print);
+    }
+    return s->logits;
+
+fail:
+    if (was_stale) {
+        fprintf(stderr, "FATAL: GLM-5 GPU decode failed at pos %d (model_glm5.c:%d) after earlier "
+                        "GPU tokens; the host KDA state is behind\n", pos, fail_line);
+        exit(1);
+    }
+    fprintf(stderr, "WARN: GLM-5 GPU decode failed at pos %d (model_glm5.c:%d); decoding on the CPU "
+                    "from here on\n", pos, fail_line);
+    g5d.ready = -1;
+    return NULL;
+}
+#undef G5D
+
+/* Prefill of one chunk with the activations on the device: the decode step
+ * above for N tokens at once (GEMMs instead of GEMVs, the KDA tail kernel over
+ * the chunk, tensor-core MLA attention). Only the MoE goes through the host:
+ * the normed input comes down and glm5_moe_ffn_batch() routes it and streams
+ * the experts, as in the CPU prefill. The per-op hybrid copied every
+ * projection's activations both ways instead. PICOLM_GLM5_GPU_PREFILL=0
+ * keeps the old path; PICOLM_GLM5_GPU_PFPROF=1 prints a line per chunk. */
+static struct {
+    int cap;
+    float *hx[2], *flat, *mm, *pc, *cur, *a, *t[7];
+    float *h_x, *h_cur, *h_out, *h_kv;   /* host [cap][S*D], [cap][D] x2, [cap][KVL] */
+} g5p;
+
+static int g5p_alloc(model_t *m, int N) {
+    if (N <= g5p.cap) return 1;
+    if (g5p.cap) return 0;   /* sized once for the largest chunk */
+    const model_config_t *c = &m->config;
+    const int D = c->n_embd, S = c->glm5_hc, M = (2 + S) * S, NH = c->n_heads;
+    int cap = glm5_prefill_max_tokens();
+    if (cap < N) cap = N;
+    size_t X = (size_t)c->glm5_n_kda_heads * c->glm5_kda_dim;
+    if ((size_t)NH * c->glm5_kv_lora > X) X = (size_t)NH * c->glm5_kv_lora;
+    if ((size_t)NH * c->glm5_mla_head_dim > X) X = (size_t)NH * c->glm5_mla_head_dim;
+    if ((size_t)c->n_ffn > X) X = (size_t)c->n_ffn;
+    if ((size_t)c->n_ff_shexp > X) X = (size_t)c->n_ff_shexp;
+    if ((size_t)c->glm5_q_lora > X) X = (size_t)c->glm5_q_lora;
+    int ok = 1;
+    for (int i = 0; i < 2; i++) g5p.hx[i] = g5d_alloc((size_t)cap * S * D, &ok);
+    g5p.flat = g5d_alloc((size_t)cap * S * D, &ok);
+    g5p.mm = g5d_alloc((size_t)cap * M, &ok);
+    g5p.pc = g5d_alloc((size_t)cap * (S + S * S), &ok);
+    g5p.cur = g5d_alloc((size_t)cap * D, &ok);
+    g5p.a = g5d_alloc((size_t)cap * D, &ok);
+    for (int i = 0; i < 7; i++) g5p.t[i] = g5d_alloc((size_t)cap * X, &ok);
+    g5p.h_x = (float *)malloc((size_t)cap * S * D * sizeof(float));
+    g5p.h_cur = (float *)malloc((size_t)cap * D * sizeof(float));
+    g5p.h_out = (float *)malloc((size_t)cap * D * sizeof(float));
+    g5p.h_kv = (float *)malloc((size_t)cap * c->glm5_kv_lora * sizeof(float));
+    if (!g5p.h_x || !g5p.h_cur || !g5p.h_out || !g5p.h_kv) ok = 0;
+    if (!ok) {
+        fprintf(stderr, "INFO: GLM-5 prefill stays on the per-op path (no room for a %d-token chunk on the GPU)\n", cap);
+        return 0;
+    }
+    g5p.cap = cap;
+    return 1;
+}
+
+#define G5D(x) do { if (!(x)) { fail_line = __LINE__; goto fail; } } while (0)
+
+static float *glm5_gpu_prefill(model_t *m, const int *tokens, int N, int start) {
+    model_config_t *c = &m->config;
+    model_weights_t *w = &m->weights;
+    run_state_t *s = &m->state;
+    const int dev = glm5_gpu_dev;
+    const int D = c->n_embd, S = c->glm5_hc, NH = c->n_heads, SD = S * D;
+    const int H = c->glm5_n_kda_heads, KD = c->glm5_kda_dim, DI = H * KD, CK = c->ssm_d_conv;
+    const int QL = c->glm5_q_lora, KVL = c->glm5_kv_lora, MHD = c->glm5_mla_head_dim;
+    const float eps = c->rms_norm_eps;
+    const int n_trunk = c->n_layer_kv_from_start > 0 && c->n_layer_kv_from_start <= c->n_layers
+                      ? c->n_layer_kv_from_start : c->n_layers;
+    const int was_stale = g5d.host_stale;
+    const int prof = getenv("PICOLM_GLM5_GPU_PFPROF") != NULL;
+    const double t0 = prof ? glm5_prof_now() : 0.0;
+    double t_moe = 0.0;
+    int fail_line = 0;
+    float **t = g5p.t;
+    G5D(glm5_gpu_state_device(m, start));
+    {
+        const size_t rb = gguf_type_row_size(w->type_token_embd, D);
+        for (int i = 0; i < N; i++) {
+            float *xi = g5p.h_x + (size_t)i * SD;
+            dequantize_row((const uint8_t *)w->token_embd + (size_t)tokens[i] * rb, xi, D, w->type_token_embd);
+            for (int j = 1; j < S; j++) memcpy(xi + (size_t)j * D, xi, (size_t)D * sizeof(float));
+        }
+        G5D(picolm_gpu_memcpy(g5p.hx[0], g5p.h_x, (size_t)N * SD * sizeof(float), 1, dev));
+    }
+    int xi = 0;
+    for (int il = 0; il < n_trunk; il++) {
+        const layer_weights_t *lw = &w->layers[il];
+        const glm5_layer_weights_t *gw = &w->glm5[il];
+        const g5d_layer_t *L = &g5d.L[il];
+        const int ord = c->glm5_layer_mla_ord[il];
+
+        G5D(picolm_gpu_glm5_hc_pre(dev, S, D, N, g5p.hx[xi], g5p.flat, g5p.mm, L->hc_fn[0], L->hc_base[0],
+                                   L->hc_scale[0], eps, c->glm5_hc_eps, c->glm5_sinkhorn_iters, g5p.cur, g5p.pc));
+        G5D(picolm_gpu_rmsnorm_batched_dev(g5p.cur, g5p.cur, L->attn_norm, D, eps, N, 0, dev));
+        if (ord >= 0) {
+            /* t0 = q_a, t1 = q, t2 = qabs, t3 = kv, t4 = ctx, t5 = o_concat */
+            uint16_t *cache = g5d.kv16 + (size_t)ord * c->max_seq_len * KVL;
+            G5D(picolm_gpu_matmul_dev(L->qa, t[0], g5p.cur, N, dev, 0, 0));
+            G5D(picolm_gpu_rmsnorm_batched_dev(t[0], t[0], L->qa_norm, QL, eps, N, 0, dev));
+            G5D(picolm_gpu_matmul_dev(L->qb, t[1], t[0], N, dev, 0, 0));
+            G5D(picolm_gpu_matmul_dev_grouped_s(L->kb, t[2], t[1], NH, N, NH * MHD, NH * KVL, dev));
+            G5D(picolm_gpu_matmul_dev(L->kva, t[3], g5p.cur, N, dev, 0, 0));
+            G5D(picolm_gpu_rmsnorm_batched_dev(t[3], t[3], L->kva_norm, KVL, eps, N, 0, dev));
+            G5D(picolm_gpu_glm5_kv16(dev, t[3], cache + (size_t)start * KVL, N * KVL));
+            G5D(picolm_gpu_glm5_d2h(dev, g5p.h_kv, t[3], (size_t)N * KVL * sizeof(float)));
+            {
+                const size_t off = (size_t)ord * c->max_seq_len * KVL + (size_t)start * KVL;
+                memcpy(s->glm5.mla_kv + off, g5p.h_kv, (size_t)N * KVL * sizeof(float));
+                if (s->glm5.mla_kv16)
+                    for (size_t i = 0; i < (size_t)N * KVL; i++) s->glm5.mla_kv16[off + i] = fp32_to_fp16(g5p.h_kv[i]);
+                g5d.kv_rows[ord] = start + N;
+            }
+            G5D(picolm_gpu_glm5_mla_prefill_dev(dev, NH, KVL, N, start, 1.0f / sqrtf((float)MHD),
+                                                cache, t[2], t[4]));
+            G5D(picolm_gpu_matmul_dev_grouped_s(L->vb, t[5], t[4], NH, N, NH * KVL, NH * MHD, dev));
+            G5D(picolm_gpu_matmul_dev(L->o, g5p.a, t[5], N, dev, 0, 0));
+        } else {
+            /* t0..t4 = q, k, v, z, raw; t5 = [g_a | f_a | beta_raw] planes; t6 = gated heads */
+            float *ga = t[5], *fa = t[5] + (size_t)N * KD, *br = t[5] + (size_t)2 * N * KD;
+            G5D(picolm_gpu_matmul_dev(L->q, t[0], g5p.cur, N, dev, 0, 0));
+            G5D(picolm_gpu_matmul_dev(L->k, t[1], g5p.cur, N, dev, 0, 0));
+            G5D(picolm_gpu_matmul_dev(L->v, t[2], g5p.cur, N, dev, 0, 0));
+            G5D(picolm_gpu_matmul_dev(L->ga, ga, g5p.cur, N, dev, 0, 0));
+            G5D(picolm_gpu_matmul_dev(L->fa, fa, g5p.cur, N, dev, 0, 0));
+            G5D(picolm_gpu_matmul_dev(L->beta, br, g5p.cur, N, dev, 0, 0));
+            G5D(picolm_gpu_matmul_dev(L->gb, t[3], ga, N, dev, 0, 0));
+            G5D(picolm_gpu_matmul_dev(L->fb, t[4], fa, N, dev, 0, 0));
+            G5D(picolm_gpu_glm5_kda_step(dev, N, H, KD, CK, t[0], t[1], t[2], t[3], t[4], br,
+                                         L->conv_w[0], L->conv_w[1], L->conv_w[2], L->dt_bias, L->kda_a,
+                                         L->kda_norm, c->glm5_kda_lower_bound, eps,
+                                         L->conv_state, L->state, t[6]));
+            G5D(picolm_gpu_matmul_dev(L->o, g5p.a, t[6], N, dev, 0, 0));
+        }
+        G5D(picolm_gpu_glm5_hc_post(dev, S, D, N, g5p.a, g5p.hx[xi], g5p.pc, g5p.hx[xi ^ 1]));
+        xi ^= 1;
+
+        G5D(picolm_gpu_glm5_hc_pre(dev, S, D, N, g5p.hx[xi], g5p.flat, g5p.mm, L->hc_fn[1], L->hc_base[1],
+                                   L->hc_scale[1], eps, c->glm5_hc_eps, c->glm5_sinkhorn_iters, g5p.cur, g5p.pc));
+        G5D(picolm_gpu_rmsnorm_batched_dev(g5p.cur, g5p.cur, L->ffn_norm, D, eps, N, 0, dev));
+        if (il < c->n_layer_dense_lead) {
+            G5D(picolm_gpu_matmul_dev(L->gate, t[0], g5p.cur, N, dev, 0, 0));
+            G5D(picolm_gpu_matmul_dev(L->up, t[1], g5p.cur, N, dev, 0, 0));
+            G5D(picolm_gpu_glm5_swiglu(dev, t[0], t[1], N * c->n_ffn, glm5_clamp_value(c)));
+            G5D(picolm_gpu_matmul_dev(L->down, g5p.a, t[0], N, dev, 0, 0));
+        } else {
+            const double tm = prof ? glm5_prof_now() : 0.0;
+            G5D(picolm_gpu_glm5_d2h(dev, g5p.h_cur, g5p.cur, (size_t)N * D * sizeof(float)));
+            if (L->sgate) {   /* queued behind the copy: runs while the host routes */
+                G5D(picolm_gpu_matmul_dev(L->sgate, t[0], g5p.cur, N, dev, 0, 0));
+                G5D(picolm_gpu_matmul_dev(L->sup, t[1], g5p.cur, N, dev, 0, 0));
+                G5D(picolm_gpu_glm5_swiglu(dev, t[0], t[1], N * c->n_ff_shexp, glm5_clamp_value_shexp(c)));
+                G5D(picolm_gpu_matmul_dev(L->sdown, t[2], t[0], N, dev, 0, 0));
+            }
+            glm5_moe_ffn_batch_ex(m, gw, lw, s, g5p.h_cur, g5p.h_out, N, il, !L->sgate);
+            G5D(picolm_gpu_memcpy(g5p.a, g5p.h_out, (size_t)N * D * sizeof(float), 1, dev));
+            if (L->sgate) G5D(picolm_gpu_glm5_add(dev, g5p.a, t[2], N * D));
+            if (prof) t_moe += glm5_prof_now() - tm;
+        }
+        G5D(picolm_gpu_glm5_hc_post(dev, S, D, N, g5p.a, g5p.hx[xi], g5p.pc, g5p.hx[xi ^ 1]));
+        xi ^= 1;
+    }
+    G5D(picolm_gpu_glm5_head_in(dev, S, D, g5p.hx[xi] + (size_t)(N - 1) * SD, g5d.out_norm, eps, g5d.cur));
+    G5D(picolm_gpu_matmul_dev(g5d.head, g5d.logits, g5d.cur, 1, dev, 0, 0));
+    G5D(picolm_gpu_glm5_d2h(dev, s->logits, g5d.logits, (size_t)c->vocab_size * sizeof(float)));
+    g5d.host_stale = 1;
+    if (prof)
+        fprintf(stderr, "[glm5 gpu prefill] %d tokens at %d: %.1f ms (moe %.1f ms)\n",
+                N, start, glm5_prof_now() - t0, t_moe);
+    return s->logits;
+
+fail:
+    if (was_stale || g5d.host_stale) {
+        fprintf(stderr, "FATAL: GLM-5 GPU prefill failed at pos %d (model_glm5.c:%d) after earlier "
+                        "GPU work; the host KDA state is behind\n", start, fail_line);
+        exit(1);
+    }
+    fprintf(stderr, "WARN: GLM-5 GPU prefill failed at pos %d (model_glm5.c:%d); prefill on the CPU\n",
+            start, fail_line);
+    g5d.kda_dev = 0;   /* the device KDA state may be half way through the chunk */
+    return NULL;
+}
+#undef G5D
+
+static int glm5_gpu_prefill_on(model_t *m) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("PICOLM_GLM5_GPU_PREFILL"); on = !(e && atoi(e) == 0); }
+    if (!on || glm5_gpu_dev < 0 || !glm5_gpu_decode_prepare(m)) return 0;
+    if (m->config.glm5_n_mla > 0 && m->config.n_heads % 32) return 0;   /* tensor-core attention */
+    return 1;
+}
+
+/* >0 while model_forward_prefill_glm5 runs: its per-token fallback stays on
+ * the CPU next to the batched layers. */
+static int g5d_prefill_depth;
+#endif /* PICOLM_GPU */
+
+/* The host state was rewritten (restore, reset) or is about to be read (save).
+ * kv_from: first latent row that changed (a large value: none). No-op without the
+ * GPU decode. */
+void model_glm5_gpu_state_sync(model_t *m, int write, int kv_from) {
+#ifdef PICOLM_GPU
+    glm5_gpu_state_host(m, write, kv_from);
+#else
+    (void)m; (void)write; (void)kv_from;
+#endif
+}
+
 float *model_forward_glm5(model_t *m, int token, int pos)
 {
+#ifdef PICOLM_GPU
+    if (glm5_gpu_dev >= 0 && !g5d_prefill_depth && glm5_gpu_decode_prepare(m)) {
+        float *r = glm5_gpu_forward(m, token, pos);
+        if (r) return r;
+    }
+    glm5_gpu_state_host(m, 1, pos);
+#endif
     model_config_t *c = &m->config;
     model_weights_t *w = &m->weights;
     run_state_t *s = &m->state;
@@ -5352,8 +6177,35 @@ static int glm5_kda_layer_split(const model_t *m, const glm5_layer_weights_t *gw
  * The caller (model_forward_prefill in model_core.c) chunks prompts longer
  * than GLM5_PREFILL_MAX_TOKENS into multiple calls; the KDA recurrent state
  * and MLA latent caches live in the run state and carry across chunks. */
+static float *glm5_prefill(model_t *m, const int *tokens, int n_tokens,
+                           int start_pos, volatile int *interrupt);
+
 float *model_forward_prefill_glm5(model_t *m, const int *tokens, int n_tokens,
                                   int start_pos, volatile int *interrupt)
+{
+#ifdef PICOLM_GPU
+    if (n_tokens > 1 && glm5_gpu_prefill_on(m) && g5p_alloc(m, n_tokens < glm5_prefill_max_tokens()
+                                                         ? n_tokens : glm5_prefill_max_tokens())) {
+        float *r = NULL;
+        while (n_tokens > 0) {
+            const int k = n_tokens < g5p.cap ? n_tokens : g5p.cap;
+            if (!(r = glm5_gpu_prefill(m, tokens, k, start_pos))) break;
+            tokens += k; start_pos += k; n_tokens -= k;
+        }
+        if (n_tokens == 0) return r;
+    }
+    glm5_gpu_state_host(m, 1, start_pos);
+    g5d_prefill_depth++;
+    float *r = glm5_prefill(m, tokens, n_tokens, start_pos, interrupt);
+    g5d_prefill_depth--;
+    return r;
+#else
+    return glm5_prefill(m, tokens, n_tokens, start_pos, interrupt);
+#endif
+}
+
+static float *glm5_prefill(model_t *m, const int *tokens, int n_tokens,
+                           int start_pos, volatile int *interrupt)
 {
     /* PICOLM_POOL_GAPS also covers prefill: the counters are reset here so the
      * report describes this prefill call only (the decode path resets its own).
@@ -5681,6 +6533,9 @@ float *model_forward_prefill_glm5(model_t *m, const int *tokens, int n_tokens,
                                 }
                                 if (ctx_b) {
                                     PFP_BEGIN(tMC);
+#ifdef PICOLM_GPU
+                                    if (!glm5_gpu_mla_prefill(m, mla_ord, qabs_b, ctx_b, n_tokens, start_pos))
+#endif
                                     glm5_mla_attn_batch(c, s, mla_ord, qabs_b, ctx_b,
                                                         n_tokens, start_pos);
                                     PFP_END(tMC, pfk, PF_MLA_CORE);
@@ -5775,6 +6630,18 @@ float *model_forward_prefill_glm5(model_t *m, const int *tokens, int n_tokens,
                  * tail's output projection is deferred so attn_output can be
                  * GEMM'd for all tokens at once below. */
                 PFP_BEGIN(tKT);
+#ifdef PICOLM_GPU
+                /* PICOLM_GPU hybrid: the whole tail on the GPU (one block per
+                 * head, state in shared memory); falls through on failure. */
+                if (!(glm5_gpu_dev >= 0 && n_tokens >= 16 &&
+                      picolm_gpu_glm5_kda_tail(glm5_gpu_dev, n_tokens, H, KD, c->ssm_d_conv,
+                          q_b, k_b, v_b, gb_b, fb_b, beta_b,
+                          (const float *)gw->kda_conv_q, (const float *)gw->kda_conv_k,
+                          (const float *)gw->kda_conv_v, (const float *)gw->kda_dt_bias,
+                          (const float *)gw->kda_a, (const float *)gw->kda_norm,
+                          c->glm5_kda_lower_bound, c->rms_norm_eps,
+                          s->glm5.kda_conv_state[l], s->glm5.kda_state[l], head_b)))
+#endif
                 if (!(glm5_pf_par() && glm5_kda_layer_split(m, gw, s, l, n_tokens, q_b, k_b, v_b, gb_b, fb_b,
                                                           beta_b, conv_b, g_scr, head_b, beta_sh)))
                 for (int t = 0; t < n_tokens; t++) {
@@ -5902,7 +6769,7 @@ float *model_forward_prefill_glm5(model_t *m, const int *tokens, int n_tokens,
                 for (int t = 0; t < n_tokens; t++)
                     glm5_dense_ffn(m, lw, s, cur_b + (size_t)t*D, attn_b + (size_t)t*D);
             } else if (n_tokens > 1 && !getenv("PICOLM_GLM5_MOE_PERTOKEN")) {
-                glm5_moe_ffn_batch(m, gw, lw, s, cur_b, attn_b, n_tokens, l);
+                glm5_moe_ffn_batch_ex(m, gw, lw, s, cur_b, attn_b, n_tokens, l, 1);
             } else {
                 for (int t = 0; t < n_tokens; t++)
                     glm5_moe_ffn(m, gw, lw, s, cur_b + (size_t)t*D, attn_b + (size_t)t*D, l);
@@ -6061,6 +6928,7 @@ size_t model_glm5_kda_state_size(const model_t *m) {
 }
 
 size_t model_glm5_kda_state_save(const model_t *m, uint8_t *buf, size_t buf_size) {
+    if (m->config.is_glm5) model_glm5_gpu_state_sync((model_t *)m, 0, 0x7fffffff);
     const model_config_t *c = &m->config;
     const run_state_t *s = &m->state;
     if (!c->is_glm5) return 0;
@@ -6085,6 +6953,7 @@ size_t model_glm5_kda_state_save(const model_t *m, uint8_t *buf, size_t buf_size
 }
 
 size_t model_glm5_kda_state_restore(model_t *m, const uint8_t *buf, size_t buf_size) {
+    if (m->config.is_glm5) model_glm5_gpu_state_sync(m, 1, 0x7fffffff);
     const model_config_t *c = &m->config;
     run_state_t *s = &m->state;
     if (!c->is_glm5) return 0;
@@ -6122,6 +6991,7 @@ size_t model_glm5_snapshot_size(const model_t *m, int n_pos) {
 }
 
 size_t model_glm5_state_save(const model_t *m, uint8_t *buf, size_t buf_size, int n_pos) {
+    if (m->config.is_glm5) model_glm5_gpu_state_sync((model_t *)m, 0, 0x7fffffff);
     const model_config_t *c = &m->config;
     const run_state_t *s = &m->state;
     if (!c->is_glm5) return 0;
@@ -6166,6 +7036,7 @@ size_t model_glm5_state_save(const model_t *m, uint8_t *buf, size_t buf_size, in
 }
 
 size_t model_glm5_state_restore(model_t *m, const uint8_t *buf, size_t buf_size, int n_pos) {
+    if (m->config.is_glm5) model_glm5_gpu_state_sync(m, 1, 0);
     const model_config_t *c = &m->config;
     run_state_t *s = &m->state;
     if (!c->is_glm5) return 0;
@@ -6215,6 +7086,7 @@ size_t model_glm5_state_restore(model_t *m, const uint8_t *buf, size_t buf_size,
  * they can run as one batched call. Returns the number of weights allowed. */
 int glm5_gpu_allow_weights(model_t *m, int device) {
     const model_config_t *c = &m->config;
+    glm5_gpu_dev = device;
     model_weights_t *w = &m->weights;
     int n = 0;
 #define ALLOW(p) do { if (p) { tensor_gpu_allow((p), device); n++; } } while (0)
@@ -6235,6 +7107,25 @@ int glm5_gpu_allow_weights(model_t *m, int device) {
     }
     ALLOW(w->output);
 #undef ALLOW
+    /* Pin the model mapping, so the prefill's expert streaming DMAs straight
+     * from it at full PCIe speed (pageable mmap'd memory gave ~5 GB/s).
+     * Reads the whole file in once; PICOLM_GPU_PIN=0 skips it. */
+    {
+        const char *e = getenv("PICOLM_GPU_PIN");
+        if (!(e && atoi(e) == 0)) {
+            const double t0 = glm5_prof_now();
+            size_t pinned = 0;
+            const int ns = m->n_splits > 0 ? m->n_splits : 1;
+            for (int i = 0; i < ns; i++) {
+                void *pa = m->n_splits > 0 ? m->splits[i].mmap_addr : m->mmap_addr;
+                size_t ps = m->n_splits > 0 ? m->splits[i].mmap_size : m->mmap_size;
+                if (picolm_gpu_pin_host(pa, ps)) pinned += ps;
+            }
+            if (pinned)
+                fprintf(stderr, "INFO: GLM-5: pinned %.1f GB of model mapping for expert streaming (%.1f s)\n",
+                        pinned / 1e9, (glm5_prof_now() - t0) / 1000.0);
+        }
+    }
     return n;
 }
 #endif

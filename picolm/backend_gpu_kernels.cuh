@@ -130,6 +130,9 @@ __global__ void picolm_iq6_K_gemv_moe(float *y, const int8_t *xq, const float *x
 int picolm_kquant_gemv_w_launch(int which, gpuStream_t stream, float *y,
                                 const int8_t *xq, const float *xd, const void *weights,
                                 int I, int O, int row_bytes);
+int picolm_kquant_gemv_w_launch_g(int which, gpuStream_t stream, float *y,
+                                  const int8_t *xq, const float *xd, const void *weights,
+                                  int I, int O, int row_bytes, int G);
 
 /* The MoE-decode GEMV entry point: blockIdx.y is a slot whose O weight rows
  * start at wtab[slot] (filled on the device by picolm_moe_topk_kernel: a
