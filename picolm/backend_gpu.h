@@ -687,6 +687,7 @@ int picolm_gpu_moe_decode_supported(int qt_gate, int qt_up, int qt_down,
  * picolm_gpu_moe_decode_supported() accepts (see picolm_moe_gemv_launch for
  * the list: the K-quants and the Q8_K-activation IQ types). */
 int picolm_gpu_moe_decode_dev(int device, void *gate_t, void *up_t, void *down_t, void *gi_t,
+                              void *sh_gate_t, void *sh_up_t, void *sh_down_t,
                               const float *logits_dev, const float *x_dev, float *out_dev,
                               int NE, int K, int D, int FF);
 int picolm_gpu_scale_add_dev(float *y, const float *x, float a, int n, int device);

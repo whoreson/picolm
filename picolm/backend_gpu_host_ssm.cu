@@ -410,16 +410,24 @@ picolm_gpu_ssm_l2norm_kernel(float *x, int head_dim, int n_heads,
                               float eps, float extra_scale) {
     int h = (int)gpuBlockIdx_x;
     if (h >= n_heads) return;
-    if (gpuThreadIdx_x != 0) return;
     float *xh = x + (size_t)h * head_dim;
 
-    /* Thread-0 sequential: matches the CPU scalar loop's left-to-right
+    /* Thread-0 sequential sum: matches the CPU scalar loop's left-to-right
      * sum exactly (a parallel tree reduction sums in a different order
-     * and gives a different, non-bit-identical float result). */
-    float nrm = 0.0f;
-    for (int d = 0; d < head_dim; d++) nrm += xh[d] * xh[d];
-    nrm = (1.0f / sqrtf(nrm + eps)) * extra_scale;
-    for (int d = 0; d < head_dim; d++) xh[d] *= nrm;
+     * and gives a different, non-bit-identical float result). The head is
+     * staged in shared memory and scaled by all threads (thread 0 alone:
+     * 5.6 us per call, two calls per SSM layer). */
+    __shared__ float v[256];
+    __shared__ float nrm_sh;
+    for (int d = (int)gpuThreadIdx_x; d < head_dim; d += (int)gpuBlockDim_x) v[d] = xh[d];
+    gpuSyncthreads();
+    if (gpuThreadIdx_x == 0) {
+        float nrm = 0.0f;
+        for (int d = 0; d < head_dim; d++) nrm += v[d] * v[d];
+        nrm_sh = (1.0f / sqrtf(nrm + eps)) * extra_scale;
+    }
+    gpuSyncthreads();
+    for (int d = (int)gpuThreadIdx_x; d < head_dim; d += (int)gpuBlockDim_x) xh[d] = v[d] * nrm_sh;
 }
 
 /* Batched-over-tokens version: identical per-(token,head) computation,
@@ -439,13 +447,20 @@ picolm_gpu_ssm_l2norm_batch_kernel(float *x, int head_dim, int n_heads,
     int h = (int)gpuBlockIdx_x;
     int t = (int)gpuBlockIdx_y;
     if (h >= n_heads || t >= n_tokens) return;
-    if (gpuThreadIdx_x != 0) return;
     float *xh = x + (size_t)t * token_stride + (size_t)h * head_dim;
 
-    float nrm = 0.0f;
-    for (int d = 0; d < head_dim; d++) nrm += xh[d] * xh[d];
-    float nrm_inv = (1.0f / sqrtf(nrm + eps)) * extra_scale;
-    for (int d = 0; d < head_dim; d++) xh[d] *= nrm_inv;
+    /* as picolm_gpu_ssm_l2norm_kernel: thread-0 sum, all threads scale */
+    __shared__ float v[256];
+    __shared__ float nrm_sh;
+    for (int d = (int)gpuThreadIdx_x; d < head_dim; d += (int)gpuBlockDim_x) v[d] = xh[d];
+    gpuSyncthreads();
+    if (gpuThreadIdx_x == 0) {
+        float nrm = 0.0f;
+        for (int d = 0; d < head_dim; d++) nrm += v[d] * v[d];
+        nrm_sh = (1.0f / sqrtf(nrm + eps)) * extra_scale;
+    }
+    gpuSyncthreads();
+    for (int d = (int)gpuThreadIdx_x; d < head_dim; d += (int)gpuBlockDim_x) xh[d] = v[d] * nrm_sh;
 }
 
 /* Device-native, in-place. eps must match the CPU reference (1e-12).
@@ -565,24 +580,29 @@ picolm_gpu_ssm_gated_norm_kernel(float *final_output,
                                   int head_v_dim, int n_v_heads, float eps) {
     int h = (int)gpuBlockIdx_x;
     if (h >= n_v_heads) return;
-    if (gpuThreadIdx_x != 0) return;
-
-    /* Thread-0 sequential: matches the CPU scalar loop's left-to-right
-     * sum exactly (a parallel tree reduction sums in a different order
-     * and gives a different, non-bit-identical float result). */
-    float nrm = 0.0f;
-    for (int d = 0; d < head_v_dim; d++) {
-        float v = ssm_output[(size_t)d * n_v_heads + h];
-        nrm += v * v;
+    /* The sum of squares stays a thread-0 left-to-right loop: it matches the
+     * CPU scalar loop exactly (a tree reduction gives a different float
+     * result). The column is staged in shared memory by all threads first and
+     * the outputs are written by all threads (thread 0 alone took 25 us). */
+    __shared__ float col[256];
+    __shared__ float nrm_sh;
+    for (int d = (int)gpuThreadIdx_x; d < head_v_dim; d += (int)gpuBlockDim_x)
+        col[d] = ssm_output[(size_t)d * n_v_heads + h];
+    gpuSyncthreads();
+    if (gpuThreadIdx_x == 0) {
+        float nrm = 0.0f;
+        for (int d = 0; d < head_v_dim; d++) nrm += col[d] * col[d];
+        nrm_sh = 1.0f / sqrtf(nrm / head_v_dim + eps);
     }
-    nrm = 1.0f / sqrtf(nrm / head_v_dim + eps);
+    gpuSyncthreads();
+    const float nrm = nrm_sh;
 
     int gh = head_map ? head_map[h] : h;
     float *out_h = final_output + (size_t)gh * head_v_dim;
     const float *xb2_h = xb2 + (size_t)h * head_v_dim;
 
-    for (int d = 0; d < head_v_dim; d++) {
-        float v = ssm_output[(size_t)d * n_v_heads + h];
+    for (int d = (int)gpuThreadIdx_x; d < head_v_dim; d += (int)gpuBlockDim_x) {
+        float v = col[d];
         float zv = xb2_h[d];
         float silu_z = zv / (1.0f + expf(-zv));
         out_h[d] = v * nrm * norm_w[d] * silu_z;
@@ -605,23 +625,28 @@ picolm_gpu_ssm_gated_norm_batch_kernel(float *final_output,
     int h = (int)gpuBlockIdx_x;
     int t = (int)gpuBlockIdx_y;
     if (h >= n_v_heads || t >= n_tokens) return;
-    if (gpuThreadIdx_x != 0) return;
 
     const float *so_t = ssm_output + (size_t)t * head_v_dim * n_v_heads;
-
-    float nrm = 0.0f;
-    for (int d = 0; d < head_v_dim; d++) {
-        float v = so_t[(size_t)d * n_v_heads + h];
-        nrm += v * v;
+    /* as picolm_gpu_ssm_gated_norm_kernel: thread-0 sum, all threads write */
+    __shared__ float col[256];
+    __shared__ float nrm_sh;
+    for (int d = (int)gpuThreadIdx_x; d < head_v_dim; d += (int)gpuBlockDim_x)
+        col[d] = so_t[(size_t)d * n_v_heads + h];
+    gpuSyncthreads();
+    if (gpuThreadIdx_x == 0) {
+        float nrm = 0.0f;
+        for (int d = 0; d < head_v_dim; d++) nrm += col[d] * col[d];
+        nrm_sh = 1.0f / sqrtf(nrm / head_v_dim + eps);
     }
-    nrm = 1.0f / sqrtf(nrm / head_v_dim + eps);
+    gpuSyncthreads();
+    const float nrm = nrm_sh;
 
     int gh = head_map ? head_map[h] : h;
     float *out_h = final_output + (size_t)t * n_v_heads * head_v_dim + (size_t)gh * head_v_dim;
     const float *xb2_h = xb2 + (size_t)t * n_v_heads * head_v_dim + (size_t)h * head_v_dim;
 
-    for (int d = 0; d < head_v_dim; d++) {
-        float v = so_t[(size_t)d * n_v_heads + h];
+    for (int d = (int)gpuThreadIdx_x; d < head_v_dim; d += (int)gpuBlockDim_x) {
+        float v = col[d];
         float zv = xb2_h[d];
         float silu_z = zv / (1.0f + expf(-zv));
         out_h[d] = v * nrm * norm_w[d] * silu_z;
@@ -1070,6 +1095,12 @@ picolm_gpu_ssm_vecdot_dev(float *out_dev,
     if (vecdot_serial < 0)
         vecdot_serial = getenv("PICOLM_SSM_VECDOT_SERIAL") ? 1 : 0;
 #ifndef PICOLM_NO_WARP_VECDOT
+    /* F32 (Qwen3.6's ssm_alpha/ssm_beta): a block per head, float4 loads */
+    if (!vecdot_serial && qtype == 0 && dim % 4 == 0 && row_bytes == dim * 4) {
+        picolm_f32_gemv_block<<<(unsigned)n_v_heads, 128, 0, ctx->stream>>>(
+            out_dev, x_dev, (const float *)weights_dev, dim, n_v_heads, head_map_dev);
+        if (gpu_ok(gpuGetLastError(), "ssm vecdot f32 (dev)")) return 1;
+    }
     if (!vecdot_serial && qtype != 12) {   /* Q4_K: serial kernel only */
         dim3 wgrid((unsigned)((n_v_heads + VEC_WARP_HEADS - 1) / VEC_WARP_HEADS), 1, 1);
         picolm_ssm_vecdot_warp_kernel<<<wgrid, 32 * VEC_WARP_HEADS, 0, ctx->stream>>>(

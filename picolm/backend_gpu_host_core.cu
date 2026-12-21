@@ -2339,6 +2339,14 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
         if (!gpu_ok(gpuGetLastError(), "q8 matmul f32 fallback (dev)")) return 0;
         return 1;
     }
+    /* F32 single row (the MoE router at decode): float4 loads, a block per
+     * output. picolm_quant_matmul took 9.5 us for 256 x 2048. */
+    if (t->qtype == GGUF_TYPE_F32 && S == 1 && I % 4 == 0 && (x_stride <= 0 || x_stride == I)) {
+        gpu_dispatch_print("matmul_f32_gemv_dev");
+        picolm_f32_gemv_block<<<(unsigned)O, 128, 0, ctx->stream>>>(y_dev, x_dev, (const float *)t->weights, I, O, NULL);
+        if (!gpu_ok(gpuGetLastError(), "f32 gemv (dev)")) return 0;
+        return 1;
+    }
     /* Non-Q8_0 types: use per-thread dequant + F32 accumulation */
     gpu_dispatch_print("matmul_quant_dev");
     dim3 grid((unsigned)O, (unsigned)S);
@@ -3460,28 +3468,44 @@ picolm_gpu_moe_decode_supported(int qt_gate, int qt_up, int qt_down,
 
 /* MoE decode step from VRAM-resident experts (one token), all on the stream:
  * top-K of the router logits (+ the shared gate sigmoid(x . gi)), gate and up
- * over the K experts in one GEMV launch each, SwiGLU, down, then out =
- * sum_k w_k * down_k + gate * out, where out holds the shared expert's output
- * on entry (its gate tensor gi NULL: weight 1). Any expert type
- * picolm_gpu_moe_decode_supported() accepts (the K-quants Q2_K..Q6_K and the
- * Q8_K-activation IQ types, through picolm_moe_gemv_launch). */
+ * of all slots in one GEMV launch, SwiGLU, down in one launch, then out =
+ * sum_k w_k * down_k + gate * shared. Any expert type picolm_gpu_moe_decode_supported()
+ * accepts (the K-quants Q2_K..Q6_K and the Q8_K-activation IQ types, through
+ * picolm_moe_gemv_launch). With sh_gate/sh_up/sh_down of the routed experts'
+ * shapes and types (Qwen3.5/3.6), the shared expert is slot K of the same
+ * launches; otherwise (NULL) out holds the shared expert's output on entry.
+ * gi NULL: gate 1. */
 extern "C" int
 picolm_gpu_moe_decode_dev(int device, void *gate_t, void *up_t, void *down_t, void *gi_t,
+                          void *sh_gate_t, void *sh_up_t, void *sh_down_t,
                           const float *logits_dev, const float *x_dev, float *out_dev,
                           int NE, int K, int D, int FF) {
     picolm_gpu_tensor_t *tg = (picolm_gpu_tensor_t *)gate_t, *tu = (picolm_gpu_tensor_t *)up_t,
                         *td = (picolm_gpu_tensor_t *)down_t, *gi = (picolm_gpu_tensor_t *)gi_t;
+    picolm_gpu_tensor_t *sg_t = (picolm_gpu_tensor_t *)sh_gate_t, *su_t = (picolm_gpu_tensor_t *)sh_up_t,
+                        *sd_t = (picolm_gpu_tensor_t *)sh_down_t;
     if (!tg || !tu || !td || !picolm_gpu_moe_decode_supported((int)tg->qtype, (int)tu->qtype, (int)td->qtype,
                                                               NE, K, D, FF) || (gi && gi->qtype != 0)) return 0;
     const int wg = kquant_which(tg->qtype), wu = kquant_which(tu->qtype), wd = kquant_which(td->qtype);
+    /* the slot tables hold a stride per projection: gate and up share the type
+     * for the single fused launch (gate and up of every slot in one launch),
+     * else the two projections take their own launches; the shared expert,
+     * when fused in as slot K, must match the routed experts' types and shapes */
+    const int gu_same = wg == wu;
+    const int fused = sg_t && su_t && sd_t &&
+                      sg_t->qtype == tg->qtype && su_t->qtype == tu->qtype &&
+                      sd_t->qtype == td->qtype && sg_t->I == D && sg_t->O == FF &&
+                      su_t->I == D && su_t->O == FF && sd_t->I == FF && sd_t->O == D;
+    if (sg_t && !fused) return 0;   /* the caller computes the shared expert itself */
+    const int S = K + (fused ? 1 : 0);
     gpu_device_ctx_t *ctx = find_ctx(device);
     if (!ctx || !select_ctx(ctx)) return 0;
     const int di = device < PICOLM_GPU_MAX_DEVICES ? device : 0;
-    /* Q8_K xq [D], hq [K][FF] first (8-byte loads) | ids[16] w[16] sg[4] | gate, up [K][FF] |
-     * down [K][D] | xd, hd, bsums */
-    const size_t nsx = D / 256, nsh = (size_t)K * FF / 256;
-    const size_t bytes = 36 * 4 + ((size_t)2 * K * FF + (size_t)K * D + nsx + nsh) * 4 +
-                         (nsx > nsh ? nsx : nsh) * 32 + D + (size_t)K * FF + 64;
+    /* Q8_K xq [D], hq [S][FF] first (8-byte loads) | tables tab_gu[2S] tab_d[S] | ids[16] w[16] sg[4] |
+     * gate, up [S][FF] (up right after gate: one launch writes both) | down [S][D] | xd, hd, bsums */
+    const size_t nsx = D / 256, nsh = (size_t)S * FF / 256;
+    const size_t bytes = (size_t)D + (size_t)S * FF + 3 * 17 * sizeof(void *) + 36 * 4 +
+                         ((size_t)2 * S * FF + (size_t)S * D + nsx + nsh) * 4 + (nsx > nsh ? nsx : nsh) * 32 + 64;
     static uint8_t *buf[PICOLM_GPU_MAX_DEVICES]; static size_t cap[PICOLM_GPU_MAX_DEVICES];
     if (cap[di] < bytes) {
         if (buf[di]) gpuFree(buf[di]);
@@ -3490,21 +3514,35 @@ picolm_gpu_moe_decode_dev(int device, void *gate_t, void *up_t, void *down_t, vo
         cap[di] = bytes;
     }
     int8_t *xq = (int8_t *)buf[di], *hq = xq + D;
-    int *ids = (int *)(hq + (size_t)K * FF);
-    float *w = (float *)(ids + 16), *sg = w + 16, *dg = sg + 4, *du = dg + (size_t)K * FF, *dn = du + (size_t)K * FF;
-    float *xd = dn + (size_t)K * D, *hd = xd + nsx;
+    const void **tab_gu = (const void **)(hq + (size_t)S * FF);
+    const void **tab_d = tab_gu + 2 * S;
+    int *ids = (int *)(tab_d + S);
+    float *w = (float *)(ids + 16), *sg = w + 16, *dg = sg + 4, *du = dg + (size_t)S * FF, *dn = du + (size_t)S * FF;
+    float *xd = dn + (size_t)S * D, *hd = xd + nsx;
     int16_t *bs = (int16_t *)(hd + nsh);
-    picolm_moe_topk_kernel<<<1, 256, 0, ctx->stream>>>(logits_dev, NE, K, x_dev, gi ? (const float *)gi->weights : NULL,
-                                                        D, ids, w, sg);
+    const size_t gstride = (size_t)FF * tg->row_bytes, ustride = (size_t)FF * tu->row_bytes,
+                 dstride = (size_t)D * td->row_bytes;
+    const float *giw = gi ? (const float *)gi->weights : NULL;
+#define MOE_TOPK(NV) picolm_moe_topk_kernel<NV><<<1, 256, 0, ctx->stream>>>(logits_dev, NE, K, x_dev, giw, D, ids, w, sg, \
+        (const uint8_t *)tg->weights, (const uint8_t *)tu->weights, (const uint8_t *)td->weights, gstride, ustride, dstride, \
+        fused ? sg_t->weights : NULL, fused ? su_t->weights : NULL, fused ? sd_t->weights : NULL, tab_gu, tab_d)
+    if (NE <= 256) MOE_TOPK(8); else MOE_TOPK(32);
+#undef MOE_TOPK
     picolm_quantize_q8_K<<<dim3((unsigned)nsx, 1), 256, 0, ctx->stream>>>(xd, xq, bs, x_dev, D, 1);
-    if (!picolm_moe_gemv_launch(wg, ctx->stream, dg, xq, xd, bs, tg->weights, D, FF, (int)tg->row_bytes, ids, K, 1) ||
-        !picolm_moe_gemv_launch(wu, ctx->stream, du, xq, xd, bs, tu->weights, D, FF, (int)tu->row_bytes, ids, K, 1))
-        return 0;
-    const size_t m = (size_t)K * FF;
+    if (gu_same) {
+        /* gate and up of every slot in one launch: tab_gu[0..S) gate -> dg, [S..2S) up -> du */
+        if (!picolm_moe_gemv_launch(wg, ctx->stream, dg, xq, xd, bs, tab_gu, D, FF, (int)tg->row_bytes, 2 * S, 1))
+            return 0;
+    } else {
+        if (!picolm_moe_gemv_launch(wg, ctx->stream, dg, xq, xd, bs, tab_gu, D, FF, (int)tg->row_bytes, S, 1) ||
+            !picolm_moe_gemv_launch(wu, ctx->stream, du, xq, xd, bs, tab_gu + S, D, FF, (int)tu->row_bytes, S, 1))
+            return 0;
+    }
+    const size_t m = (size_t)S * FF;
     picolm_silu_mul<<<(unsigned)((m + 255) / 256), 256, 0, ctx->stream>>>(dg, du, m);
-    picolm_quantize_q8_K<<<dim3((unsigned)(FF / 256), (unsigned)K), 256, 0, ctx->stream>>>(hd, hq, bs, dg, FF, K);
-    if (!picolm_moe_gemv_launch(wd, ctx->stream, dn, hq, hd, bs, td->weights, FF, D, (int)td->row_bytes, ids, K, 0))
+    picolm_quantize_q8_K<<<dim3((unsigned)(FF / 256), (unsigned)S), 256, 0, ctx->stream>>>(hd, hq, bs, dg, FF, S);
+    if (!picolm_moe_gemv_launch(wd, ctx->stream, dn, hq, hd, bs, tab_d, FF, D, (int)td->row_bytes, S, 0))
         return 0;
-    picolm_moe_combine_kernel<<<(unsigned)((D + 255) / 256), 256, 0, ctx->stream>>>(out_dev, dn, w, sg, K, D);
+    picolm_moe_combine_kernel<<<(unsigned)((D + 255) / 256), 256, 0, ctx->stream>>>(out_dev, dn, w, sg, K, D, fused);
     return gpu_ok(gpuGetLastError(), "moe decode (dev)");
 }

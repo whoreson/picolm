@@ -1938,15 +1938,14 @@ picolm_gpu_residual_add_kernel(float *out, const float *a, const float *b, int n
 __global__ void
 picolm_gpu_qg_deinterleave_kernel(const float *raw, float *out_q, float *out_g,
                                    int n_heads, int head_dim) {
-    int h = gpuBlockIdx_x * gpuBlockDim_x + gpuThreadIdx_x;
-    if (h >= n_heads) return;
+    /* one thread per element (it was one per head: 16 threads for Qwen3.6,
+     * 38 us per attention layer) */
+    const int i = (int)(gpuBlockIdx_x * gpuBlockDim_x + gpuThreadIdx_x);
+    if (i >= n_heads * head_dim) return;
+    const int h = i / head_dim, d = i % head_dim;
     const float *src = raw + (size_t)h * 2 * head_dim;
-    float *dst_q = out_q + (size_t)h * head_dim;
-    float *dst_g = out_g + (size_t)h * head_dim;
-    for (int d = 0; d < head_dim; d++) {
-        dst_q[d] = src[d];           /* Q portion */
-        dst_g[d] = src[head_dim + d]; /* Gate portion */
-    }
+    out_q[i] = src[d];             /* Q portion */
+    out_g[i] = src[head_dim + d];  /* Gate portion */
 }
 
 /* Elementwise sigmoid-multiply kernel: out[i] = a[i] * sigmoid(g[i])
@@ -2294,7 +2293,7 @@ picolm_gpu_qg_deinterleave_dev(const float *raw_dev, float *out_q_dev,
     gpu_device_ctx_t *ctx = find_ctx(device);
     if (!ctx || !select_ctx(ctx)) return 0;
     int n_threads = 256;
-    int n_blocks = min((n_heads + n_threads - 1) / n_threads, 256);
+    int n_blocks = (n_heads * head_dim + n_threads - 1) / n_threads;
     picolm_gpu_qg_deinterleave_kernel<<<n_blocks, n_threads, 0, ctx->stream>>>(
         raw_dev, out_q_dev, out_g_dev, n_heads, head_dim);
     if (!gpu_ok(gpuGetLastError(), "qg_deinterleave kernel")) return 0;

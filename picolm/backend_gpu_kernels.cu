@@ -1028,23 +1028,24 @@ __device__ static inline float gemvw_warp_sum(float v) {
  * bytes l = 8*(u&3)..+7: the ql bytes give values l+32h.. (low nibbles, qh
  * bits 2h) and l+64+32h.. (high nibbles, qh bits 4+2h) of the chunk, eight
  * values each, all in one 16-value scale group. */
-/* MoE decode (picolm_moe_gemv_launch): blockIdx.y is the routed slot, the
- * weights are expert ids[slot]'s O rows of the stacked expert tensor; the
- * input is shared by every slot (gate/up, x_shared != 0) or slot-major (down).
+/* MoE decode (picolm_moe_gemv_launch): blockIdx.y is a slot whose O weight rows
+ * start at wtab[slot] (filled on the device by picolm_moe_topk_kernel: a routed
+ * expert's slice, or the shared expert); the input is shared by every slot
+ * (gate/up, x_shared != 0) or slot-major (down).
  *
  * NOTE: the K-quant block-per-row kernels (picolm_q3_K_gemv_row,
  * picolm_q2_K_gemv_row) apply this inline because they also have to shift
  * xbsums; the others use the macro. The macro is defined before every user
  * (picolm_q6_K_gemv_w, gemvw_q45_row, picolm_iq6_K_gemv, picolm_iq_gemv). */
 #define KQW_MOE_OFFSETS() do { const int g_ = (int)gpuBlockIdx_y; \
-    weights = (const uint8_t *)weights + (size_t)ids[g_] * O * row_bytes; \
+    weights = wtab[g_]; \
     if (!x_shared) { xq += (size_t)g_ * I; xd += (size_t)g_ * (I / 256); } \
     y += (size_t)g_ * O; } while (0)
 
 template <int wpr, bool MOE>
 __device__ static inline void
 gemvw_q6_row(float *y, const int8_t *xq, const float *xd, const void *weights, int I, int O, int row_bytes,
-             const int *ids, int x_shared) {
+             const void *const *wtab, int x_shared) {
     const int lane = (int)(gpuThreadIdx_x & 31), warp = (int)(gpuThreadIdx_x >> 5);
     const int o = (int)gpuBlockIdx_x * (GEMVW_ROWS / wpr) + warp / wpr, ws = warp % wpr;
     __shared__ float part[GEMVW_ROWS];
@@ -1122,7 +1123,7 @@ __device__ static inline void gemvw_scale_min(int j, uint32_t w1, uint32_t w2, u
 template <int Q5, int wpr, bool MOE = false>
 __device__ static inline void
 gemvw_q45_row(float *y, const int8_t *xq, const float *xd, const void *weights,
-               int I, int O, int row_bytes, const int *ids = NULL, int x_shared = 0) {
+               int I, int O, int row_bytes, const void *const *wtab = NULL, int x_shared = 0) {
     const int lane = (int)(gpuThreadIdx_x & 31), warp = (int)(gpuThreadIdx_x >> 5);
     const int o = (int)gpuBlockIdx_x * (GEMVW_ROWS / wpr) + warp / wpr, ws = warp % wpr;
     __shared__ float part[GEMVW_ROWS];
@@ -1246,7 +1247,7 @@ __device__ static inline int gemv_q3k_scale(const uint8_t *b, int s) {
 template <bool MOE>
 __device__ static inline void
 picolm_q3_K_gemv_row(float *y, const int8_t *xq, const float *xd, const void *weights,
-                     int I, int O, int row_bytes, const int *ids, int x_shared) {
+                     int I, int O, int row_bytes, const void *const *wtab, int x_shared) {
     const int lane = (int)(gpuThreadIdx_x & 31);
     const int warp = (int)(gpuThreadIdx_x >> 5);
     const int tid  = warp * 32 + lane;
@@ -1347,7 +1348,7 @@ template <bool MOE>
 __device__ static inline void
 picolm_q2_K_gemv_row(float *y, const int8_t *xq, const float *xd, int16_t *xbsums,
                      const void *weights, int I, int O, int row_bytes,
-                     const int *ids, int x_shared) {
+                     const void *const *wtab, int x_shared) {
     const int lane = (int)(gpuThreadIdx_x & 31);
     const int warp = (int)(gpuThreadIdx_x >> 5);
     const int tid  = warp * 32 + lane;
@@ -1355,7 +1356,7 @@ picolm_q2_K_gemv_row(float *y, const int8_t *xq, const float *xd, int16_t *xbsum
     if (o >= O) return;
     if (MOE) {
         const int g_ = (int)gpuBlockIdx_y;
-        weights = (const uint8_t *)weights + (size_t)ids[g_] * O * row_bytes;
+        weights = wtab[g_];
         if (!x_shared) {
             xq += (size_t)g_ * I; xd += (size_t)g_ * (I / 256);
             xbsums += (size_t)g_ * (I / 256) * 16;
@@ -1439,35 +1440,35 @@ picolm_q2_K_gemv(float *y,
  * kernels the same way. */
 template <int which, int wpr>
 __global__ void __launch_bounds__(32 * GEMVW_ROWS)
-picolm_kq_gemv_moe_w(float *y, const int8_t *xq, const float *xd, const void *weights,
-                     int I, int O, int row_bytes, const int *ids, int x_shared) {
-    if (which == 6) gemvw_q6_row<wpr, true>(y, xq, xd, weights, I, O, row_bytes, ids, x_shared);
-    else gemvw_q45_row<which == 5, wpr, true>(y, xq, xd, weights, I, O, row_bytes, ids, x_shared);
+picolm_kq_gemv_moe_w(float *y, const int8_t *xq, const float *xd, const void *const *wtab,
+                     int I, int O, int row_bytes, int x_shared) {
+    if (which == 6) gemvw_q6_row<wpr, true>(y, xq, xd, NULL, I, O, row_bytes, wtab, x_shared);
+    else gemvw_q45_row<which == 5, wpr, true>(y, xq, xd, NULL, I, O, row_bytes, wtab, x_shared);
 }
 
 __global__ void __launch_bounds__(32 * GEMV_WARPS)
 picolm_kq_gemv_moe_b(float *y, const int8_t *xq, const float *xd, const int16_t *xbsums,
-                      const void *weights, int I, int O, int row_bytes, const int *ids,
+                      const void *const *wtab, int I, int O, int row_bytes,
                       int x_shared, int which) {
-    if (which == 3) picolm_q3_K_gemv_row<true>(y, xq, xd, weights, I, O, row_bytes, ids, x_shared);
-    else            picolm_q2_K_gemv_row<true>(y, xq, xd, (int16_t *)xbsums, weights, I, O, row_bytes, ids, x_shared);
+    if (which == 3) picolm_q3_K_gemv_row<true>(y, xq, xd, NULL, I, O, row_bytes, wtab, x_shared);
+    else            picolm_q2_K_gemv_row<true>(y, xq, xd, (int16_t *)xbsums, NULL, I, O, row_bytes, wtab, x_shared);
 }
 
 static int picolm_kquant_gemv_moe_launch(int which, gpuStream_t stream, float *y, const int8_t *xq, const float *xd,
-                                  const int16_t *xbsums, const void *weights, int I, int O, int row_bytes,
-                                  const int *ids, int K, int x_shared) {
+                                  const int16_t *xbsums, const void *const *wtab, int I, int O, int row_bytes,
+                                  int K, int x_shared) {
     if (which == 2 || which == 3) {
         dim3 grid((unsigned)O, (unsigned)K);
-        picolm_kq_gemv_moe_b<<<grid, 32 * GEMV_WARPS, 0, stream>>>(y, xq, xd, xbsums, weights, I, O, row_bytes,
-                                                                    ids, x_shared, which);
+        picolm_kq_gemv_moe_b<<<grid, 32 * GEMV_WARPS, 0, stream>>>(y, xq, xd, xbsums, wtab, I, O, row_bytes,
+                                                                    x_shared, which);
         return 1;
     }
     int wpr = which == 6 ? (O <= 2048 ? 2 : 4) : (I >= 8192 || O <= 2048 ? 2 : 1);
     dim3 grid((unsigned)((O + GEMVW_ROWS / wpr - 1) / (GEMVW_ROWS / wpr)), (unsigned)K);
 #define GEMVM_GO(W) \
-    (wpr == 1 ? picolm_kq_gemv_moe_w<W, 1><<<grid, 32 * GEMVW_ROWS, 0, stream>>>(y, xq, xd, weights, I, O, row_bytes, ids, x_shared) : \
-     wpr == 2 ? picolm_kq_gemv_moe_w<W, 2><<<grid, 32 * GEMVW_ROWS, 0, stream>>>(y, xq, xd, weights, I, O, row_bytes, ids, x_shared) : \
-                picolm_kq_gemv_moe_w<W, 4><<<grid, 32 * GEMVW_ROWS, 0, stream>>>(y, xq, xd, weights, I, O, row_bytes, ids, x_shared))
+    (wpr == 1 ? picolm_kq_gemv_moe_w<W, 1><<<grid, 32 * GEMVW_ROWS, 0, stream>>>(y, xq, xd, wtab, I, O, row_bytes, x_shared) : \
+     wpr == 2 ? picolm_kq_gemv_moe_w<W, 2><<<grid, 32 * GEMVW_ROWS, 0, stream>>>(y, xq, xd, wtab, I, O, row_bytes, x_shared) : \
+                picolm_kq_gemv_moe_w<W, 4><<<grid, 32 * GEMVW_ROWS, 0, stream>>>(y, xq, xd, wtab, I, O, row_bytes, x_shared))
     if (which == 4)      GEMVM_GO(4);
     else if (which == 5) GEMVM_GO(5);
     else if (which == 6) GEMVM_GO(6);
@@ -1478,63 +1479,104 @@ static int picolm_kquant_gemv_moe_launch(int which, gpuStream_t stream, float *y
 
 /* Softmax over the NE router logits, the top K (ties: lower index), their
  * weights renormalised to sum 1 -- as moe_forward_impl -- and the shared
- * expert's gate sigmoid(x . gi) (gi NULL: 1). One block of 256 threads. */
+ * expert's gate sigmoid(x . gi) (gi NULL: 1). It also fills the GEMVs' weight
+ * tables: tab_gu = {gate of the K experts, [shared gate], up of the K,
+ * [shared up]}, tab_d = {down of the K, [shared down]} (shared: shg != NULL).
+ * One block of 256 threads: all of them for the dot product, then warp 0 does
+ * the top-K in registers (NV logits per lane, NE <= 32 * NV). */
+template <int NV>
 __global__ void __launch_bounds__(256)
 picolm_moe_topk_kernel(const float *logits, int NE, int K, const float *x, const float *gi, int D,
-                       int *ids, float *w, float *sg) {
-    __shared__ float sv[256]; __shared__ int si[256];
-    __shared__ float sel_l[16];
-    const int tid = (int)gpuThreadIdx_x;
-    unsigned char taken[4] = {0, 0, 0, 0};   /* this thread's experts tid, tid+256, ... (NE <= 1024) */
-    float mx = -INFINITY;
-    for (int e = tid; e < NE; e += 256) mx = fmaxf(mx, logits[e]);
-    sv[tid] = mx; gpuSyncthreads();
-    for (int st = 128; st > 0; st >>= 1) { if (tid < st) sv[tid] = fmaxf(sv[tid], sv[tid + st]); gpuSyncthreads(); }
-    const float gmax = sv[0]; gpuSyncthreads();
+                       int *ids, float *w, float *sg,
+                       const uint8_t *bg, const uint8_t *bu, const uint8_t *bd, size_t gs, size_t us, size_t ds,
+                       const void *shg, const void *shu, const void *shd, const void **tab_gu, const void **tab_d) {
+    __shared__ float dsum[8];
+    const int tid = (int)gpuThreadIdx_x, lane = tid & 31, warp = tid >> 5;
+    float dot = 0.0f;
+    if (gi) for (int d = tid; d < D; d += 256) dot += x[d] * gi[d];
+    for (int m = 16; m > 0; m >>= 1) dot += gpuShflXorSync(0xFFFFFFFFu, dot, m);
+    if (lane == 0) dsum[warp] = dot;
+    gpuSyncthreads();
+    if (warp) return;
+    float lv[NV];
+#pragma unroll
+    for (int j = 0; j < NV; j++) lv[j] = 32 * j + lane < NE ? logits[32 * j + lane] : -INFINITY;
+    float gmax = -INFINITY, sum = 0.0f, sel = 0.0f;
+    int myid = 0;
     for (int k = 0; k < K; k++) {
         float bv = -INFINITY; int bi = 0x7fffffff;
-        for (int e = tid, q = 0; e < NE; e += 256, q++)
-            if (!taken[q] && (logits[e] > bv || (logits[e] == bv && e < bi))) { bv = logits[e]; bi = e; }
-        sv[tid] = bv; si[tid] = bi; gpuSyncthreads();
-        for (int st = 128; st > 0; st >>= 1) {
-            if (tid < st && (sv[tid + st] > sv[tid] || (sv[tid + st] == sv[tid] && si[tid + st] < si[tid]))) {
-                sv[tid] = sv[tid + st]; si[tid] = si[tid + st];
-            }
-            gpuSyncthreads();
+#pragma unroll
+        for (int j = 0; j < NV; j++) if (lv[j] > bv) { bv = lv[j]; bi = 32 * j + lane; }   /* j ascending: lower index on ties */
+        for (int m = 16; m > 0; m >>= 1) {
+            const float ov = gpuShflXorSync(0xFFFFFFFFu, bv, m);
+            const int oi = gpuShflXorSync(0xFFFFFFFFu, bi, m);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
-        const int win = si[0];
-        if (tid == 0) { ids[k] = win; sel_l[k] = sv[0]; }
-        if (win % 256 == tid) taken[win / 256] = 1;
-        gpuSyncthreads();
-    }
-    /* weights: p_i / sum_top p = exp(l_i - max) / sum_top exp(l - max) */
-    if (tid == 0) {
-        float sum = 0.0f;
-        for (int k = 0; k < K; k++) sum += expf(sel_l[k] - gmax);
-        const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
-        for (int k = 0; k < K; k++) w[k] = expf(sel_l[k] - gmax) * inv;
-    }
-    if (sg) {
-        /* shared expert gate: sigmoid(x . gi), one warp */
-        if (tid < 32) {
-            float acc = 0.0f;
-            for (int d = tid; d < D; d += 32) acc += x[d] * gi[d];
-            for (int m = 16; m > 0; m >>= 1) acc += gpuShflXorSync(0xFFFFFFFFu, acc, m);
-            if (tid == 0) *sg = 1.0f / (1.0f + expf(-acc));
+        if ((bi & 31) == lane) {
+#pragma unroll
+            for (int j = 0; j < NV; j++) if (32 * j + lane == bi) lv[j] = -INFINITY;
         }
+        if (k == 0) gmax = bv;
+        const float p = expf(bv - gmax);
+        sum += p;
+        if (lane == k) { myid = bi; sel = p; }
+    }
+    const int S = K + (shg ? 1 : 0);
+    if (lane < K) {
+        ids[lane] = myid;
+        w[lane] = sel * (sum > 0.0f ? 1.0f / sum : 0.0f);
+        tab_gu[lane] = bg + (size_t)myid * gs;
+        tab_gu[S + lane] = bu + (size_t)myid * us;
+        tab_d[lane] = bd + (size_t)myid * ds;
+    }
+    if (lane == 0) {
+        if (shg) { tab_gu[K] = shg; tab_gu[S + K] = shu; tab_d[K] = shd; }
+        float g = 0.0f;
+        for (int j = 0; j < 8; j++) g += dsum[j];
+        *sg = gi ? 1.0f / (1.0f + expf(-g)) : 1.0f;
     }
 }
+template __global__ void picolm_moe_topk_kernel<8>(const float *, int, int, const float *, const float *, int, int *, float *,
+    float *, const uint8_t *, const uint8_t *, const uint8_t *, size_t, size_t, size_t, const void *, const void *, const void *,
+    const void **, const void **);
+template __global__ void picolm_moe_topk_kernel<32>(const float *, int, int, const float *, const float *, int, int *, float *,
+    float *, const uint8_t *, const uint8_t *, const uint8_t *, size_t, size_t, size_t, const void *, const void *, const void *,
+    const void **, const void **);
 
 /* out[d] = sum_k w[k] * dwn[k][d] + sg * out[d] (out holds the shared expert's
- * output on entry; sg NULL: gate 1). One block per output element run. */
+ * output on entry; sg NULL: gate 1), or with sh_in_dn (shared expert rode in
+ * the down launch as slot K, its gate applied here): out[d] = sum_{k<K}
+ * w[k]*dwn[k][d] + sg * dwn[K][d]. One block per output element run. */
 __global__ void
-picolm_moe_combine_kernel(float *out, const float *dwn, const float *w, const float *sg, int K, int D) {
+picolm_moe_combine_kernel(float *out, const float *dwn, const float *w, const float *sg, int K, int D, int sh_in_dn) {
     const int d = (int)(gpuBlockIdx_x * gpuBlockDim_x + gpuThreadIdx_x);
     if (d >= D) return;
     float acc = 0.0f;
     for (int k = 0; k < K; k++) acc += w[k] * dwn[(size_t)k * D + d];
     const float g = sg ? *sg : 1.0f;
-    out[d] = g * out[d] + acc;
+    out[d] = sh_in_dn ? acc + g * dwn[(size_t)K * D + d] : g * out[d] + acc;
+}
+
+/* y[o] = W[row] . x for F32 W [.][I], row = row_map ? row_map[o] : o; one
+ * 128-thread block per output, float4 loads (I % 4 == 0). For the small
+ * decode matrices (MoE router 256 x 2048, SSM alpha/beta 32 x 2048), where a
+ * warp per row left the GPU mostly idle. */
+__global__ void __launch_bounds__(128)
+picolm_f32_gemv_block(float *y, const float *x, const float *w, int I, int O, const int *row_map) {
+    __shared__ float part[4];
+    const int o = (int)gpuBlockIdx_x, tid = (int)gpuThreadIdx_x;
+    if (o >= O) return;
+    const int row = row_map ? row_map[o] : o;
+    const float4 *wr = (const float4 *)(w + (size_t)row * I), *xr = (const float4 *)x;
+    float a = 0.0f;
+    for (int i = tid; i < I / 4; i += 128) {
+        const float4 w0 = wr[i], x0 = xr[i];
+        a = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, fmaf(w0.z, x0.z, fmaf(w0.w, x0.w, a))));
+    }
+    for (int m = 16; m > 0; m >>= 1) a += gpuShflXorSync(0xFFFFFFFFu, a, m);
+    if ((tid & 31) == 0) part[tid >> 5] = a;
+    gpuSyncthreads();
+    if (tid == 0) y[o] = part[0] + part[1] + part[2] + part[3];
 }
 
 
@@ -1573,7 +1615,7 @@ picolm_iq6_K_gemv_row(float *y,
                   const int8_t *xq, const float *xd,
                   const void *weights,
                   int I, int O, int row_bytes,
-                  const int *ids, int x_shared) {
+                  const void *const *wtab, int x_shared) {
     const int lane = (int)(gpuThreadIdx_x & 31);
     const int warp = (int)(gpuThreadIdx_x >> 5);
     const int tid  = warp * 32 + lane;
@@ -1673,8 +1715,8 @@ picolm_iq6_K_gemv_moe(float *y,
                       const int8_t *xq, const float *xd,
                       const void *weights,
                       int I, int O, int row_bytes,
-                      const int *ids, int x_shared) {
-    picolm_iq6_K_gemv_row<true>(y, xq, xd, weights, I, O, row_bytes, ids, x_shared);
+                      const void *const *wtab, int x_shared) {
+    picolm_iq6_K_gemv_row<true>(y, xq, xd, weights, I, O, row_bytes, wtab, x_shared);
 }
 
 
@@ -1990,7 +2032,7 @@ template <int WTYPE, bool MOE = false>
 __global__ void
 picolm_iq_gemv(float *y, const int8_t *xq, const float *xd, const int16_t *xbsums,
                const void *weights, int I, int O, int row_bytes, int y_stride,
-               const int *ids = NULL, int x_shared = 0) {
+               const void *const *wtab = NULL, int x_shared = 0) {
     (void)xbsums; (void)y_stride;
     const int lane = (int)(gpuThreadIdx_x & 31);
     const int warp = (int)(gpuThreadIdx_x >> 5);
@@ -2096,11 +2138,11 @@ int picolm_iq_gemv_launch(int which, gpuStream_t stream, float *y,
  * picolm_iq_gemv_launch (the unified IQ GEMV covers every IQ type whose
  * activations are Q8_K). */
 static int picolm_iq_gemv_moe_launch(int which, gpuStream_t stream, float *y,
-                              const int8_t *xq, const float *xd, const void *weights,
-                              int I, int O, int row_bytes, const int *ids, int K, int x_shared) {
+                              const int8_t *xq, const float *xd, const void *const *wtab,
+                              int I, int O, int row_bytes, int K, int x_shared) {
     dim3 grid((unsigned)O, (unsigned)K);
 #define IQGM_GO(WT) picolm_iq_gemv<WT, true><<<grid, 32 * GEMV_WARPS, 0, stream>>>( \
-        y, xq, xd, NULL, weights, I, O, row_bytes, O, ids, x_shared)
+        y, xq, xd, NULL, NULL, I, O, row_bytes, O, wtab, x_shared)
     switch (which) {
     case 139: IQGM_GO(139); break;
     case 23:  IQGM_GO(23);  break;
@@ -2136,18 +2178,18 @@ static int picolm_iq_gemv_moe_launch(int which, gpuStream_t stream, float *y,
  * (Q8_K-activation) set. */
 int picolm_moe_gemv_launch(int which, gpuStream_t stream, float *y,
                            const int8_t *xq, const float *xd, const int16_t *xbsums,
-                           const void *weights, int I, int O, int row_bytes,
-                           const int *ids, int K, int x_shared) {
+                           const void *const *wtab, int I, int O, int row_bytes,
+                           int K, int x_shared) {
     if (which >= 2 && which <= 6)
-        return picolm_kquant_gemv_moe_launch(which, stream, y, xq, xd, xbsums, weights,
-                                              I, O, row_bytes, ids, K, x_shared);
+        return picolm_kquant_gemv_moe_launch(which, stream, y, xq, xd, xbsums, wtab,
+                                              I, O, row_bytes, K, x_shared);
     if (which == 141) {
         dim3 grid((unsigned)O, (unsigned)K);
         picolm_iq6_K_gemv_moe<<<grid, 32 * GEMV_WARPS, 0, stream>>>(
-            y, xq, xd, weights, I, O, row_bytes, ids, x_shared);
+            y, xq, xd, NULL, I, O, row_bytes, wtab, x_shared);
         return 1;
     }
-    if (picolm_iq_gemv_moe_launch(which, stream, y, xq, xd, weights, I, O, row_bytes, ids, K, x_shared))
+    if (picolm_iq_gemv_moe_launch(which, stream, y, xq, xd, wtab, I, O, row_bytes, K, x_shared))
         return 1;
     return 0;
 }
