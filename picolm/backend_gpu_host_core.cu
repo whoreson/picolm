@@ -1913,6 +1913,30 @@ static double lt_now(void)
     return ts.tv_sec * 1e3 + ts.tv_nsec * 1e-6;
 #endif
 }
+/* Volta prefill takes the dequantise + fp16 GEMM path (picolm_h16_gemm_launch) for
+ * batches of at least PICOLM_H16_MIN tokens (default 128); PICOLM_H16_GEMM=0 turns it off. */
+static int h16_prefill_wanted(const gpu_device_ctx_t *ctx, int S) {
+    static int h16 = -1, h16_min = 128;
+    if (h16 < 0) {
+        const char *e = getenv("PICOLM_H16_GEMM"), *m = getenv("PICOLM_H16_MIN");
+        h16 = !(e && atoi(e) == 0);
+        if (m && atoi(m) > 0) h16_min = atoi(m);
+    }
+    return h16 && ctx->has_hmma && S >= h16_min;
+}
+
+/* With cuBLAS the fp16 GEMM beats the int8 IMMA kernels the fused Q8_0 QKV and
+ * gate+up calls use, so on Volta prefill those calls decline and the callers run
+ * the projections one by one through picolm_gpu_matmul_dev. */
+static int q8_fused_declines(const gpu_device_ctx_t *ctx, int S, int I) {
+#ifdef PICOLM_CUBLAS
+    return h16_prefill_wanted(ctx, S) && I % 256 == 0;
+#else
+    (void)ctx; (void)S; (void)I;
+    return 0;
+#endif
+}
+
 extern "C" void picolm_gpu_launch_tmr_report(void) {
     if (g_launch_on != 1 || g_launch_n == 0) return;
     fprintf(stderr, "[LNTMR] %ld matmul_dev calls, %.1f ms total, %.1f us/call (HOST side only)\n",
@@ -1947,13 +1971,7 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
      * Q8_0/IQ3_S (and the IQ grid types/IQ4_NL for glm4moe experts);
      * PICOLM_H16_GEMM=0 keeps the fused kernels. */
     {
-        static int h16 = -1, h16_min = 128;
-        if (h16 < 0) {
-            const char *e = getenv("PICOLM_H16_GEMM"), *m = getenv("PICOLM_H16_MIN");
-            h16 = !(e && atoi(e) == 0);
-            if (m && atoi(m) > 0) h16_min = atoi(m);
-        }
-        if (h16 && ctx->has_hmma && S >= h16_min && picolm_h16_supported((int)t->qtype) &&
+        if (h16_prefill_wanted(ctx, S) && picolm_h16_supported((int)t->qtype) &&
             (I % 256 == 0 || (t->qtype == GGUF_TYPE_IQ4_NL && I % 32 == 0)) &&
             (x_stride <= 0 || x_stride >= I) && !picolm_gpu_force_f32()) {
             static __half *wbuf[PICOLM_GPU_MAX_DEVICES], *xbuf[PICOLM_GPU_MAX_DEVICES];
@@ -2853,6 +2871,7 @@ int picolm_gpu_matmul_dev_qkv(picolm_gpu_tensor_t *tq, picolm_gpu_tensor_t *tk, 
 
     gpu_device_ctx_t *ctx = find_ctx(device);
     if (!select_ctx(ctx)) return 0;
+    if (q8_fused_declines(ctx, S, tq->I)) return 0;
 
     int I = tq->I;
     int n_blocks = I / 32;
@@ -2938,7 +2957,7 @@ int picolm_gpu_rmsnorm_matmul_dev_qkv(picolm_gpu_tensor_t *tq, picolm_gpu_tensor
 
     gpu_device_ctx_t *ctx = find_ctx(device);
     if (!select_ctx(ctx)) return 0;
-    if (!ctx->has_imma) return 0;
+    if (!ctx->has_imma || q8_fused_declines(ctx, S, tq->I)) return 0;
     int I = tq->I;
     int n_blocks = I / 32;
     if (n_blocks < 1 || I % 32 != 0) return 0;
@@ -3020,6 +3039,7 @@ int picolm_gpu_matmul_dev_gu(picolm_gpu_tensor_t *tg, picolm_gpu_tensor_t *tu,
 
     gpu_device_ctx_t *ctx = find_ctx(device);
     if (!select_ctx(ctx)) return 0;
+    if (q8_fused_declines(ctx, S, tg->I)) return 0;
 
     int I = tg->I;
     int n_blocks = I / 32;

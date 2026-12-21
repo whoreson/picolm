@@ -3368,9 +3368,43 @@ int picolm_dequant_f16_launch(gpuStream_t stream, __half *dst, const void *weigh
     return 1;
 }
 
+#ifdef PICOLM_CUBLAS
+/* Optional cuBLAS path for the same product (build with CUBLAS=1): y = X W^T in one
+ * cublasGemmEx (fp16 inputs, f32 accumulation and output), then the rows whose
+ * activations were scaled down get xscale[s] multiplied back. One handle per device,
+ * created on first use; if cuBLAS is unavailable the hand-written kernel runs. */
+#include <cublas_v2.h>
+__global__ void picolm_h16_rescale_rows(float *y, const float *xscale, int O, int ys) {
+    const int s = (int)gpuBlockIdx_x;
+    const float sc = xscale[s];
+    if (sc == 1.0f) return;
+    for (int o = (int)gpuThreadIdx_x; o < O; o += (int)gpuBlockDim_x) y[(size_t)s * ys + o] *= sc;
+}
+
+static int h16_cublas_gemm(gpuStream_t stream, float *y, const __half *W, const __half *X, const float *xscale,
+                           int S, int I, int O, int ys) {
+    static cublasHandle_t handle[PICOLM_GPU_MAX_DEVICES];
+    static int state[PICOLM_GPU_MAX_DEVICES];   /* 0 untried, 1 ready, -1 failed */
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= PICOLM_GPU_MAX_DEVICES) return 0;
+    if (state[dev] == 0) state[dev] = cublasCreate(&handle[dev]) == CUBLAS_STATUS_SUCCESS ? 1 : -1;
+    if (state[dev] < 0 || cublasSetStream(handle[dev], stream) != CUBLAS_STATUS_SUCCESS) return 0;
+    /* Column-major view: W is I x O (lda I), X is I x S (ldb I), y is O x S (ldc ys). */
+    const float one = 1.0f, zero = 0.0f;
+    if (cublasGemmEx(handle[dev], CUBLAS_OP_T, CUBLAS_OP_N, O, S, I, &one, W, CUDA_R_16F, I, X, CUDA_R_16F, I,
+                     &zero, y, CUDA_R_32F, ys, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS)
+        return 0;
+    picolm_h16_rescale_rows<<<(unsigned)S, 256, 0, stream>>>(y, xscale, O, ys);
+    return 1;
+}
+#endif
+
 int picolm_h16_gemm_launch(gpuStream_t stream, float *y, const __half *W, const __half *X, const float *xscale,
                            int S, int I, int O, int ys) {
     if (I % H16_BK) return 0;
+#ifdef PICOLM_CUBLAS
+    if (h16_cublas_gemm(stream, y, W, X, xscale, S, I, O, ys > 0 ? ys : O)) return 1;
+#endif
     dim3 grid((unsigned)((O + H16_BM - 1) / H16_BM), (unsigned)((S + H16_BN - 1) / H16_BN));
     picolm_h16_gemm_volta<<<grid, 256, 0, stream>>>(y, W, X, xscale, S, I, O, ys > 0 ? ys : O);
     return 1;

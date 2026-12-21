@@ -541,6 +541,14 @@ CUDA_GENCODE := $(foreach arch,$(CUDA_ARCHS),-gencode arch=compute_$(subst sm_,,
 
 CUDAFLAGS   ?= -O3 --fmad=false -std=c++11 -Xcompiler="-fPIC"
 
+# CUBLAS=1: Volta prefill (the fp16 dense GEMM after dequantisation) runs through
+# cublasGemmEx instead of picolm's own tensor-core kernel. Links libcublas.
+CUBLAS ?= 0
+ifeq ($(CUBLAS),1)
+CUDA_CUBLAS_DEFS = -DPICOLM_CUBLAS=1
+CUDA_CUBLAS_LIBS = -lcublas
+endif
+
 # CUDA: compile each GPU host .cu independently
 # Gemma 4 kernels use WMMA (CUDA only; HIP builds run Gemma 4 on the CPU)
 CUDA_ONLY_SRCS = backend_gpu_gemma4.cu
@@ -557,11 +565,11 @@ CUDA_OBJS := $(GPU_SRCS:%.cu=%-cuda.o) $(CUDA_ONLY_SRCS:%.cu=%-cuda.o)
 #
 # GPU check: the DP4A Q8_0 GEMM must match the tiled kernel bit for bit.
 test-q8-gemm-gpu: tests/test_q8_gemm_gpu.cu backend_gpu_kernels-cuda.o
-	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_q8_gemm_gpu $^ -I.
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_q8_gemm_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
 
 # GPU check: Volta tensor-core attention agrees with the scalar kernel.
 test-attn-hmma-gpu: tests/test_attn_hmma_gpu.cu backend_gpu_kernels-cuda.o
-	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_attn_hmma_gpu $^ -I.
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_attn_hmma_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
 
 # GPU check: FA3 (register-resident O, head_dim 256) agrees with the scalar warpgrp kernel.
 # Randomised check of the GPU KV host-mirror watermark (backend_kv_watermark.h), the exact logic the
@@ -599,7 +607,7 @@ test-ssm-chunk2-emu: tests/ssm_chunk2_emu.cpp tests/emu_prims.h backend_gpu_ssm_
 	$(CXX) -std=c++11 -O2 -pthread -DPICOLM_FA3_EMU -Wno-unknown-pragmas -I. -Itests -o ssm_chunk2_emu tests/ssm_chunk2_emu.cpp
 
 test-ssm-chunk2-gpu: tests/test_ssm_chunk2_gpu.cu backend_gpu_ssm_chunk2.cuh
-	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_ssm_chunk2_gpu tests/test_ssm_chunk2_gpu.cu -I.
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_ssm_chunk2_gpu tests/test_ssm_chunk2_gpu.cu -I. $(CUDA_CUBLAS_LIBS)
 
 # CPU emulation of the FA3 kernel: compiles the REAL backend_gpu_attn_fa3.cuh with the PTX
 # primitives (ldmatrix, mma.m16n8k16, cp.async, shuffles, barriers) emulated, runs it on one
@@ -626,25 +634,25 @@ test-gemm-f16-emu: tests/gemm_emu.cpp tests/emu_prims.h backend_gpu_gemm_f16.cuh
 # GPU check: fp16 GEMM vs the CPU oracle (quant.c) and vs the old int8 kernels, with timing.
 test-gemm-f16-gpu: tests/test_gemm_f16_gpu.cu backend_gpu_kernels-cuda.o quant.c quant.h
 	$(CC) -O2 -std=c11 -D_GNU_SOURCE -I. -c quant.c -o quant_ref_test.o
-	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_gemm_f16_gpu tests/test_gemm_f16_gpu.cu backend_gpu_kernels-cuda.o quant_ref_test.o -I.
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_gemm_f16_gpu tests/test_gemm_f16_gpu.cu backend_gpu_kernels-cuda.o quant_ref_test.o -I. $(CUDA_CUBLAS_LIBS)
 
 test-attn-fa3-gpu: tests/test_attn_fa3_gpu.cu backend_gpu_kernels-cuda.o
-	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_attn_fa3_gpu $^ -I.
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_attn_fa3_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
 
 # GPU check: warp-per-key decode attention agrees with the split kernel.
 test-attn-decode-gpu: tests/test_attn_decode_gpu.cu backend_gpu_kernels-cuda.o
-	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_attn_decode_gpu $^ -I.
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_attn_decode_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
 
 # GPU check: Volta tensor-core IQ6_K GEMM against a CPU reference.
 test-iq6k-gemm-gpu: tests/test_iq6k_gemm_gpu.cu backend_gpu_kernels-cuda.o
-	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_iq6k_gemm_gpu $^ -I.
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_iq6k_gemm_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
 
 .PHONY: cuda
 cuda: $(CUDA_OBJS) gpu-clean-objs
-	$(MAKE) $(TARGET) CFLAGS="$(CFLAGS) $(NATIVE_MARCH) $(call simd_defines_for,$(NATIVE_MARCH)) -DPICOLM_GPU=1 -DPICOLM_CUDA=1 -I$(CUDA_INC)" GPU_OBJS="$(CUDA_OBJS)" GPU_LIBS="-L$(CUDA_LIB) -lcudart -lstdc++ -Wl,-rpath,$(CUDA_LIB)"
+	$(MAKE) $(TARGET) CFLAGS="$(CFLAGS) $(NATIVE_MARCH) $(call simd_defines_for,$(NATIVE_MARCH)) -DPICOLM_GPU=1 -DPICOLM_CUDA=1 -I$(CUDA_INC)" GPU_OBJS="$(CUDA_OBJS)" GPU_LIBS="-L$(CUDA_LIB) -lcudart $(CUDA_CUBLAS_LIBS) -lstdc++ -Wl,-rpath,$(CUDA_LIB)"
 
 $(CUDA_OBJS): %-cuda.o: %.cu $(GPU_CUH) backend_gpu.h quant.h
-	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -DPICOLM_SSM_WARP_KERNEL_VALIDATED -DPICOLM_SSM_CHUNKED_GPU_VALIDATED -c -o $@ $< -I.
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 $(CUDA_CUBLAS_DEFS) -DPICOLM_SSM_WARP_KERNEL_VALIDATED -DPICOLM_SSM_CHUNKED_GPU_VALIDATED -c -o $@ $< -I.
 
 # --- Metal (Apple Silicon) backend -- RAW Metal framework, no MLX-C ---
 # macOS only. No external dependencies beyond the Metal framework that ships
