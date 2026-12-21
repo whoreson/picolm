@@ -111,7 +111,7 @@ __global__ void picolm_q8_0_gemv(float *y, const int8_t *xq, const float *xd, co
  * d_out/qs_out/bsums_out are arrays of (I/256)*S entries with strides
  * 1, 256 and 16 respectively. Byte-identical to quantize_row_q8_K(). */
 #define GPU_BLOCK_Q8_K_SIZE 292
-__global__ void picolm_quantize_q8_K(float *d_out, int8_t *qs_out, int16_t *bsums_out, const float *x, int I, int S);
+__global__ void picolm_quantize_q8_K(float *d_out, int8_t *qs_out, int16_t *bsums_out, const float *x, int I, int S, int x_stride);
 
 /* K-quant GEMV against Q8_K activations (decode, S=1). Same warp-per-row
  * shape as picolm_q8_0_gemv; transcriptions of the scalar reference paths in
@@ -196,6 +196,10 @@ __global__ void picolm_q8_q8_matmul_hmma(float *y, const int8_t *xq, const float
 /* IQ6_K x Q8_K GEMM on Volta tensor cores (prefill). xq/xd from picolm_quantize_q8_K.
  * grid ((O+63)/64, (S+127)/128), 128 threads. */
 __global__ void picolm_iq6_k_q8_K_matmul_hmma(float *y, const int8_t *xq, const float *xd, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
+/* Q4_K/Q5_K/Q6_K (qtype 12/13/14) x Q8_K GEMM on Volta tensor cores (prefill); xbs = Q8_K bsums.
+ * grid ((O+63)/64, (S+127)/128), 128 threads. gridDim.z > 1 = split-K over super-blocks
+ * (partials into y + z*S*ys, picolm_splitk_reduce). Returns 0 for any other qtype. */
+int picolm_kq_q8_K_matmul_hmma_launch(int qtype, dim3 grid, gpuStream_t stream, float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
 
 __global__ void picolm_q8_q8_matmul_imma(float *y, const int8_t *xq, const float *xd,
                                           const void *weights, int S, int I, int O,
