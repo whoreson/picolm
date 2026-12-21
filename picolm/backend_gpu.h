@@ -701,6 +701,11 @@ void picolm_gpu_upload_native(int on);
 int picolm_gpu_moe_decode_iq_dev(int device, void *gate_t, void *up_t, void *down_t, const float *bias_dev,
                                  float scale, int norm, const float *logits_dev, const float *x_dev, float *out_dev,
                                  int NE, int K, int D, int FF);
+/* glm4moe decode: n of the token's routed experts (in host RAM) computed on the
+ * GPU while the host runs the others; out_dev += sum_k w_k * down_k. */
+int picolm_gpu_moe_part_dev(int device, int n, const void *const *gate_h, const void *const *up_h,
+                            const void *const *down_h, int qt_g, int qt_u, int qt_d, size_t gstride, size_t dstride,
+                            const float *w_host, const float *x_dev, float *out_dev, int D, int FF);
 /* Row bias on device: x[r*stride + i] += bias[i], r < n, i < dim (stride 0 = dim). */
 int picolm_gpu_bias_add_rows(float *x, const float *bias, int n, int dim, int stride, int device);
 int picolm_gpu_scale_add_dev(float *y, const float *x, float a, int n, int device);

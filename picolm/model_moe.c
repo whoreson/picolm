@@ -200,24 +200,29 @@ void moe_route_token(const model_config_t *c, const layer_weights_t *lw, float *
 }
 
 static void moe_forward_impl(model_t *m, run_state_t *s, const float *x, float *residual,
-                             const layer_weights_t *lw, const float *logits_in, int with_shared) {
+                             const layer_weights_t *lw, const float *logits_in, int with_shared,
+                             const int *ids_in, const float *w_in, int n_in) {
     model_config_t *c = &m->config;
     int dim = c->n_embd;
     int n_ff = c->n_ff_exp;
     int n_expert = c->n_expert;
-    int n_used = c->n_expert_used;
+    int n_used = ids_in ? n_in : c->n_expert_used;
     float *logits = s->expert_logits;
     int *ids = s->expert_ids;
     float *weights = s->expert_weights;
     float *moe_out = s->moe_out;
     float *expert_out = NULL;
 
-    /* 1. Router: logits = x @ ffn_gate_inp  [n_embd, n_expert] -> [n_expert] */
-    if (logits_in) memcpy(logits, logits_in, (size_t)n_expert * sizeof(float));
-    else matmul(logits, (float *)x, lw->ffn_gate_inp, dim, n_expert, lw->type_ffn_gate_inp);
-
-    /* 2-3. Route: top-K experts and their weights */
-    moe_route_token(c, lw, logits, ids, weights, 0);
+    /* 2-3. Route: top-K experts and their weights (or the caller's subset) */
+    if (ids_in) {
+        memcpy(ids, ids_in, (size_t)n_in * sizeof(int));
+        memcpy(weights, w_in, (size_t)n_in * sizeof(float));
+    } else {
+        /* 1. Router: logits = x @ ffn_gate_inp  [n_embd, n_expert] -> [n_expert] */
+        if (logits_in) memcpy(logits, logits_in, (size_t)n_expert * sizeof(float));
+        else matmul(logits, (float *)x, lw->ffn_gate_inp, dim, n_expert, lw->type_ffn_gate_inp);
+        moe_route_token(c, lw, logits, ids, weights, 0);
+    }
 
     /* 5. Pre-quantize input x to Q8_0 ONCE (Phase A + D).
      * All expert gate+up projections reuse this quantized buffer via matmul_q8,
@@ -314,14 +319,23 @@ static void moe_forward_impl(model_t *m, run_state_t *s, const float *x, float *
 
 void moe_forward(model_t *m, run_state_t *s, const float *x, float *residual,
                  const layer_weights_t *lw) {
-    moe_forward_impl(m, s, x, residual, lw, NULL, 1);
+    moe_forward_impl(m, s, x, residual, lw, NULL, 1, NULL, NULL, 0);
+}
+
+/* out = sum_i w[i] * expert_ids[i](x) over the n given routed experts (no
+ * routing, no shared expert): the host's share of a decode step whose other
+ * experts run on the GPU. */
+void moe_forward_experts(model_t *m, run_state_t *s, const float *x, float *out,
+                         const layer_weights_t *lw, const int *ids, const float *w, int n) {
+    if (n < 1) { memset(out, 0, (size_t)m->config.n_embd * sizeof(float)); return; }
+    moe_forward_impl(m, s, x, out, lw, NULL, 0, ids, w, n);
 }
 
 /* The routed experts only, from router logits computed elsewhere: out =
  * sum_k w_k * expert_k(x). The GPU decode runs the router and the shared expert. */
 void moe_forward_routed(model_t *m, run_state_t *s, const float *x, const float *logits,
                         float *out, const layer_weights_t *lw) {
-    moe_forward_impl(m, s, x, out, lw, logits, 0);
+    moe_forward_impl(m, s, x, out, lw, logits, 0, NULL, NULL, 0);
 }
 
 /* Batched experts through the integer K-quant dots (moe_forward_batch): every

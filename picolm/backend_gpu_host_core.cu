@@ -4064,3 +4064,69 @@ picolm_gpu_moe_decode_iq_dev(int device, void *gate_t, void *up_t, void *down_t,
     picolm_moe_combine_kernel<<<(unsigned)((D + 255) / 256), 256, 0, ctx->stream>>>(out_dev, dn, w, sg, K, D, 0);
     return gpu_ok(gpuGetLastError(), "moe iq decode (dev)");
 }
+
+/* Decode, experts in (page-locked) host RAM: n of the token's routed experts
+ * computed on the GPU while the host does the others. Their weights go up on
+ * ctx->stream (async from pinned memory), then gate/up GEMVs, SwiGLU, down and
+ * out += sum_k w_k * down_k. gate_h/up_h/down_h: host pointers of the experts'
+ * slices. IQ2_XS / IQ3_XXS / IQ2_S gate/up, IQ4_NL down (picolm_iqv). */
+extern "C" int
+picolm_gpu_moe_part_dev(int device, int n, const void *const *gate_h, const void *const *up_h,
+                        const void *const *down_h, int qt_g, int qt_u, int qt_d, size_t gstride, size_t dstride,
+                        const float *w_host, const float *x_dev, float *out_dev, int D, int FF) {
+    if (n < 1 || n > 8 || D % 256 || FF % 32 || ((uintptr_t)x_dev & 15)) return 0;
+    auto gu_ok = [](int q) { return q == 17 || q == 18 || q == 22; };
+    if (!gu_ok(qt_g) || !gu_ok(qt_u) || qt_d != GGUF_TYPE_IQ4_NL) return 0;
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    const int di = device < PICOLM_GPU_MAX_DEVICES ? device : 0;
+    /* weights [8][gate|up|down] | floats gate, up [8][FF], down [8][D] | tables, w, one */
+    const size_t wslot = 2 * gstride + dstride, wbytes = (8 * wslot + 255) & ~(size_t)255;
+    const size_t fbytes = ((size_t)2 * 8 * FF + (size_t)8 * D) * 4;
+    const size_t bytes = wbytes + fbytes + 3 * 8 * sizeof(void *) + 16 * 4 + 64;
+    static uint8_t *buf[PICOLM_GPU_MAX_DEVICES]; static size_t cap[PICOLM_GPU_MAX_DEVICES];
+    static uint8_t *hb[PICOLM_GPU_MAX_DEVICES];   /* pinned host staging for the tables and weights */
+    if (cap[di] < bytes) {
+        if (buf[di]) gpuFree(buf[di]);
+        buf[di] = NULL; cap[di] = 0;
+        if (!gpu_ok(gpuMalloc((void **)&buf[di], bytes), "moe part buffer")) return 0;
+        cap[di] = bytes;
+    }
+    if (!hb[di] && !gpu_ok(gpuMallocHost((void **)&hb[di], 4096), "moe part host staging")) { hb[di] = NULL; return 0; }
+    uint8_t *wst = buf[di];
+    float *dg = (float *)(wst + wbytes), *du = dg + (size_t)8 * FF, *dn = du + (size_t)8 * FF;
+    const void **tab = (const void **)(dn + (size_t)8 * D);
+    float *wd = (float *)(tab + 3 * 8), *one = wd + 8;
+    /* the host staging may still feed the previous call's copy: wait for it */
+    static gpuEvent_t hev[PICOLM_GPU_MAX_DEVICES]; static int hev_rec[PICOLM_GPU_MAX_DEVICES];
+    if (!hev[di] && !gpu_ok(gpuEventCreateWithFlags(&hev[di], gpuEventDisableTiming), "moe part event")) return 0;
+    if (hev_rec[di] && !gpu_ok(gpuEventSynchronize(hev[di]), "moe part staging wait")) return 0;
+    const void **htab = (const void **)hb[di];
+    float *hw = (float *)(htab + 3 * 8);
+    for (int k = 0; k < n; k++) {
+        uint8_t *slot = wst + (size_t)k * wslot;
+        htab[k] = slot; htab[n + k] = slot + gstride; htab[2 * n + k] = slot + 2 * gstride;
+        hw[k] = w_host[k];
+    }
+    hw[8] = 1.0f;
+    if (!gpu_ok(gpuMemcpyAsync(tab, htab, 3 * 8 * sizeof(void *) + 9 * sizeof(float), gpuMemcpyHostToDevice, ctx->stream), "moe part tables") ||
+        !gpu_ok(gpuEventRecord(hev[di], ctx->stream), "moe part event record"))
+        return 0;
+    hev_rec[di] = 1;
+    for (int k = 0; k < n; k++) {
+        uint8_t *slot = wst + (size_t)k * wslot;
+        if (!gpu_ok(gpuMemcpyAsync(slot, gate_h[k], gstride, gpuMemcpyHostToDevice, ctx->stream), "moe part gate") ||
+            !gpu_ok(gpuMemcpyAsync(slot + gstride, up_h[k], gstride, gpuMemcpyHostToDevice, ctx->stream), "moe part up") ||
+            !gpu_ok(gpuMemcpyAsync(slot + 2 * gstride, down_h[k], dstride, gpuMemcpyHostToDevice, ctx->stream), "moe part down"))
+            return 0;
+    }
+    if (!picolm_iq_gemv_moe_launch(qt_g, ctx->stream, dg, x_dev, tab, D, FF, (int)(gstride / FF), n, 1) ||
+        !picolm_iq_gemv_moe_launch(qt_u, ctx->stream, du, x_dev, tab + n, D, FF, (int)(gstride / FF), n, 1))
+        return 0;
+    const size_t m = (size_t)n * FF;
+    picolm_silu_mul<<<(unsigned)((m + 255) / 256), 256, 0, ctx->stream>>>(dg, du, m);
+    if (!picolm_iq_gemv_moe_launch(qt_d, ctx->stream, dn, dg, tab + 2 * n, FF, D, (int)(dstride / D), n, 0))
+        return 0;
+    picolm_moe_combine_kernel<<<(unsigned)((D + 255) / 256), 256, 0, ctx->stream>>>(out_dev, dn, wd, one, n, D, 0);
+    return gpu_ok(gpuGetLastError(), "moe part (dev)");
+}

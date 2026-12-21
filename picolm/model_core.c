@@ -3092,7 +3092,7 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                         if (picolm_gpu_pin_host(lw->ffn_gate_exps, gs)) { pinned += gs; np_++; }
                                         if (picolm_gpu_pin_host(lw->ffn_up_exps, us)) { pinned += us; np_++; }
                                         if (picolm_gpu_pin_host(lw->ffn_down_exps, ds)) { pinned += ds; np_++; }
-                                        if (np_ != 3) break;   /* pinning not available here */
+                                        m->gpu.moe_pinned[l] = np_ == 3;
                                     }
 #if defined(_WIN32) || defined(CLOCK_MONOTONIC)
                                     double t1 = pp_now();

@@ -110,6 +110,8 @@ typedef struct {
 /* --- MoE --- */
 extern void moe_route_token(const model_config_t *c, const layer_weights_t *lw, float *logits,
                             int *ids, float *weights, int use_softmax_fn);
+extern void moe_forward_experts(model_t *m, run_state_t *s, const float *x, float *out,
+                                const layer_weights_t *lw, const int *ids, const float *w, int n);
 extern void moe_forward(model_t *m, run_state_t *s, const float *x, float *residual,
                         const layer_weights_t *lw);
 extern void moe_forward_routed(model_t *m, run_state_t *s, const float *x, const float *logits,

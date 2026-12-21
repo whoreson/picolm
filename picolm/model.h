@@ -413,6 +413,7 @@ typedef struct {
      * address the same row. Equals the model-wide attention count when
      * n_gpu_layers covers everything. */
     int gpu_kv_layers;
+    uint8_t moe_pinned[MAX_LAYERS];       /* routed experts of layer l page-locked in host RAM */
     /* Weight streaming (-ngl < n_layers): layers [n_gpu_layers, n_layers) are not
      * resident; during GPU prefill their tensors are copied into stream_slots
      * rotating slots just before each layer runs (see backend_gpu.h). Decode

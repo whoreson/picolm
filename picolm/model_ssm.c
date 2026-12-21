@@ -3166,6 +3166,33 @@ static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer
         !picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_down, out_dev, gate, 1, dev, 0, 0)) return 0;
     /* routed experts and the shared gate on the host meanwhile */
     tensor_set_gpu_tensor(NULL, 0);
+    /* glm4moe, experts page-locked in RAM: PICOLM_MOE_SPLIT (default 3) of the
+     * token's experts go to the GPU (weights over PCIe while the host computes
+     * the rest; the host is compute-bound on the IQ dots at ~22 GB/s) */
+    static int split = -1;
+    if (split < 0) { const char *e = getenv("PICOLM_MOE_SPLIT"); split = e ? atoi(e) : 3; }
+    const int L = (int)(lw - m->weights.layers);
+    if (c->is_glm4moe && split > 0 && split < c->n_expert_used && L >= 0 && L < MAX_LAYERS && m->gpu.moe_pinned[L]) {
+        int ids[16]; float wt[16];
+        float *lg = he;   /* scratch: he is written by the host experts below */
+        const int K = c->n_expert_used, nh = K - split;
+        memcpy(lg, hl, (size_t)NE * sizeof(float));
+        moe_route_token(c, lw, lg, ids, wt, 0);
+        const size_t gs = (size_t)c->n_ff_exp * gguf_type_row_size(lw->type_ffn_gate_exps, D);
+        const size_t ds = (size_t)D * gguf_type_row_size(lw->type_ffn_down_exps, c->n_ff_exp);
+        const void *gh[8], *uh[8], *dh[8];
+        for (int k = 0; k < split; k++) {
+            const int e = ids[nh + k];
+            gh[k] = (const uint8_t *)lw->ffn_gate_exps + (size_t)e * gs;
+            uh[k] = (const uint8_t *)lw->ffn_up_exps + (size_t)e * gs;
+            dh[k] = (const uint8_t *)lw->ffn_down_exps + (size_t)e * ds;
+        }
+        if (picolm_gpu_moe_part_dev(dev, split, gh, uh, dh, (int)lw->type_ffn_gate_exps, (int)lw->type_ffn_up_exps,
+                                    (int)lw->type_ffn_down_exps, gs, ds, wt + nh, in_dev, out_dev, D, c->n_ff_exp))
+            moe_forward_experts(m, &m->state, hx, he, lw, ids, wt, nh);
+        else
+            moe_forward_experts(m, &m->state, hx, he, lw, ids, wt, K);
+    } else
     moe_forward_routed(m, &m->state, hx, hl, he, lw);
     float g = 1.0f;
     if (lw->ffn_gate_inp_shexp) {
