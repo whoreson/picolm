@@ -73,6 +73,7 @@ typedef struct {
     int is_spark25;     /* 1 if model architecture is spark2_5 */
     int is_granite;     /* 1 if model architecture is granite (IBM Granite 4.x) */
     int is_mistral3;    /* 1 if model architecture is mistral3 (Mistral/Ministral 3) */
+    int is_gemma4;      /* 1 if model architecture is gemma4 (own load/forward path, model_gemma4.c) */
     int is_ergo;        /* 1 if model architecture is ergo (Amazon Ergo) */
     int is_deepseek41;  /* 1 if model architecture is deepseek41 (DeepSeek V4.1) */
     /* general.architecture exactly as spelled in the GGUF ("" if unknown).
@@ -1254,6 +1255,7 @@ typedef struct {
     gpu_weights_t gpu;
 #endif
     int _wdbg_done; /* debug flag */
+    struct gemma4_s *gemma4; /* Gemma 4 private state (model_gemma4.c), NULL otherwise */
 } model_t;
 
 /* --- RoPE scaling CLI overrides ---
@@ -1358,6 +1360,15 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
                                    int do_embed, int do_output,
                                    const float *x_in, int x_in_stride, float *x_out);
 float *model_forward_prefill(model_t *m, const int *tokens, int n_tokens, int start_pos, volatile int *interrupt);
+
+/* ---- Gemma 4 (model_gemma4.c): self-contained load and forward ---- */
+int    gemma4_parse_meta(model_t *m);        /* from parse_gguf(): fills config from the gemma4.* keys */
+int    gemma4_load(model_t *m);              /* from model_load(): tensors, state, KV cache */
+float *gemma4_forward(model_t *m, int token, int pos);
+float *gemma4_forward_prefill(model_t *m, const int *tokens, int n_tokens, int start_pos);
+float *gemma4_forward_gpu(model_t *m, int token, int pos);              /* NULL = use the CPU */
+float *gemma4_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, int start_pos);
+void   gemma4_free(model_t *m);
 
 /* GPU-pipelined forward pass (Phase 2).
  * Keeps activations on-device across layers, eliminating per-layer H2D/D2H

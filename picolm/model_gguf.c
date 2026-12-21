@@ -1572,6 +1572,10 @@ int parse_gguf(model_t *m, int max_seq_len) {
                 if (arch.len == 8 && memcmp(arch.str, "mistral3", 8) == 0) {
                     cfg->is_mistral3 = 1;
                 }
+                /* Check for Gemma 4: "gemma4" (own loader, model_gemma4.c) */
+                if (arch.len == 6 && memcmp(arch.str, "gemma4", 6) == 0) {
+                    cfg->is_gemma4 = 1;
+                }
                 /* Check for Amazon Ergo: "ergo" */
                 if (arch.len == 4 && memcmp(arch.str, "ergo", 4) == 0) {
                     cfg->is_ergo = 1;
@@ -2666,6 +2670,9 @@ int parse_gguf(model_t *m, int max_seq_len) {
             int dummy; skip_meta_value(&r, vtype, &dummy);
         }
     }
+
+    /* Gemma 4: the gemma4.* keys are read by model_gemma4.c */
+    if (cfg->is_gemma4 && gemma4_parse_meta(m) != 0) return -1;
 
     /* Resolve YaRN original context length: if the GGUF didn't give an
      * explicit "*.rope.scaling.original_context_length", default to the

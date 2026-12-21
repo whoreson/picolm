@@ -197,6 +197,17 @@ static void dump_logits_to_file(const float *logits, int vocab_size, int pos) {
 static const char *tmpl_gemma_prefix = "<start_of_turn>user\n";
 static const char *tmpl_gemma_suffix = "<end_of_turn>\n<start_of_turn>model\n";
 
+/* Gemma 4 (tokenizer.chat_template in the GGUF): a user turn is
+ * <|turn>user\n{content}<turn|>\n and the assistant turn opens with
+ * <|turn>model\n; thinking is disabled, so the generation prompt closes the
+ * thought channel at once (<|channel>thought\n<channel|>) and the model
+ * answers directly. The <|turn>, <turn|>, <|channel>, <channel|> markers are
+ * special tokens in the gemma4 vocab; the template tokenizes to single ids.
+ * (The gemma-3 template below is wrong for it: <start_of_turn> is not a
+ * gemma4 marker.) */
+static const char *tmpl_gemma4_prefix = "<|turn>user\n";
+static const char *tmpl_gemma4_suffix = "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
+
 static const char *tmpl_chatml_prefix =
     "<|im_start|>system\n"
     "A chat between a curious user and an assistant.\n"
@@ -334,6 +345,9 @@ static char *apply_chat_template(const char *model_path, const model_t *model, c
     } else if (model && model->config.is_tekken) {
         prefix = tmpl_tekken_prefix;
         suffix = tmpl_tekken_suffix;
+    } else if (model && model->config.is_gemma4) {
+        prefix = tmpl_gemma4_prefix;
+        suffix = tmpl_gemma4_suffix;
     } else if (strstr(lower, "gemma")) {
         prefix = tmpl_gemma_prefix;
         suffix = tmpl_gemma_suffix;
@@ -2664,6 +2678,14 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Prompt tokens (%d):", n_prompt);
     for (int i = 0; i < n_prompt; i++) fprintf(stderr, " %d", prompt_tokens[i]);
     fprintf(stderr, "\n");
+    if (getenv("PICOLM_TOK_DBG")) {   /* decode each prompt token, to see how the template tokenized */
+        for (int i = 0; i < n_prompt; i++) {
+            char tb[64];
+            if (use_qwen_tok) { qwen_tokenize_decode(&qwen_enc, prompt_tokens[i], tb, sizeof tb); }
+            else { snprintf(tb, sizeof tb, "%s", tokenizer_decode(&tokenizer, -1, prompt_tokens[i])); }
+            fprintf(stderr, "  [%d] %d = \"%s\"\n", i, prompt_tokens[i], tb);
+        }
+    }
     fflush(stderr);
 
     /* qprobe: hand the prompt ids to the dumper. This is what lets the

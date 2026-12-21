@@ -22,6 +22,14 @@ typedef struct {
     int    *tok_hash;         /* open-addressing hash table: string -> token_id */
     int     tok_hash_cap;     /* hash table capacity (power of 2) */
     int    *tok_len;          /* cached strlen per vocab entry */
+    /* Gemma 4: BPE over UTF-8 characters with merge ranks (llama.cpp
+     * LLAMA_VOCAB_PRE_TYPE_GEMMA4), instead of the SPM score merges. */
+    int     bpe_merges;       /* 1 = use merge ranks for raw text */
+    int    *merge_hash;       /* open addressing: "A B" -> rank */
+    int     merge_cap;
+    const char **merge_str;   /* rank -> pointer into the GGUF array */
+    int    *merge_len;
+    int     n_merges;
 } tokenizer_t;
 
 /* Load tokenizer data from GGUF metadata pointers in model.

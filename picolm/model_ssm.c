@@ -5608,6 +5608,7 @@ static int gpu_kv_hadamard_supported(const run_state_t *s, int head_dim) {
 }
 
 float *model_forward_gpu(model_t *m, int token, int pos) {
+    if (m->config.is_gemma4) return gemma4_forward_gpu(m, token, pos);
     static int gpu_dbg_n = -2;
     if (gpu_dbg_n == -2) {
         const char *en = getenv("PICOLM_DBG_LAYER_N");
@@ -7317,6 +7318,7 @@ after_qkv:
  * Each ubatch goes through all layers; KV cache is incrementally built.
  * Falls back to model_forward_prefill() if pipeline not ready. */
 float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, int start_pos, volatile int *interrupt) {
+    if (m->config.is_gemma4) return gemma4_forward_prefill_gpu(m, tokens, n_tokens, start_pos);
     /* PICOLM_ATTN_PREFILL_CPU: the GPU prefill ubatch loop has no per-layer
      * CPU fallback for attention layers (unlike SSM which has hybrid fallback).
      * Setting this env var forces the entire prefill to fall through to CPU,

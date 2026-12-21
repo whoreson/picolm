@@ -217,9 +217,113 @@ int tokenizer_load(tokenizer_t *t, const model_t *m) {
         }
     }
 
-    fprintf(stderr, "Tokenizer loaded: %d tokens, bos=%u, eos=%u, special=%d\n",
-            vs, t->bos_id, t->eos_id, t->n_special_tokens);
+    /* Gemma 4: BPE merge ranks */
+    t->bpe_merges = 0; t->merge_hash = NULL; t->merge_str = NULL; t->merge_len = NULL; t->n_merges = 0;
+    if (m->config.is_gemma4 && m->tok_merges_data && m->tok_n_merges > 0) {
+        int nm = (int)m->tok_n_merges;
+        uint32_t cap = 1; while (cap < (uint32_t)nm * 2) cap <<= 1;
+        t->merge_hash = (int *)malloc((size_t)cap * sizeof(int));
+        t->merge_str = (const char **)malloc((size_t)nm * sizeof(char *));
+        t->merge_len = (int *)malloc((size_t)nm * sizeof(int));
+        if (t->merge_hash && t->merge_str && t->merge_len) {
+            memset(t->merge_hash, -1, (size_t)cap * sizeof(int));
+            t->merge_cap = (int)cap;
+            const uint8_t *p = (const uint8_t *)m->tok_merges_data;
+            for (int i = 0; i < nm; i++) {
+                uint64_t sl = read_u64_at(&p);
+                t->merge_str[i] = (const char *)p; t->merge_len[i] = (int)sl;
+                p += sl;
+                uint32_t h = fnv1a(t->merge_str[i], (int)sl) & (cap - 1);
+                while (t->merge_hash[h] >= 0) h = (h + 1) & (cap - 1);
+                t->merge_hash[h] = i;   /* first occurrence = lowest rank wins */
+            }
+            t->n_merges = nm;
+            t->bpe_merges = 1;
+        }
+    }
+
+    fprintf(stderr, "Tokenizer loaded: %d tokens, bos=%u, eos=%u, special=%d%s\n",
+            vs, t->bos_id, t->eos_id, t->n_special_tokens, t->bpe_merges ? ", BPE merges" : "");
     return 0;
+}
+
+/* ---- Gemma 4 BPE (merge ranks over UTF-8 characters) ---- */
+
+static int merge_rank(const tokenizer_t *t, const char *a, int la, const char *b, int lb) {
+    char buf[512];
+    if (la + lb + 1 > (int)sizeof(buf)) return -1;
+    memcpy(buf, a, (size_t)la); buf[la] = ' '; memcpy(buf + la + 1, b, (size_t)lb);
+    int n = la + lb + 1;
+    uint32_t mask = (uint32_t)t->merge_cap - 1;
+    uint32_t h = fnv1a(buf, n) & mask;
+    for (;;) {
+        int id = t->merge_hash[h];
+        if (id < 0) return -1;
+        if (t->merge_len[id] == n && memcmp(t->merge_str[id], buf, (size_t)n) == 0) return id;
+        h = (h + 1) & mask;
+    }
+}
+
+static void bpe_emit(const tokenizer_t *t, const char *s, int n, int *tokens, int max_tokens, int *out_pos) {
+    int id = tok_hash_lookup(t, s, n);
+    if (id >= 0) { if (*out_pos < max_tokens) tokens[(*out_pos)++] = id; return; }
+    static const char *hex = "0123456789ABCDEF";
+    for (int i = 0; i < n; i++) {
+        uint8_t ch = (uint8_t)s[i];
+        char b[7] = { '<', '0', 'x', hex[ch >> 4], hex[ch & 15], '>', 0 };
+        int bid = tok_hash_lookup(t, b, 6);
+        if (bid >= 0 && *out_pos < max_tokens) tokens[(*out_pos)++] = bid;
+    }
+}
+
+static void bpe_word(const tokenizer_t *t, const char *w, int n, int *tokens, int max_tokens, int *out_pos) {
+    int all_nl = 1;
+    for (int i = 0; i < n; i++) if (w[i] != '\n') { all_nl = 0; break; }
+    if (all_nl && tok_hash_lookup(t, w, n) >= 0) { bpe_emit(t, w, n, tokens, max_tokens, out_pos); return; }
+    /* symbols = UTF-8 characters */
+    int *st = (int *)malloc((size_t)(n + 1) * 3 * sizeof(int));
+    if (!st) return;
+    int *len = st + (n + 1), *rank = st + 2 * (n + 1);
+    int ns = 0;
+    for (int i = 0; i < n; ) {
+        uint8_t c = (uint8_t)w[i];
+        int cl = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 1;
+        if (i + cl > n) cl = n - i;
+        st[ns] = i; len[ns] = cl; ns++; i += cl;
+    }
+    for (int i = 0; i + 1 < ns; i++) rank[i] = merge_rank(t, w + st[i], len[i], w + st[i + 1], len[i + 1]);
+    while (ns > 1) {
+        int best = -1, br = 0x7fffffff;
+        for (int i = 0; i + 1 < ns; i++) if (rank[i] >= 0 && rank[i] < br) { br = rank[i]; best = i; }
+        if (best < 0) break;
+        len[best] += len[best + 1];
+        for (int i = best + 1; i + 1 < ns; i++) { st[i] = st[i + 1]; len[i] = len[i + 1]; rank[i] = rank[i + 1]; }
+        ns--;
+        if (best > 0) rank[best - 1] = merge_rank(t, w + st[best - 1], len[best - 1], w + st[best], len[best]);
+        if (best + 1 < ns) rank[best] = merge_rank(t, w + st[best], len[best], w + st[best + 1], len[best + 1]);
+    }
+    for (int i = 0; i < ns; i++) bpe_emit(t, w + st[i], len[i], tokens, max_tokens, out_pos);
+    free(st);
+}
+
+/* Raw text fragment: spaces -> U+2581, split into runs of non-newlines and
+ * runs of newlines, BPE each run. */
+static void bpe_tokenize_fragment(const tokenizer_t *t, const char *frag, int frag_len,
+                                  int *tokens, int max_tokens, int *out_pos) {
+    char *esc = (char *)malloc((size_t)frag_len * 3 + 1);
+    if (!esc) return;
+    int n = 0;
+    for (int i = 0; i < frag_len; i++) {
+        if (frag[i] == ' ') { esc[n++] = (char)0xE2; esc[n++] = (char)0x96; esc[n++] = (char)0x81; }
+        else esc[n++] = frag[i];
+    }
+    for (int i = 0; i < n; ) {
+        int nl = esc[i] == '\n', j = i;
+        while (j < n && ((esc[j] == '\n') == nl)) j++;
+        bpe_word(t, esc + i, j - i, tokens, max_tokens, out_pos);
+        i = j;
+    }
+    free(esc);
 }
 
 /* ---- SPM helpers ----
@@ -512,7 +616,8 @@ int tokenizer_encode(const tokenizer_t *t, const char *text, int *tokens, int ma
         /* Use the fragment tokenizer without partitioning */
         int out_pos = n_tokens;
         int prepend_space = (t->space_marker != 3) && t->add_space_prefix;
-        (void)spm_tokenize_fragment(t, text, text_len, tokens, max_tokens, &out_pos, prepend_space);
+        if (t->bpe_merges) bpe_tokenize_fragment(t, text, text_len, tokens, max_tokens, &out_pos);
+        else (void)spm_tokenize_fragment(t, text, text_len, tokens, max_tokens, &out_pos, prepend_space);
         return out_pos;
     }
 
@@ -600,8 +705,11 @@ int tokenizer_encode(const tokenizer_t *t, const char *text, int *tokens, int ma
              * If add_space_prefix is true and previous fragment was special,
              * prepend a space marker. */
             int do_prepend = prepend_space && prev_was_special;
-            (void)spm_tokenize_fragment(t, text + frags[fi].offset, frags[fi].length,
-                                         tokens, max_tokens, &out_pos, do_prepend);
+            if (t->bpe_merges)
+                bpe_tokenize_fragment(t, text + frags[fi].offset, frags[fi].length, tokens, max_tokens, &out_pos);
+            else
+                (void)spm_tokenize_fragment(t, text + frags[fi].offset, frags[fi].length,
+                                             tokens, max_tokens, &out_pos, do_prepend);
             prev_was_special = 0;
         }
     }
@@ -692,6 +800,10 @@ const char *tokenizer_decode(const tokenizer_t *t, int prev_token, int token) {
 }
 
 void tokenizer_free(tokenizer_t *t) {
+    free(t->merge_hash); t->merge_hash = NULL;
+    free(t->merge_str); t->merge_str = NULL;
+    free(t->merge_len); t->merge_len = NULL;
+    t->bpe_merges = 0;
     if (t->vocab) {
         for (int i = 0; i < t->vocab_size; i++) {
             free(t->vocab[i]);

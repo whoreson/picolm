@@ -2357,6 +2357,9 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
         return -1;
     }
 
+    /* Gemma 4 has its own tensors, state and KV cache (model_gemma4.c). */
+    if (m->config.is_gemma4) return gemma4_load(m);
+
     /* Validate that all required tensors are present */
     {
         layer_weights_t *lw = &m->weights.layers[0];
@@ -4354,6 +4357,7 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
     if (m->config.is_gemma3n) {
         return model_forward_gemma3n(m, token, pos);
     }
+    if (m->config.is_gemma4) return gemma4_forward(m, token, pos);
     /* GLM-5.3-Flash: mHC + KDA/MLA hybrid */
     if (m->config.is_glm5) {
         return model_forward_glm5(m, token, pos);
@@ -5127,6 +5131,7 @@ float *model_forward(model_t *m, int token, int pos) {
 }
 
 void model_free(model_t *m) {
+    if (m->gemma4) gemma4_free(m);
     ds2_free_mla();
     qwen4_state_free(m);
 #ifdef PICOLM_GPU
@@ -6769,6 +6774,7 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
         fprintf(stderr, "WARN: prefill truncating %d->%d tokens (start_pos=%d, max_seq_len=%d)\n",
                 orig, n_tokens, start_pos, m->config.max_seq_len);
     }
+    if (m->config.is_gemma4) return gemma4_forward_prefill(m, tokens, n_tokens, start_pos);
     /* CPU attention path: the host KV mirror is lazy, create it now. */
     if (!kv_mirror_ensure(m)) return NULL;
 
