@@ -188,8 +188,11 @@ static void moe_expert_worker(int i, void *vctx) {
 /* Optimized MoE forward: pre-quantize x, Q8xQ8 dot products for gate+up,
  * AVX-512 vectorized accumulation. Experts processed in parallel via
  * tensor_parallel_for for multi-threaded generation. */
-void moe_forward(model_t *m, run_state_t *s, const float *x, float *residual,
-                        const layer_weights_t *lw) {
+/* logits_in: router logits computed elsewhere (the GPU decode), else NULL.
+ * with_shared = 0 leaves out the shared expert and its gate (the GPU decode
+ * runs them). */
+static void moe_forward_impl(model_t *m, run_state_t *s, const float *x, float *residual,
+                             const layer_weights_t *lw, const float *logits_in, int with_shared) {
     model_config_t *c = &m->config;
     int dim = c->n_embd;
     int n_ff = c->n_ff_exp;
@@ -202,7 +205,8 @@ void moe_forward(model_t *m, run_state_t *s, const float *x, float *residual,
     float *expert_out = NULL;
 
     /* 1. Router: logits = x @ ffn_gate_inp  [n_embd, n_expert] -> [n_expert] */
-    matmul(logits, (float *)x, lw->ffn_gate_inp, dim, n_expert, lw->type_ffn_gate_inp);
+    if (logits_in) memcpy(logits, logits_in, (size_t)n_expert * sizeof(float));
+    else matmul(logits, (float *)x, lw->ffn_gate_inp, dim, n_expert, lw->type_ffn_gate_inp);
 
     /* 2. Softmax over logits */
     {
@@ -357,7 +361,7 @@ void moe_forward(model_t *m, run_state_t *s, const float *x, float *residual,
     }
 
     /* 6. Shared expert — Q8×Q8 with pre-allocated buffers */
-    {
+    if (with_shared) {
         int saved_threads = tensor_get_n_threads();
         tensor_set_n_threads(1);
         size_t nb = dim / 32;
@@ -381,7 +385,7 @@ void moe_forward(model_t *m, run_state_t *s, const float *x, float *residual,
     }
 
     /* Shared expert sigmoid gate: sigmoid(x @ ffn_gate_inp_shexp) */
-    {
+    if (with_shared) {
         float gate_val;
         matmul(&gate_val, (float *)x, lw->ffn_gate_inp_shexp, dim, 1, lw->type_ffn_gate_inp_shexp);
         gate_val = 1.0f / (1.0f + expf(-gate_val));
@@ -389,10 +393,23 @@ void moe_forward(model_t *m, run_state_t *s, const float *x, float *residual,
     }
 
     /* 7. Combine: moe_out + shared */
-    for (int d = 0; d < dim; d++) {
-        residual[d] = moe_out[d] + s->xb2[d];
-    }
+    if (with_shared)
+        for (int d = 0; d < dim; d++) residual[d] = moe_out[d] + s->xb2[d];
+    else
+        for (int d = 0; d < dim; d++) residual[d] = moe_out[d];
     free(expert_out);
+}
+
+void moe_forward(model_t *m, run_state_t *s, const float *x, float *residual,
+                 const layer_weights_t *lw) {
+    moe_forward_impl(m, s, x, residual, lw, NULL, 1);
+}
+
+/* The routed experts only, from router logits computed elsewhere: out =
+ * sum_k w_k * expert_k(x). The GPU decode runs the router and the shared expert. */
+void moe_forward_routed(model_t *m, run_state_t *s, const float *x, const float *logits,
+                        float *out, const layer_weights_t *lw) {
+    moe_forward_impl(m, s, x, out, lw, logits, 0);
 }
 
 

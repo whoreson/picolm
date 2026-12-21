@@ -665,6 +665,7 @@ int picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *c
 /* Finish picolm_gpu_moe_ffn_routed: out_dev rows (out_stride floats apart) = the
  * weighted expert sum, plus sh_host rows (n x D, packed; NULL: none). */
 int picolm_gpu_moe_ffn_reduce(int device, float *out_dev, int out_stride, const float *sh_host);
+int picolm_gpu_scale_add_dev(float *y, const float *x, float a, int n, int device);
 /* Page-lock a host range (model mapping) read-only for direct DMA; 1 on success. */
 int picolm_gpu_pin_host(const void *p, size_t n);
 int picolm_gpu_rmsnorm_dev(float *out, const float *x, const float *weight,

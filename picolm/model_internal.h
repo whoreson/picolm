@@ -110,6 +110,8 @@ typedef struct {
 /* --- MoE --- */
 extern void moe_forward(model_t *m, run_state_t *s, const float *x, float *residual,
                         const layer_weights_t *lw);
+extern void moe_forward_routed(model_t *m, run_state_t *s, const float *x, const float *logits,
+                               float *out, const layer_weights_t *lw);
 extern void moe_forward_batch(model_t *m, run_state_t *s,
                               const float *x_batch, float *residual_batch,
                               int n_tokens, const layer_weights_t *lw);

@@ -345,6 +345,10 @@ typedef struct {
     void *attn_gate_ssm;       /* SSM */
     void *ssm_out;             /* SSM */
     void *ssm_conv1d;          /* SSM: [d_conv x conv_dim] f32 */
+    void *moe_router;          /* MoE: ffn_gate_inp [n_embd x n_expert] (decode routing) */
+    void *shexp_gate;          /* MoE shared expert gate/up/down (decode, on the GPU) */
+    void *shexp_up;
+    void *shexp_down;
     void *ssm_alpha;           /* SSM: [dim x dt_rank] f32 or quantized */
     void *ssm_beta;            /* SSM: [dim x dt_rank] f32 or quantized */
 } gpu_layer_weights_t;

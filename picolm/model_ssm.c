@@ -2973,6 +2973,60 @@ static int gpu_pipeline_moe_ffn(model_t *m, const layer_weights_t *lw,
     return picolm_gpu_memcpy_2d(out_dev, pitch, h_out, row, row, (size_t)n, 1, dev);
 }
 
+/* MoE FFN of one decode token with the router and the shared expert on the
+ * GPU: the router logits and the normed row come down in one sync, the shared
+ * expert's gate/up/SwiGLU/down are queued behind it and run while the host
+ * computes the routed experts (moe_forward_routed) and the shared expert's
+ * sigmoid gate g; the routed sum goes back up and out = g * shared + routed.
+ * The host then reads only the routed experts' weights. Returns 0 (nothing
+ * written) when the layer has no GPU router/shared expert or
+ * PICOLM_GPU_MOE_DECODE=0; the caller then runs gpu_pipeline_moe_ffn. */
+static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer_weights_t *gl,
+                          float *out_dev, const float *in_dev, int dev) {
+    const model_config_t *c = &m->config;
+    const int D = c->n_embd, NE = c->n_expert, SFF = c->n_ff_shexp;
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("PICOLM_GPU_MOE_DECODE"); on = !(e && atoi(e) == 0); }
+    if (!on || !gl->moe_router || !gl->shexp_gate || !gl->shexp_up || !gl->shexp_down) return 0;
+    static float *d_lg; static int d_lg_n;
+    if (d_lg_n < NE) {
+        d_lg = (float *)picolm_gpu_alloc_device((size_t)NE * sizeof(float), dev);
+        if (!d_lg) return 0;
+        d_lg_n = NE;
+    }
+    static float *h; static size_t hcap;
+    if (hcap < (size_t)(2 * D + NE)) {
+        float *nh = (float *)realloc(h, (size_t)(2 * D + NE) * sizeof(float));
+        if (!nh) return 0;
+        h = nh; hcap = (size_t)(2 * D + NE);
+    }
+    float *hx = h, *he = h + D, *hl = h + 2 * D;
+    float *gate = picolm_gpu_pipe_gate(dev), *up = picolm_gpu_pipe_up(dev);
+    if (!gate || !up) return 0;
+    if (!picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->moe_router, d_lg, in_dev, 1, dev, 0, 0)) return 0;
+    picolm_gpu_sync(dev);   /* the D2H below runs on the default stream */
+    if (!picolm_gpu_memcpy(hx, in_dev, (size_t)D * sizeof(float), -1, dev) ||
+        !picolm_gpu_memcpy(hl, d_lg, (size_t)NE * sizeof(float), -1, dev)) return 0;
+    /* shared expert on the device, behind the copies */
+    if (!picolm_gpu_matmul_dev_gu((picolm_gpu_tensor_t *)gl->shexp_gate, (picolm_gpu_tensor_t *)gl->shexp_up,
+                                  gate, up, in_dev, 1, dev, 0, 0)) {
+        if (!picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_gate, gate, in_dev, 1, dev, 0, 0) ||
+            !picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_up, up, in_dev, 1, dev, 0, 0)) return 0;
+    }
+    if (!picolm_gpu_silu_mul_dev(gate, up, SFF, dev) ||
+        !picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_down, out_dev, gate, 1, dev, 0, 0)) return 0;
+    /* routed experts and the shared gate on the host meanwhile */
+    tensor_set_gpu_tensor(NULL, 0);
+    moe_forward_routed(m, &m->state, hx, hl, he, lw);
+    float g = 1.0f;
+    if (lw->ffn_gate_inp_shexp) {
+        matmul(&g, hx, lw->ffn_gate_inp_shexp, D, 1, lw->type_ffn_gate_inp_shexp);
+        g = 1.0f / (1.0f + expf(-g));
+    }
+    return picolm_gpu_memcpy_async(up, he, (size_t)D * sizeof(float), 1, dev) &&
+           picolm_gpu_scale_add_dev(out_dev, up, g, D, dev);
+}
+
 static int
 ssm_forward_gpu(model_t *m, run_state_t *s, float *x, float *residual,
                 layer_weights_t *lw, int il, int pos, void *gpu_lw, int device) {
@@ -6015,7 +6069,8 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
 
             int moe_l = c->has_moe && lw->ffn_gate_exps;
             if (moe_l) {
-                if (!gpu_pipeline_moe_ffn(m, lw, pipe_xb, pipe_ffn_norm, 1, 0, gpu_dev)) {
+                if (!gpu_moe_decode(m, lw, gl, pipe_xb, pipe_ffn_norm, gpu_dev) &&
+                    !gpu_pipeline_moe_ffn(m, lw, pipe_xb, pipe_ffn_norm, 1, 0, gpu_dev)) {
                     fprintf(stderr, "FATAL: MoE FFN failed for layer %d, pos %d.\n", l, pos);
                     abort();
                 }

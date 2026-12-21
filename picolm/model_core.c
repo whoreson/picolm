@@ -2276,6 +2276,25 @@ void model_gpu_upload_layer(model_t *m, int l, gpu_layer_weights_t *gl, int devi
         attempted++;
         if (gpu_up_or_measure(&gl->ffn_down,
                 lw->ffn_down, lw->type_ffn_down, c->n_ffn, c->n_embd, device)) uploaded++; }
+    /* MoE: router and shared expert for the decode step (the routed
+     * experts stay in host RAM). Not counted: a failed upload only
+     * means decode keeps the host MoE path. */
+    if (c->has_moe && lw->ffn_gate_inp && lw->ffn_gate_shexp && lw->ffn_up_shexp && lw->ffn_down_shexp) {
+        int ok_ = picolm_gpu_tensor_upload(&gl->moe_router, lw->ffn_gate_inp, lw->type_ffn_gate_inp,
+                                           c->n_embd, c->n_expert, device);
+        ok_ = ok_ && picolm_gpu_tensor_upload(&gl->shexp_gate, lw->ffn_gate_shexp, lw->type_ffn_gate_shexp,
+                                              c->n_embd, c->n_ff_shexp, device);
+        ok_ = ok_ && picolm_gpu_tensor_upload(&gl->shexp_up, lw->ffn_up_shexp, lw->type_ffn_up_shexp,
+                                              c->n_embd, c->n_ff_shexp, device);
+        ok_ = ok_ && picolm_gpu_tensor_upload(&gl->shexp_down, lw->ffn_down_shexp, lw->type_ffn_down_shexp,
+                                              c->n_ff_shexp, c->n_embd, device);
+        if (!ok_) {
+            if (gl->moe_router) { picolm_gpu_tensor_free(gl->moe_router); gl->moe_router = NULL; }
+            if (gl->shexp_gate) { picolm_gpu_tensor_free(gl->shexp_gate); gl->shexp_gate = NULL; }
+            if (gl->shexp_up) { picolm_gpu_tensor_free(gl->shexp_up); gl->shexp_up = NULL; }
+            if (gl->shexp_down) { picolm_gpu_tensor_free(gl->shexp_down); gl->shexp_down = NULL; }
+        }
+    }
     /* SSM layer tensors (Qwen3.5) */
     if (!lw->is_attn_layer && c->has_ssm) {
         int conv_dim = 2 * c->ssm_d_state * c->ssm_n_group + c->ssm_d_inner;
@@ -5000,6 +5019,10 @@ void model_free(model_t *m) {
         if (gl->attn_v) { picolm_gpu_tensor_free(gl->attn_v); gl->attn_v = NULL; }
         if (gl->attn_output) { picolm_gpu_tensor_free(gl->attn_output); gl->attn_output = NULL; }
         if (gl->ffn_gate) { picolm_gpu_tensor_free(gl->ffn_gate); gl->ffn_gate = NULL; }
+        if (gl->moe_router) { picolm_gpu_tensor_free(gl->moe_router); gl->moe_router = NULL; }
+        if (gl->shexp_gate) { picolm_gpu_tensor_free(gl->shexp_gate); gl->shexp_gate = NULL; }
+        if (gl->shexp_up) { picolm_gpu_tensor_free(gl->shexp_up); gl->shexp_up = NULL; }
+        if (gl->shexp_down) { picolm_gpu_tensor_free(gl->shexp_down); gl->shexp_down = NULL; }
         if (gl->ffn_up) { picolm_gpu_tensor_free(gl->ffn_up); gl->ffn_up = NULL; }
         if (gl->ffn_down) { picolm_gpu_tensor_free(gl->ffn_down); gl->ffn_down = NULL; }
     }
