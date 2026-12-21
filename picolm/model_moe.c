@@ -56,131 +56,61 @@ static const void *get_expert_slice(const void *base, int expert,
     return (const void *)((const uint8_t *)base + expert * expert_stride);
 }
 
-/* Parallel expert worker for moe_forward: processes one expert using
- * per-thread scratch buffers. Uses matmul_q8_seq (not matmul_q8) to
- * avoid racing on the global n_threads variable and re-entering the
- * thread pool from inside a tensor_parallel_for worker. */
+/* Single-token experts in row blocks (moe_forward): slot e < n_used is a routed
+ * expert, the last slot the shared expert. Pass 1 computes gate and up rows
+ * [r0, r1) of one slot per task, pass 2 down rows [r0, r1); every task streams
+ * its own slice of the weights, so all threads read memory in parallel. */
+#define MOE_ROWS_MAX 17
 typedef struct {
-    const block_q8_0 *qx;       /* pre-quantized input */
-    const float *qx_d;          /* input Q8_0 deltas */
-    int dim, n_ff;
-    int *ids;                   /* expert ids [n_used] */
-    float *weights;             /* expert weights [n_used] */
-    gguf_type_t type_gate, type_up, type_down;
-    const void *gate_exps, *up_exps, *down_exps;
-    float *expert_out;          /* output [n_used * dim], each expert writes to slot i*dim */
-    run_state_t *s;
-} moe_expert_ctx;
+    const block_q8_0 *qx; const float *qx_d;          /* x, Q8_0 */
+    const block_q8_K *xk;                             /* x, Q8_K (NULL: no K-quant path) */
+    int dim, ffm, blk_gu, blk_dn;
+    int ff[MOE_ROWS_MAX];
+    const void *gate[MOE_ROWS_MAX], *up[MOE_ROWS_MAX], *down[MOE_ROWS_MAX];
+    gguf_type_t tg[MOE_ROWS_MAX], tu[MOE_ROWS_MAX], td[MOE_ROWS_MAX];
+    float *gu;                                        /* [slots][2][ffm]: gate, then up */
+    const block_q8_0 *dq[MOE_ROWS_MAX];                /* down input per slot, Q8_0 */
+    const block_q8_K *dk[MOE_ROWS_MAX];                /* down input per slot, Q8_K */
+    const float *dqd[MOE_ROWS_MAX];
+    float *out;                                       /* [slots][dim] */
+} moe_rows_ctx;
 
-static void moe_expert_worker(int i, void *vctx) {
-    moe_expert_ctx *ctx = (moe_expert_ctx *)vctx;
-    int dim = ctx->dim, n_ff = ctx->n_ff;
-
-    int eid = ctx->ids[i];
-    float w_i = ctx->weights[i];
-
-    /* Get per-thread scratch buffer */
-    unsigned tid = tensor_get_thread_id();
-    int nt = tensor_get_n_threads();
-    if (tid >= (unsigned)nt) tid = 0;
-    char *scratch = (char *)ctx->s->moe_thread_scratch + tid * ctx->s->moe_thread_stride;
-
-    float *gate_buf = (float *)scratch;
-    float *up_buf = gate_buf + n_ff;
-    /* xb2 + acc area follows (dim * 2 floats), then Q8 buffers */
-    char *q8_ptr = (char *)(up_buf + n_ff) + (size_t)dim * 2 * sizeof(float);
-    block_q8_0 *down_qx = (block_q8_0 *)q8_ptr;
-    float *down_qx_d = (float *)((char *)down_qx + gguf_type_row_size(GGUF_TYPE_Q8_0, n_ff));
-
-    const void *gate_w = get_expert_slice(ctx->gate_exps, eid, dim, n_ff, ctx->type_gate);
-    const void *up_w = get_expert_slice(ctx->up_exps, eid, dim, n_ff, ctx->type_up);
-    const void *down_w = get_expert_slice(ctx->down_exps, eid, n_ff, dim, ctx->type_down);
-
-    /* Use matmul_q8_seq: sequential, no thread pool, safe inside tensor_parallel_for */
-    matmul_q8_seq(gate_buf, ctx->qx, ctx->qx_d, gate_w, dim, n_ff, ctx->type_gate);
-    matmul_q8_seq(up_buf, ctx->qx, ctx->qx_d, up_w, dim, n_ff, ctx->type_up);
-
-    /* SwiGLU: silu(gate) * up */
-    silu(gate_buf, n_ff);
-    elemwise_mul(gate_buf, gate_buf, up_buf, n_ff);
-
-    /* Quantize SwiGLU output for Q8xQ8 down projection */
-    {
-        size_t dnb = n_ff / 32;
-        quantize_row_q8_0(gate_buf, down_qx, n_ff);
-        for (size_t b = 0; b < dnb; b++) {
-            down_qx_d[b] = fp16_to_fp32(down_qx[b].d);
-        }
+/* out[r0..r1) = rows r0..r1 of W . x. K-quant weights with a Q8_K x use the
+ * integer K-quant dots (~6x the throughput of the float vec_dot that
+ * matmul_q8_seq falls back to for them); anything else goes through
+ * matmul_q8_seq with the Q8_0 x. */
+static void moe_rows_dot(float *out, const void *W, gguf_type_t t, int n, int r0, int r1,
+                         const block_q8_K *xk, const block_q8_0 *qx, const float *qx_d) {
+    const size_t rb = gguf_type_row_size(t, n);
+    const uint8_t *w = (const uint8_t *)W + (size_t)r0 * rb;
+    if (xk && n % 256 == 0 && (t == GGUF_TYPE_Q4_K || t == GGUF_TYPE_Q5_K || t == GGUF_TYPE_Q6_K)) {
+        for (int r = r0; r < r1; r++, w += rb)
+            out[r] = t == GGUF_TYPE_Q4_K ? vec_dot_q4_K_q8_K(w, xk, n)
+                   : t == GGUF_TYPE_Q5_K ? vec_dot_q5_K_q8_K(w, xk, n)
+                   :                       vec_dot_q6_K_q8_K(w, xk, n);
+        return;
     }
+    matmul_q8_seq(out + r0, qx, qx_d, w, n, r1 - r0, t);
+}
 
-    /* Down projection */
-    float *out = ctx->expert_out + (size_t)i * dim;
-    matmul_q8_seq(out, down_qx, down_qx_d, down_w, n_ff, dim, ctx->type_down);
+static void moe_gu_task(int t, void *v) {
+    const moe_rows_ctx *c = (const moe_rows_ctx *)v;
+    const int per = (c->ffm + c->blk_gu - 1) / c->blk_gu, e = t / per;
+    const int r0 = (t % per) * c->blk_gu;
+    int r1 = r0 + c->blk_gu; if (r1 > c->ff[e]) r1 = c->ff[e];
+    if (r0 >= r1) return;
+    float *g = c->gu + (size_t)e * 2 * c->ffm, *u = g + c->ffm;
+    moe_rows_dot(g, c->gate[e], c->tg[e], c->dim, r0, r1, c->xk, c->qx, c->qx_d);
+    moe_rows_dot(u, c->up[e], c->tu[e], c->dim, r0, r1, c->xk, c->qx, c->qx_d);
+}
 
-    /* Scale by expert weight */
-#ifdef PICOLM_AVX512
-    {
-        __m512 bw = _mm512_set1_ps(w_i);
-        int di = 0;
-        /* One vector per step. The previous unrolled loop stepped 16 floats but spanned 24/20, so the
-           overlapped tail was processed twice (scale: w^2; accumulate: added twice). */
-        for (; di + 15 < dim; di += 16) {
-            __m512 v = _mm512_loadu_ps(out + di);
-            _mm512_storeu_ps(out + di, _mm512_mul_ps(bw, v));
-        }
-        for (; di + 15 < dim; di += 16) {
-            __m512 v = _mm512_loadu_ps(out + di);
-            _mm512_storeu_ps(out + di, _mm512_mul_ps(bw, v));
-        }
-        for (; di < dim; di++) out[di] *= w_i;
-    }
-#elif defined(PICOLM_AVX2)
-    {
-        __m256 bw = _mm256_set1_ps(w_i);
-        int di = 0;
-        /* One vector per step. The previous unrolled loop stepped 16 floats but spanned 24/20, so the
-           overlapped tail was processed twice (scale: w^2; accumulate: added twice). */
-        for (; di + 7 < dim; di += 8) {
-            __m256 v = _mm256_loadu_ps(out + di);
-            _mm256_storeu_ps(out + di, _mm256_mul_ps(bw, v));
-        }
-        for (; di < dim; di++) out[di] *= w_i;
-    }
-#elif defined(PICOLM_AVX)
-    {
-        __m128 bw = _mm_set1_ps(w_i);
-        int di = 0;
-        for (; di + 7 < dim; di += 8) {
-            __m128 v0 = _mm_loadu_ps(out + di);
-            __m128 v1 = _mm_loadu_ps(out + di + 4);
-            _mm_storeu_ps(out + di, _mm_mul_ps(bw, v0));
-            _mm_storeu_ps(out + di + 4, _mm_mul_ps(bw, v1));
-        }
-        for (; di < dim; di++) out[di] *= w_i;
-    }
-#elif defined(PICOLM_SSE2)
-    {
-        __m128 bw = _mm_set1_ps(w_i);
-        int di = 0;
-        for (; di + 3 < dim; di += 4) {
-            __m128 v = _mm_loadu_ps(out + di);
-            _mm_storeu_ps(out + di, _mm_mul_ps(bw, v));
-        }
-        for (; di < dim; di++) out[di] *= w_i;
-    }
-#elif defined(PICOLM_NEON)
-    {
-        float32x4_t bw = vdupq_n_f32(w_i);
-        int di = 0;
-        for (; di + 3 < dim; di += 4) {
-            float32x4_t v = vld1q_f32(out + di);
-            vst1q_f32(out + di, vmulq_f32(bw, v));
-        }
-        for (; di < dim; di++) out[di] *= w_i;
-    }
-#else
-    for (int d = 0; d < dim; d++) out[d] *= w_i;
-#endif
+static void moe_dn_task(int t, void *v) {
+    const moe_rows_ctx *c = (const moe_rows_ctx *)v;
+    const int per = (c->dim + c->blk_dn - 1) / c->blk_dn, e = t / per;
+    const int r0 = (t % per) * c->blk_dn;
+    int r1 = r0 + c->blk_dn; if (r1 > c->dim) r1 = c->dim;
+    moe_rows_dot(c->out + (size_t)e * c->dim, c->down[e], c->td[e], c->ff[e], r0, r1,
+                 c->dk[e], c->dq[e], c->dqd[e]);
 }
 
 /* MoE forward pass: router + top-K expert selection + SwiGLU per expert + shared expert.
@@ -267,137 +197,81 @@ static void moe_forward_impl(model_t *m, run_state_t *s, const float *x, float *
         gguf_type_t type_up = lw->type_ffn_up_exps;
         gguf_type_t type_down = lw->type_ffn_down_exps;
 
-        /* Parallel expert dispatch: each expert runs in its own thread.
-         * matmul_q8_seq is used (not matmul_q8) to avoid racing on the
-         * global n_threads and re-entering the thread pool.
-         * Use calloc instead of alloca to avoid Windows stack overflow. */
-        expert_out = (float *)calloc((size_t)n_used * dim, sizeof(float));
-        if (!expert_out) { fprintf(stderr, "OOM: expert_out\n"); return; }
-
-        moe_expert_ctx ctx = {
-            .qx = s->shared_qx,
-            .qx_d = s->shared_qx_d,
-            .dim = dim,
-            .n_ff = n_ff,
-            .ids = ids,
-            .weights = weights,
-            .type_gate = type_gate,
-            .type_up = type_up,
-            .type_down = type_down,
-            .gate_exps = lw->ffn_gate_exps,
-            .up_exps = lw->ffn_up_exps,
-            .down_exps = lw->ffn_down_exps,
-            .expert_out = expert_out,
-            .s = s,
-        };
-
-        tensor_parallel_for(n_used, moe_expert_worker, &ctx);
-
-        /* Reduce per-expert outputs into moe_out */
-        memset(moe_out, 0, dim * sizeof(float));
-        for (int i = 0; i < n_used; i++) {
-            float *eo = expert_out + (size_t)i * dim;
-#ifdef PICOLM_AVX512
-            {
-                int di = 0;
-                /* One vector per step. The previous unrolled loop stepped 16 floats but spanned 24/20, so the
-                   overlapped tail was processed twice (scale: w^2; accumulate: added twice). */
-                for (; di + 15 < dim; di += 16) {
-                    __m512 va = _mm512_loadu_ps(moe_out + di);
-                    __m512 vb = _mm512_loadu_ps(eo + di);
-                    _mm512_storeu_ps(moe_out + di, _mm512_add_ps(va, vb));
-                }
-                for (; di < dim; di++) moe_out[di] += eo[di];
-            }
-#elif defined(PICOLM_AVX2)
-            {
-                int di = 0;
-                /* One vector per step. The previous unrolled loop stepped 16 floats but spanned 24/20, so the
-                   overlapped tail was processed twice (scale: w^2; accumulate: added twice). */
-                for (; di + 7 < dim; di += 8) {
-                    __m256 va = _mm256_loadu_ps(moe_out + di);
-                    __m256 vb = _mm256_loadu_ps(eo + di);
-                    _mm256_storeu_ps(moe_out + di, _mm256_add_ps(va, vb));
-                }
-                for (; di < dim; di++) moe_out[di] += eo[di];
-            }
-#elif defined(PICOLM_AVX)
-            {
-                int di = 0;
-                for (; di + 7 < dim; di += 8) {
-                    __m128 v0 = _mm_loadu_ps(moe_out + di);
-                    __m128 v1 = _mm_loadu_ps(eo + di);
-                    __m128 v2 = _mm_loadu_ps(moe_out + di + 4);
-                    __m128 v3 = _mm_loadu_ps(eo + di + 4);
-                    _mm_storeu_ps(moe_out + di, _mm_add_ps(v0, v1));
-                    _mm_storeu_ps(moe_out + di + 4, _mm_add_ps(v2, v3));
-                }
-                for (; di < dim; di++) moe_out[di] += eo[di];
-            }
-#elif defined(PICOLM_SSE2)
-            {
-                int di = 0;
-                for (; di + 3 < dim; di += 4) {
-                    __m128 v0 = _mm_loadu_ps(moe_out + di);
-                    __m128 v1 = _mm_loadu_ps(eo + di);
-                    _mm_storeu_ps(moe_out + di, _mm_add_ps(v0, v1));
-                }
-                for (; di < dim; di++) moe_out[di] += eo[di];
-            }
-#elif defined(PICOLM_NEON)
-            {
-                int di = 0;
-                for (; di + 3 < dim; di += 4) {
-                    float32x4_t v0 = vld1q_f32(moe_out + di);
-                    float32x4_t v1 = vld1q_f32(eo + di);
-                    vst1q_f32(moe_out + di, vaddq_f32(v0, v1));
-                }
-                for (; di < dim; di++) moe_out[di] += eo[di];
-            }
-#else
-            for (int d = 0; d < dim; d++) moe_out[d] += eo[d];
-#endif
+        /* The routed experts and the shared expert in two parallel passes over
+         * row blocks (moe_gu_task, moe_dn_task). One task per routed expert left
+         * threads idle (8 experts on 6 threads) and the shared expert then ran on
+         * one thread: 1.7 ms per layer on Qwen3.6-35B-A3B, ~3x what the weights
+         * take to stream. */
+        const int has_sh = with_shared && lw->ffn_gate_shexp && lw->ffn_up_shexp && lw->ffn_down_shexp;
+        const int ne = n_used + (has_sh ? 1 : 0);
+        if (ne > MOE_ROWS_MAX) { fprintf(stderr, "moe_forward: %d experts per token not supported\n", n_used); return; }
+        const int sff = has_sh ? c->n_ff_shexp : 0;
+        const int ffm = n_ff > sff ? n_ff : sff;
+        static float *gu_buf, *out_buf; static uint8_t *dq_buf, *k_buf; static size_t gu_cap, out_cap, dq_cap, k_cap;
+        const size_t dq_row = gguf_type_row_size(GGUF_TYPE_Q8_0, ffm), dq_slot = dq_row + (size_t)(ffm / 32 + 1) * sizeof(float);
+        if (gu_cap < (size_t)ne * 2 * ffm) { free(gu_buf); gu_buf = (float *)malloc((size_t)ne * 2 * ffm * sizeof(float)); gu_cap = gu_buf ? (size_t)ne * 2 * ffm : 0; }
+        if (out_cap < (size_t)ne * dim) { free(out_buf); out_buf = (float *)malloc((size_t)ne * dim * sizeof(float)); out_cap = out_buf ? (size_t)ne * dim : 0; }
+        if (dq_cap < (size_t)ne * dq_slot) { free(dq_buf); dq_buf = (uint8_t *)malloc((size_t)ne * dq_slot); dq_cap = dq_buf ? (size_t)ne * dq_slot : 0; }
+        const size_t xk_bytes = (size_t)(dim / 256) * sizeof(block_q8_K), dk_slot = (size_t)(ffm / 256 + 1) * sizeof(block_q8_K);
+        if (k_cap < xk_bytes + (size_t)ne * dk_slot) {
+            free(k_buf); k_buf = (uint8_t *)malloc(xk_bytes + (size_t)ne * dk_slot);
+            k_cap = k_buf ? xk_bytes + (size_t)ne * dk_slot : 0;
         }
-    }
+        if (!gu_buf || !out_buf || !dq_buf || !k_buf) { fprintf(stderr, "OOM: moe_forward buffers\n"); return; }
 
-    /* 6. Shared expert — Q8×Q8 with pre-allocated buffers */
-    if (with_shared) {
-        int saved_threads = tensor_get_n_threads();
-        tensor_set_n_threads(1);
-        size_t nb = dim / 32;
-        quantize_row_q8_0(x, s->shared_qx, dim);
-        for (size_t bi = 0; bi < nb; bi++) {
-            s->shared_qx_d[bi] = fp16_to_fp32(s->shared_qx[bi].d);
+        moe_rows_ctx rc;
+        memset(&rc, 0, sizeof rc);
+        rc.qx = s->shared_qx; rc.qx_d = s->shared_qx_d;
+        if (dim % 256 == 0) { quantize_row_q8_K(x, k_buf, dim); rc.xk = (const block_q8_K *)k_buf; }
+        rc.dim = dim; rc.ffm = ffm; rc.blk_gu = 64; rc.blk_dn = 256;
+        rc.gu = gu_buf; rc.out = out_buf;
+        for (int e = 0; e < n_used; e++) {
+            rc.ff[e] = n_ff;
+            rc.gate[e] = get_expert_slice(lw->ffn_gate_exps, ids[e], dim, n_ff, type_gate);
+            rc.up[e]   = get_expert_slice(lw->ffn_up_exps, ids[e], dim, n_ff, type_up);
+            rc.down[e] = get_expert_slice(lw->ffn_down_exps, ids[e], n_ff, dim, type_down);
+            rc.tg[e] = type_gate; rc.tu[e] = type_up; rc.td[e] = type_down;
         }
-        matmul_q8(s->hb, s->shared_qx, s->shared_qx_d, lw->ffn_gate_shexp, dim, c->n_ff_shexp, lw->type_ffn_gate_shexp);
-        matmul_q8(s->hb2, s->shared_qx, s->shared_qx_d, lw->ffn_up_shexp, dim, c->n_ff_shexp, lw->type_ffn_up_shexp);
-        silu(s->hb, c->n_ff_shexp);
-        elemwise_mul(s->hb, s->hb, s->hb2, c->n_ff_shexp);
-        {
-            size_t dnb = c->n_ff_shexp / 32;
-            quantize_row_q8_0(s->hb, s->shared_down_qx, c->n_ff_shexp);
-            for (size_t bi = 0; bi < dnb; bi++) {
-                s->shared_down_qx_d[bi] = fp16_to_fp32(s->shared_down_qx[bi].d);
+        if (has_sh) {
+            rc.ff[n_used] = sff;
+            rc.gate[n_used] = lw->ffn_gate_shexp; rc.up[n_used] = lw->ffn_up_shexp; rc.down[n_used] = lw->ffn_down_shexp;
+            rc.tg[n_used] = lw->type_ffn_gate_shexp; rc.tu[n_used] = lw->type_ffn_up_shexp; rc.td[n_used] = lw->type_ffn_down_shexp;
+        }
+        tensor_parallel_for(ne * ((ffm + rc.blk_gu - 1) / rc.blk_gu), moe_gu_task, &rc);
+
+        /* SwiGLU and the Q8_0 (and Q8_K) down input, per slot */
+        for (int e = 0; e < ne; e++) {
+            float *g = gu_buf + (size_t)e * 2 * ffm, *u = g + ffm;
+            block_q8_0 *dq = (block_q8_0 *)(dq_buf + (size_t)e * dq_slot);
+            float *dqd = (float *)((uint8_t *)dq + dq_row);
+            silu(g, rc.ff[e]);
+            elemwise_mul(g, g, u, rc.ff[e]);
+            quantize_row_q8_0(g, dq, rc.ff[e]);
+            for (int b = 0; b < rc.ff[e] / 32; b++) dqd[b] = fp16_to_fp32(dq[b].d);
+            rc.dq[e] = dq; rc.dqd[e] = dqd;
+            if (rc.ff[e] % 256 == 0) {
+                block_q8_K *dk = (block_q8_K *)(k_buf + xk_bytes + (size_t)e * dk_slot);
+                quantize_row_q8_K(g, dk, rc.ff[e]);
+                rc.dk[e] = dk;
             }
-            matmul_q8(s->xb2, s->shared_down_qx, s->shared_down_qx_d, lw->ffn_down_shexp, c->n_ff_shexp, dim, lw->type_ffn_down_shexp);
         }
-        tensor_set_n_threads(saved_threads);
-    }
+        tensor_parallel_for(ne * ((dim + rc.blk_dn - 1) / rc.blk_dn), moe_dn_task, &rc);
 
-    /* Shared expert sigmoid gate: sigmoid(x @ ffn_gate_inp_shexp) */
-    if (with_shared) {
-        float gate_val;
-        matmul(&gate_val, (float *)x, lw->ffn_gate_inp_shexp, dim, 1, lw->type_ffn_gate_inp_shexp);
-        gate_val = 1.0f / (1.0f + expf(-gate_val));
-        for (int d = 0; d < dim; d++) s->xb2[d] *= gate_val;
+        /* Shared expert sigmoid gate: sigmoid(x @ ffn_gate_inp_shexp) */
+        float sh_w = 1.0f;
+        if (has_sh && lw->ffn_gate_inp_shexp) {
+            matmul(&sh_w, (float *)x, lw->ffn_gate_inp_shexp, dim, 1, lw->type_ffn_gate_inp_shexp);
+            sh_w = 1.0f / (1.0f + expf(-sh_w));
+        }
+        /* 7. Combine: sum_i w_i * expert_i + gate * shared, in expert order */
+        for (int d = 0; d < dim; d++) {
+            float acc = 0.0f;
+            for (int e = 0; e < n_used; e++) acc += weights[e] * out_buf[(size_t)e * dim + d];
+            if (has_sh) acc += sh_w * out_buf[(size_t)n_used * dim + d];
+            residual[d] = acc;
+        }
+        (void)moe_out; (void)expert_out;
     }
-
-    /* 7. Combine: moe_out + shared */
-    if (with_shared)
-        for (int d = 0; d < dim; d++) residual[d] = moe_out[d] + s->xb2[d];
-    else
-        for (int d = 0; d < dim; d++) residual[d] = moe_out[d];
-    free(expert_out);
 }
 
 void moe_forward(model_t *m, run_state_t *s, const float *x, float *residual,

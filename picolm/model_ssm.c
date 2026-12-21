@@ -3086,8 +3086,9 @@ static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer
         matmul(&g, hx, lw->ffn_gate_inp_shexp, D, 1, lw->type_ffn_gate_inp_shexp);
         g = 1.0f / (1.0f + expf(-g));
     }
-    return picolm_gpu_memcpy_async(up, he, (size_t)D * sizeof(float), 1, dev) &&
+    int r_ = picolm_gpu_memcpy_async(up, he, (size_t)D * sizeof(float), 1, dev) &&
            picolm_gpu_scale_add_dev(out_dev, up, g, D, dev);
+    return r_;
 }
 
 static int
