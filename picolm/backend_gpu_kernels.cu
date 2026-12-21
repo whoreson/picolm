@@ -2172,7 +2172,7 @@ int picolm_iq_gemv_launch(int which, gpuStream_t stream, float *y,
  * One launch per projection over all K routed experts; same dispatch list as
  * picolm_iq_gemv_launch (the unified IQ GEMV covers every IQ type whose
  * activations are Q8_K). */
-static int picolm_iq_gemv_moe_launch(int which, gpuStream_t stream, float *y,
+static int picolm_iq_k8_gemv_moe_launch(int which, gpuStream_t stream, float *y,
                               const int8_t *xq, const float *xd, const void *const *wtab,
                               int I, int O, int row_bytes, int K, int x_shared) {
     dim3 grid((unsigned)O, (unsigned)K);
@@ -2224,7 +2224,7 @@ int picolm_moe_gemv_launch(int which, gpuStream_t stream, float *y,
             y, xq, xd, NULL, I, O, row_bytes, wtab, x_shared);
         return 1;
     }
-    if (picolm_iq_gemv_moe_launch(which, stream, y, xq, xd, wtab, I, O, row_bytes, K, x_shared))
+    if (picolm_iq_k8_gemv_moe_launch(which, stream, y, xq, xd, wtab, I, O, row_bytes, K, x_shared))
         return 1;
     return 0;
 }
@@ -7245,7 +7245,7 @@ int picolm_gpu_attention_decode_warp_launch(dim3 grid, gpuStream_t stream,
         int t_lo, int t_hi, int n_splits_total, int split_off,
         size_t kv_pos_stride_v_bytes, int kv_type_v) {
     int kv_mul = n_heads / n_kv_heads;
-    int g = kv_mul <= 1 ? 1 : kv_mul <= 2 ? 2 : kv_mul <= 4 ? 4 : kv_mul <= 8 ? 8 : kv_mul <= 16 ? 16 : 0;
+    int g = kv_mul <= 1 ? 1 : kv_mul <= 2 ? 2 : kv_mul <= 4 ? 4 : kv_mul <= 8 ? 8 : kv_mul <= 12 ? 12 : kv_mul <= 16 ? 16 : 0;
 #define ADW_CASE(G, D) \
     if (g == G && head_dim == 32 * D) { \
         picolm_gpu_attention_decode_warp_kernel<G, D><<<grid, 128, 0, stream>>>( \
@@ -7259,7 +7259,8 @@ int picolm_gpu_attention_decode_warp_launch(dim3 grid, gpuStream_t stream,
     ADW_CASE(2, 2) ADW_CASE(2, 4) ADW_CASE(2, 8)
     ADW_CASE(4, 2) ADW_CASE(4, 4) ADW_CASE(4, 8)
     ADW_CASE(8, 2) ADW_CASE(8, 4) ADW_CASE(8, 8)
-    ADW_CASE(16, 2) ADW_CASE(16, 4)   /* GLM-4.5-Air: 12 query heads per KV head (head_dim <= 128) */
+    ADW_CASE(12, 2) ADW_CASE(12, 4)   /* GLM-4.5-Air: 12 query heads per KV head (head_dim <= 128) */
+    ADW_CASE(16, 2) ADW_CASE(16, 4)
 #undef ADW_CASE
     return 0;
 }

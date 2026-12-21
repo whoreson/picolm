@@ -1,5 +1,28 @@
 // backend_gpu_host_core.cu - GPU initialization, memory, tensor, matmul, expert MLP
 #include "backend_gpu_kernels.cuh"
+/* y[s][o] = W[o] . x[s] for F32 W [O][I]: block s, x row in shared memory, warp per output,
+ * double accumulation. */
+__global__ void __launch_bounds__(256)
+picolm_f32_gemm_rows(float *y, const float *x, const float *w, int I, int O, int xs, int ys) {
+    extern __shared__ float xr[];
+    const int s = (int)gpuBlockIdx_x, tid = (int)gpuThreadIdx_x, lane = tid & 31, warp = tid >> 5;
+    const float4 *x4 = (const float4 *)(x + (size_t)s * xs);
+    for (int i = tid; i < I / 4; i += 256) ((float4 *)xr)[i] = x4[i];
+    gpuSyncthreads();
+    for (int o = warp; o < O; o += 8) {
+        const float4 *w4 = (const float4 *)(w + (size_t)o * I);
+        /* double accumulation, as picolm_quant_matmul: router logits sit on
+         * near-ties, and a float sum flips experts (PPL +0.2% on a Qwen MoE) */
+        double a = 0.0;
+        for (int i = lane; i < I / 4; i += 32) {
+            const float4 wv = w4[i], xv = ((const float4 *)xr)[i];
+            a += (double)(wv.x * xv.x) + (double)(wv.y * xv.y) + (double)(wv.z * xv.z) + (double)(wv.w * xv.w);
+        }
+        for (int m = 16; m > 0; m >>= 1) a += __shfl_xor_sync(0xFFFFFFFFu, a, m);
+        if (lane == 0) y[(size_t)s * ys + o] = (float)a;
+    }
+}
+
 /* Upload IQ4_NL as is (no Q8_0 conversion): the VRAM-resident MoE experts,
  * which only the IQ expert kernels read. */
 static int g_upload_native;
@@ -1907,6 +1930,16 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
     int I = t->I, O = t->O;
     int ys = y_stride > 0 ? y_stride : O;
 
+    /* One token through an IQ grid type (IQ2_XS / IQ3_XXS / IQ2_S): float-activation
+     * GEMV, several rows per warp. The generic picolm_quant_matmul fallback took
+     * ~0.65 ms for a 4096 x 12288 IQ2_S projection. */
+    if (S == 1 && (t->qtype == GGUF_TYPE_IQ2_XS || t->qtype == GGUF_TYPE_IQ3_XXS || t->qtype == GGUF_TYPE_IQ2_S) &&
+        !picolm_gpu_force_f32() && !getenv("PICOLM_NO_IQ_GEMV") &&
+        picolm_iq_f32_gemv_launch((int)t->qtype, ctx->stream, y_dev, x_dev, t->weights, I, O, (int)t->row_bytes)) {
+        gpu_dispatch_print("matmul_iq_gemv_dev");
+        return gpu_ok(gpuGetLastError(), "iq gemv (dev)");
+    }
+
     /* Volta prefill (has_hmma, S >= PICOLM_H16_MIN, default 128): the weights are
      * dequantised to fp16 once per call, the activations converted to fp16, and one
      * dense tensor-core GEMM (picolm_h16_gemm_volta) does the product. The fused
@@ -2492,6 +2525,17 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
         gpu_dispatch_print("matmul_f32_gemv_dev");
         picolm_f32_gemv_block<<<(unsigned)O, 128, 0, ctx->stream>>>(y_dev, x_dev, (const float *)t->weights, I, O, NULL);
         if (!gpu_ok(gpuGetLastError(), "f32 gemv (dev)")) return 0;
+        return 1;
+    }
+    /* F32 batch (the MoE router in prefill: 4096 x 128 at S = 2048 took 5.4 ms
+     * through picolm_quant_matmul): a block per token, its row in shared memory,
+     * a warp per output, float4 loads. */
+    if (t->qtype == GGUF_TYPE_F32 && S > 1 && I % 4 == 0 && I <= 8192 && O <= 4096 &&
+        !((uintptr_t)x_dev & 15) && (x_stride <= 0 || x_stride % 4 == 0)) {
+        gpu_dispatch_print("matmul_f32_rows_dev");
+        picolm_f32_gemm_rows<<<(unsigned)S, 256, (size_t)I * sizeof(float), ctx->stream>>>(
+            y_dev, x_dev, (const float *)t->weights, I, O, x_stride > 0 ? x_stride : I, ys);
+        if (!gpu_ok(gpuGetLastError(), "f32 rows (dev)")) return 0;
         return 1;
     }
     /* Non-Q8_0 types: use per-thread dequant + F32 accumulation */
