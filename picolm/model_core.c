@@ -2954,7 +2954,29 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                 !c->is_glm5 && !c->is_deepseek2) {
                                 const char *e = getenv("PICOLM_MOE_VRAM");
                                 const char *r = getenv("PICOLM_MOE_VRAM_RESERVE_MB");
-                                const size_t reserve = (size_t)(r ? atol(r) : 1024) << 20;
+                                size_t reserve = (size_t)(r ? atol(r) : 1024) << 20;
+                                /* glm4moe: the layers left in RAM are streamed in prefill through
+                                 * two staging slots (current + prefetched layer) plus the routed
+                                 * rows (gate/up/down activations, fp16 copies); size the default
+                                 * reserve for that so the streaming never runs out of VRAM
+                                 * (~3 GB at ubatch 2048 for GLM-4.5-Air). */
+                                if (!r && c->is_glm4moe) {
+                                    size_t lmax = 0;
+                                    for (int l = 0; l < c->n_layers - c->n_mtp_layers; l++) {
+                                        const layer_weights_t *lw = &m->weights.layers[l];
+                                        if (!lw->ffn_gate_exps) continue;
+                                        const size_t b = (size_t)c->n_expert * c->n_ff_exp *
+                                                         (gguf_type_row_size(lw->type_ffn_gate_exps, c->n_embd) +
+                                                          gguf_type_row_size(lw->type_ffn_up_exps, c->n_embd)) +
+                                                         (size_t)c->n_expert * c->n_embd * gguf_type_row_size(lw->type_ffn_down_exps, c->n_ff_exp);
+                                        if (b > lmax) lmax = b;
+                                    }
+                                    const size_t pairs = (size_t)picolm_prefill_ubatch() * c->n_expert_used;
+                                    const size_t mx = (size_t)(c->n_embd > c->n_ff_exp ? c->n_embd : c->n_ff_exp);
+                                    const size_t est = 2 * lmax + pairs * (2 * (size_t)c->n_embd + 2 * (size_t)c->n_ff_exp) * 4 +
+                                                       pairs * mx * 2 + (size_t)4 * c->n_embd * c->n_ff_exp + ((size_t)384 << 20);
+                                    if (est > reserve) reserve = est;
+                                }
                                 if (!(e && atoi(e) == 0)) {
 #if defined(_WIN32) || defined(CLOCK_MONOTONIC)
                                     double t0 = pp_now();

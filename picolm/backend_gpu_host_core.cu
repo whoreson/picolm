@@ -3793,8 +3793,13 @@ picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *curso
     const int kq3 = (qt_gate == 12 || qt_gate == 13 || qt_gate == 14) &&
                     (qt_up == 12 || qt_up == 13 || qt_up == 14) &&
                     (qt_down == 12 || qt_down == 13 || qt_down == 14);
-    const int pf_ok = !on_device && ev_ok[di] == 1 && kq3 && ctx->has_hmma && picolm_gpu_q8_hmma() && D % 256 == 0 && FF % 256 == 0 &&
-                      pf_min > 0 && n >= pf_min && !(getenv("PICOLM_MOE_GROUPED") && atoi(getenv("PICOLM_MOE_GROUPED")) == 0);
+    /* the fp16 expert path (IQ types) also reads whole layers from the slots */
+    const int h16x = ctx->has_hmma && (moe_h16_type(qt_gate) || moe_h16_type(qt_up) || moe_h16_type(qt_down)) &&
+                     picolm_h16_supported(qt_gate) && picolm_h16_supported(qt_up) && picolm_h16_supported(qt_down) &&
+                     D % 256 == 0 && FF % 32 == 0;
+    const int pf_ok = !on_device && ev_ok[di] == 1 && pf_min > 0 && n >= pf_min &&
+                      ((kq3 && ctx->has_hmma && picolm_gpu_q8_hmma() && D % 256 == 0 && FF % 256 == 0 &&
+                        !(getenv("PICOLM_MOE_GROUPED") && atoi(getenv("PICOLM_MOE_GROUPED")) == 0)) || h16x);
     if (!on_device) {
         if (wb != wb_seen[di]) { owner[di][0] = NULL; wb_seen[di] = wb; }   /* slot 0 was reallocated */
         if (pf_ok && slot1_cap[di] < slot_bytes) {
