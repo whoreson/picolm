@@ -286,6 +286,61 @@ void moe_forward_routed(model_t *m, run_state_t *s, const float *x, const float 
     moe_forward_impl(m, s, x, out, lw, logits, 0);
 }
 
+/* Batched experts through the integer K-quant dots (moe_forward_batch): every
+ * token's input is quantised to Q8_K once, and each task walks one expert's
+ * weight rows once, dotting each row (kept in L1) against all the expert's
+ * tokens. The mm_id path dequantised every weight row to float and ran float
+ * dots against Q8_0 inputs, ~6x the work per byte. */
+static int moe_kq_ok(gguf_type_t t) { return t == GGUF_TYPE_Q4_K || t == GGUF_TYPE_Q5_K || t == GGUF_TYPE_Q6_K; }
+static inline float moe_kq_dot(gguf_type_t t, const void *w, const block_q8_K *x, int n) {
+    return t == GGUF_TYPE_Q4_K ? vec_dot_q4_K_q8_K(w, x, n)
+         : t == GGUF_TYPE_Q5_K ? vec_dot_q5_K_q8_K(w, x, n)
+         :                       vec_dot_q6_K_q8_K(w, x, n);
+}
+typedef struct {
+    const void *gate, *up, *down;
+    gguf_type_t tg, tu, td;
+    const int *assign, *count;           /* routing map: assign[e * n_tokens + a] = t << 8 | slot */
+    const block_q8_K *xk, *hk;           /* inputs: [t][dim/256], SwiGLU outputs: [t][slot][n_ff/256] */
+    float *g, *u, *dn;                   /* [t][slot][n_ff], [t][slot][n_ff], [t][slot][dim] */
+    int n_tokens, n_used, dim, n_ff;
+} moe_kq_ctx;
+
+static void moe_kq_gu_task(int e, void *v) {
+    const moe_kq_ctx *c = (const moe_kq_ctx *)v;
+    const int cnt = c->count[e];
+    if (!cnt) return;
+    const int *as = c->assign + (size_t)e * c->n_tokens;
+    const size_t rbg = gguf_type_row_size(c->tg, c->dim), rbu = gguf_type_row_size(c->tu, c->dim);
+    const uint8_t *wg = (const uint8_t *)c->gate + (size_t)e * c->n_ff * rbg;
+    const uint8_t *wu = (const uint8_t *)c->up + (size_t)e * c->n_ff * rbu;
+    const int nbx = c->dim / 256;
+    for (int r = 0; r < c->n_ff; r++, wg += rbg, wu += rbu)
+        for (int a = 0; a < cnt; a++) {
+            const int t = as[a] >> 8, sl = as[a] & 0xff;
+            const block_q8_K *x = c->xk + (size_t)t * nbx;
+            const size_t o = ((size_t)t * c->n_used + sl) * c->n_ff + r;
+            c->g[o] = moe_kq_dot(c->tg, wg, x, c->dim);
+            c->u[o] = moe_kq_dot(c->tu, wu, x, c->dim);
+        }
+}
+
+static void moe_kq_dn_task(int e, void *v) {
+    const moe_kq_ctx *c = (const moe_kq_ctx *)v;
+    const int cnt = c->count[e];
+    if (!cnt) return;
+    const int *as = c->assign + (size_t)e * c->n_tokens;
+    const size_t rbd = gguf_type_row_size(c->td, c->n_ff);
+    const uint8_t *wd = (const uint8_t *)c->down + (size_t)e * c->dim * rbd;
+    const int nbh = c->n_ff / 256;
+    for (int r = 0; r < c->dim; r++, wd += rbd)
+        for (int a = 0; a < cnt; a++) {
+            const int t = as[a] >> 8, sl = as[a] & 0xff;
+            const size_t ts = (size_t)t * c->n_used + sl;
+            c->dn[ts * c->dim + r] = moe_kq_dot(c->td, wd, c->hk + ts * nbh, c->n_ff);
+        }
+}
+
 
 /* moe_forward_batch: mm_id-style batched MoE forward pass.
  *
@@ -472,6 +527,31 @@ void moe_forward_batch(model_t *m, run_state_t *s,
     }
 
     /* ---- Phase 3: mm_id gate+up projections ---- */
+    const int kq_path = dim % 256 == 0 && n_ff % 256 == 0 && moe_kq_ok(lw->type_ffn_gate_exps) &&
+                        moe_kq_ok(lw->type_ffn_up_exps) && moe_kq_ok(lw->type_ffn_down_exps) &&
+                        !getenv("PICOLM_MOE_MMID");
+    static block_q8_K *xk_all, *hk_all; static size_t xk_cap, hk_cap;
+    moe_kq_ctx kc;
+    memset(&kc, 0, sizeof kc);
+    if (kq_path) {
+        const size_t nx = (size_t)n_tokens * (dim / 256), nh = (size_t)n_tokens * n_used * (n_ff / 256);
+        if (xk_cap < nx) { free(xk_all); xk_all = (block_q8_K *)malloc(nx * sizeof(block_q8_K)); xk_cap = xk_all ? nx : 0; }
+        if (hk_cap < nh) { free(hk_all); hk_all = (block_q8_K *)malloc(nh * sizeof(block_q8_K)); hk_cap = hk_all ? nh : 0; }
+        kc.gate = lw->ffn_gate_exps; kc.up = lw->ffn_up_exps; kc.down = lw->ffn_down_exps;
+        kc.tg = lw->type_ffn_gate_exps; kc.tu = lw->type_ffn_up_exps; kc.td = lw->type_ffn_down_exps;
+        kc.assign = s->expert_assignments; kc.count = s->expert_counts;
+        kc.xk = xk_all; kc.hk = hk_all; kc.g = mm_gate_out; kc.u = mm_up_out; kc.dn = mm_down_out;
+        kc.n_tokens = n_tokens; kc.n_used = n_used; kc.dim = dim; kc.n_ff = n_ff;
+    }
+    const int use_kq = kq_path && xk_all && hk_all;
+
+    /* ---- Phase 3: mm_id gate+up projections ---- */
+    if (use_kq) {
+        for (int t = 0; t < n_tokens; t++) quantize_row_q8_K(x_batch + (size_t)t * dim, xk_all + (size_t)t * (dim / 256), dim);
+        tensor_set_n_threads(saved_threads);
+        tensor_parallel_for(n_expert, moe_kq_gu_task, &kc);
+        tensor_set_n_threads(1);
+    } else
     {
         tensor_set_n_threads(saved_threads);
         gguf_type_t type = lw->type_ffn_gate_exps;
@@ -495,6 +575,13 @@ void moe_forward_batch(model_t *m, run_state_t *s,
         }
     }
     /* ---- Phase 5: mm_id down projections ---- */
+    if (use_kq) {
+        for (size_t ts = 0; ts < (size_t)n_tokens * n_used; ts++)
+            quantize_row_q8_K(mm_gate_out + ts * n_ff, hk_all + ts * (n_ff / 256), n_ff);
+        tensor_set_n_threads(saved_threads);
+        tensor_parallel_for(n_expert, moe_kq_dn_task, &kc);
+        tensor_set_n_threads(1);
+    } else
     {
         tensor_set_n_threads(saved_threads);
         gguf_type_t type = lw->type_ffn_down_exps;
