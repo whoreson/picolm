@@ -2910,10 +2910,33 @@ static int moe_batch_gpu(model_t *m, const layer_weights_t *lw, const float *x, 
         src[sl] = (int)(p / K);
     }
 
-    if (!picolm_gpu_moe_ffn_routed(dev, NE, cnt, cur, (int)pairs, n, K, D, FF, in_dev, stride,
-                                   src, slot, wt, lw->ffn_gate_exps, lw->ffn_up_exps, lw->ffn_down_exps,
+    const gpu_layer_weights_t *gl = &m->gpu.layers[lw - m->weights.layers];
+    const int vram = gl->exp_gate && gl->exp_up && gl->exp_down;   /* experts resident in VRAM */
+    /* The experts are resident in VRAM, so the host fallback below must never be
+     * taken: it would read them from RAM while the upload has evicted the model's
+     * page cache. moe_expert_loop's resident branch handles any plain layout, and
+     * model_load only uploads types picolm_gpu_moe_decode_supported() accepts
+     * (a subset of plain), so this cannot fail -- if it ever does, say so. */
+    if (vram && !picolm_gpu_moe_decode_supported((int)lw->type_ffn_gate_exps,
+                                                 (int)lw->type_ffn_up_exps,
+                                                 (int)lw->type_ffn_down_exps,
+                                                 NE, K, D, FF)) {
+        static int warned;
+        if (!warned) {
+            warned = 1;
+            fprintf(stderr, "WARN: MoE: routed experts are resident in VRAM but the GPU prefill\n"
+                            "      cannot consume them (gate %d, up %d, down %d); the chunk falls\n"
+                            "      back to host RAM while VRAM is held -- expect a slowdown.\n"
+                            "      Use PICOLM_MOE_VRAM=0 to keep the experts in host RAM.\n",
+                    (int)lw->type_ffn_gate_exps, (int)lw->type_ffn_up_exps, (int)lw->type_ffn_down_exps);
+        }
+    }
+    if (!picolm_gpu_moe_ffn_routed(dev, NE, cnt, cur, (int)pairs, n, K, D, FF, in_dev, stride, src, slot, wt,
+                                   vram ? picolm_gpu_tensor_data(gl->exp_gate) : lw->ffn_gate_exps,
+                                   vram ? picolm_gpu_tensor_data(gl->exp_up) : lw->ffn_up_exps,
+                                   vram ? picolm_gpu_tensor_data(gl->exp_down) : lw->ffn_down_exps,
                                    (int)lw->type_ffn_gate_exps, (int)lw->type_ffn_up_exps,
-                                   (int)lw->type_ffn_down_exps, gate_stride, down_stride))
+                                   (int)lw->type_ffn_down_exps, gate_stride, down_stride, vram))
         return 0;
 
     /* Shared expert on the host while the GPU works:
@@ -2987,7 +3010,34 @@ static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer
     const int D = c->n_embd, NE = c->n_expert, SFF = c->n_ff_shexp;
     static int on = -1;
     if (on < 0) { const char *e = getenv("PICOLM_GPU_MOE_DECODE"); on = !(e && atoi(e) == 0); }
-    if (!on || !gl->moe_router || !gl->shexp_gate || !gl->shexp_up || !gl->shexp_down) return 0;
+    /* VRAM-resident experts are run by the fused device decode
+     * (picolm_gpu_moe_decode_dev). model_load only uploads expert tensors the
+     * same predicate accepts, so the type test is not repeated here -- the only
+     * question left is whether this layer has them. If the layer has VRAM
+     * experts but the decode cannot run them (PICOLM_GPU_MOE_DECODE=0, or a
+     * missing shared-gate tensor), the host path would read from RAM while the
+     * upload has evicted the page cache: a severe slowdown, so say so once. */
+    const int vram_exps = gl->exp_gate && gl->exp_up && gl->exp_down;
+    const int can_decode = on && gl->moe_router && gl->shexp_gate && gl->shexp_up && gl->shexp_down &&
+                           picolm_gpu_moe_decode_supported((int)lw->type_ffn_gate_exps,
+                                                           (int)lw->type_ffn_up_exps,
+                                                           (int)lw->type_ffn_down_exps,
+                                                           NE, c->n_expert_used, D, c->n_ff_exp) &&
+                           (!lw->ffn_gate_inp_shexp || gl->shexp_gate_inp);
+    if (vram_exps && !can_decode) {
+        static int warned;
+        if (!warned) {
+            warned = 1;
+            fprintf(stderr, "WARN: MoE: routed experts are resident in VRAM but the fused decode\n"
+                            "      cannot consume them (PICOLM_GPU_MOE_DECODE=%s, gate %d, up %d, down %d,\n"
+                            "      shexp_gate_inp %s); decode falls back to host RAM while VRAM is held --\n"
+                            "      expect a slowdown. Use PICOLM_MOE_VRAM=0 to keep the experts in host RAM.\n",
+                    on ? "1" : "0",
+                    (int)lw->type_ffn_gate_exps, (int)lw->type_ffn_up_exps, (int)lw->type_ffn_down_exps,
+                    (lw->ffn_gate_inp_shexp && !gl->shexp_gate_inp) ? "missing" : "ok");
+        }
+    }
+    if (!can_decode) return 0;
     static float *d_lg; static int d_lg_n;
     if (d_lg_n < NE) {
         d_lg = (float *)picolm_gpu_alloc_device((size_t)NE * sizeof(float), dev);
@@ -3004,6 +3054,19 @@ static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer
     float *gate = picolm_gpu_pipe_gate(dev), *up = picolm_gpu_pipe_up(dev);
     if (!gate || !up) return 0;
     if (!picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->moe_router, d_lg, in_dev, 1, dev, 0, 0)) return 0;
+    if (vram_exps) {
+        /* experts resident in VRAM: the whole MoE on the device, no host round trip */
+        if (!picolm_gpu_matmul_dev_gu((picolm_gpu_tensor_t *)gl->shexp_gate, (picolm_gpu_tensor_t *)gl->shexp_up,
+                                      gate, up, in_dev, 1, dev, 0, 0)) {
+            if (!picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_gate, gate, in_dev, 1, dev, 0, 0) ||
+                !picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_up, up, in_dev, 1, dev, 0, 0)) return 0;
+        }
+        return picolm_gpu_silu_mul_dev(gate, up, SFF, dev) &&
+               picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_down, out_dev, gate, 1, dev, 0, 0) &&
+               picolm_gpu_moe_decode_dev(dev, gl->exp_gate, gl->exp_up, gl->exp_down,
+                                         gl->shexp_gate_inp,
+                                         d_lg, in_dev, out_dev, NE, c->n_expert_used, D, c->n_ff_exp);
+    }
     picolm_gpu_sync(dev);   /* the D2H below runs on the default stream */
     if (!picolm_gpu_memcpy(hx, in_dev, (size_t)D * sizeof(float), -1, dev) ||
         !picolm_gpu_memcpy(hl, d_lg, (size_t)NE * sizeof(float), -1, dev)) return 0;

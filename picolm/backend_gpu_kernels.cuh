@@ -119,11 +119,34 @@ __global__ void picolm_quantize_q8_K(float *d_out, int8_t *qs_out, int16_t *bsum
 __global__ void picolm_q3_K_gemv(float *y, const int8_t *xq, const float *xd, const int16_t *xbsums, const void *weights, int I, int O, int row_bytes, int y_stride);
 __global__ void picolm_q2_K_gemv(float *y, const int8_t *xq, const float *xd, const int16_t *xbsums, const void *weights, int I, int O, int row_bytes, int y_stride);
 __global__ void picolm_iq6_K_gemv(float *y, const int8_t *xq, const float *xd, const int16_t *xbsums, const void *weights, int I, int O, int row_bytes, int y_stride);
+/* MoE decode twin of picolm_iq6_K_gemv (picolm_moe_gemv_launch): blockIdx.y is the routed slot. */
+__global__ void picolm_iq6_K_gemv_moe(float *y, const int8_t *xq, const float *xd, const void *weights, int I, int O, int row_bytes, const int *ids, int x_shared);
 /* Q4_K / Q5_K / Q6_K (which 4/5/6) x Q8_K GEMV for decode, one warp per row
  * (or 2/4 per row, chosen from the shape). Returns 0 for any other which. */
 int picolm_kquant_gemv_w_launch(int which, gpuStream_t stream, float *y,
                                 const int8_t *xq, const float *xd, const void *weights,
                                 int I, int O, int row_bytes);
+
+/* The MoE-decode GEMV entry point: blockIdx.y is the routed slot, the weights
+ * are expert ids[slot]'s rows of the stacked expert tensor. `which` is the
+ * same vocabulary the dense decode GEMV uses (kquant_which in
+ * backend_gpu_host_core.cu): 2..6 = Q2_K..Q6_K, 141 = IQ6_K, and the GGUF IQ
+ * ids 139/23/18/138/137/21/17/22/16/19 for the unified IQ GEMV. Returns 0 for
+ * a type it cannot run. x_shared: the input is shared by every slot
+ * (gate/up); else slot-major (down).
+ *
+ * This function is the single definition of which quant types the fused MoE
+ * decode can consume -- picolm_gpu_moe_decode_supported() asks the same list,
+ * so the VRAM-expert upload follows automatically. */
+int picolm_moe_gemv_launch(int which, gpuStream_t stream, float *y, const int8_t *xq, const float *xd,
+                           const int16_t *xbsums, const void *weights, int I, int O, int row_bytes,
+                           const int *ids, int K, int x_shared);
+/* Does picolm_moe_gemv_launch() have a kernel for this `which`? The launcher's
+ * own dispatch list, so "what the fused MoE decode supports" has one home. */
+int picolm_moe_gemv_supported(int which);
+__global__ void picolm_moe_topk_kernel(const float *logits, int NE, int K, const float *x, const float *gi, int D,
+                                       int *ids, float *w, float *sg);
+__global__ void picolm_moe_combine_kernel(float *out, const float *dwn, const float *w, const float *sg, int K, int D);
 
 /* Unified IQ GEMV against Q8_K activations (decode, S=1): one templated
  * kernel, per-type group dequant. which is the GGUF type id: 139 IQ4_K,

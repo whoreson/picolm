@@ -661,10 +661,34 @@ int picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *c
                               const int *src, const int *slot, const float *w,
                               const void *gate_w, const void *up_w, const void *down_w,
                               int qt_gate, int qt_up, int qt_down,
-                              size_t gate_stride, size_t down_stride);
+                              size_t gate_stride, size_t down_stride, int on_device);
 /* Finish picolm_gpu_moe_ffn_routed: out_dev rows (out_stride floats apart) = the
  * weighted expert sum, plus sh_host rows (n x D, packed; NULL: none). */
 int picolm_gpu_moe_ffn_reduce(int device, float *out_dev, int out_stride, const float *sh_host);
+/* The same with the shared expert on the device: sh_dev rows (n x D) are added
+ * weighted by sigmoid(gv_dev[t]) (gv_dev NULL: 1). */
+int picolm_gpu_moe_ffn_reduce_dev(int device, float *out_dev, int out_stride, const float *sh_dev, const float *gv_dev);
+/* Device pointer of a resident tensor (the stacked MoE experts). */
+void *picolm_gpu_tensor_data(void *t);
+/* Can picolm_gpu_moe_decode_dev() run MoE decode with these expert types and
+ * shapes? The single source of truth for "the fused VRAM MoE decode can
+ * consume these expert tensors": model_load asks before uploading a tensor
+ * to VRAM, and the decode asks at entry. A tensor must never become
+ * VRAM-resident unless this says yes (a resident-but-unused expert tensor is
+ * a severe slowdown: the upload evicts the model's page cache and decode then
+ * streams the experts back from disk). */
+int picolm_gpu_moe_decode_supported(int qt_gate, int qt_up, int qt_down,
+                                    int NE, int K, int D, int FF);
+/* MoE decode step from VRAM-resident experts (one token), all on the stream:
+ * top-K of the router logits (+ the shared gate sigmoid(x . gi)), gate and up
+ * over the K experts in one GEMV launch each, SwiGLU, down, then out =
+ * sum_k w_k * down_k + gate * out, where out holds the shared expert's output
+ * on entry (its gate tensor gi NULL: weight 1). Any expert type
+ * picolm_gpu_moe_decode_supported() accepts (see picolm_moe_gemv_launch for
+ * the list: the K-quants and the Q8_K-activation IQ types). */
+int picolm_gpu_moe_decode_dev(int device, void *gate_t, void *up_t, void *down_t, void *gi_t,
+                              const float *logits_dev, const float *x_dev, float *out_dev,
+                              int NE, int K, int D, int FF);
 int picolm_gpu_scale_add_dev(float *y, const float *x, float a, int n, int device);
 /* Page-lock a host range (model mapping) read-only for direct DMA; 1 on success. */
 int picolm_gpu_pin_host(const void *p, size_t n);

@@ -349,6 +349,8 @@ typedef struct {
     void *shexp_gate;          /* MoE shared expert gate/up/down (decode, on the GPU) */
     void *shexp_up;
     void *shexp_down;
+    void *shexp_gate_inp;      /* MoE shared expert sigmoid gate [n_embd x 1] */
+    void *exp_gate, *exp_up, *exp_down;  /* MoE routed experts resident in VRAM (all NE, one tensor each), else NULL */
     void *ssm_alpha;           /* SSM: [dim x dt_rank] f32 or quantized */
     void *ssm_beta;            /* SSM: [dim x dt_rank] f32 or quantized */
 } gpu_layer_weights_t;

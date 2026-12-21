@@ -1028,15 +1028,28 @@ __device__ static inline float gemvw_warp_sum(float v) {
  * bytes l = 8*(u&3)..+7: the ql bytes give values l+32h.. (low nibbles, qh
  * bits 2h) and l+64+32h.. (high nibbles, qh bits 4+2h) of the chunk, eight
  * values each, all in one 16-value scale group. */
-template <int wpr>
-__global__ void __launch_bounds__(32 * GEMVW_ROWS)
-picolm_q6_K_gemv_w(float *y, const int8_t *xq, const float *xd, const int16_t *xbsums,
-                    const void *weights, int I, int O, int row_bytes, int y_stride) {
-    (void)xbsums; (void)y_stride;
+/* MoE decode (picolm_moe_gemv_launch): blockIdx.y is the routed slot, the
+ * weights are expert ids[slot]'s O rows of the stacked expert tensor; the
+ * input is shared by every slot (gate/up, x_shared != 0) or slot-major (down).
+ *
+ * NOTE: the K-quant block-per-row kernels (picolm_q3_K_gemv_row,
+ * picolm_q2_K_gemv_row) apply this inline because they also have to shift
+ * xbsums; the others use the macro. The macro is defined before every user
+ * (picolm_q6_K_gemv_w, gemvw_q45_row, picolm_iq6_K_gemv, picolm_iq_gemv). */
+#define KQW_MOE_OFFSETS() do { const int g_ = (int)gpuBlockIdx_y; \
+    weights = (const uint8_t *)weights + (size_t)ids[g_] * O * row_bytes; \
+    if (!x_shared) { xq += (size_t)g_ * I; xd += (size_t)g_ * (I / 256); } \
+    y += (size_t)g_ * O; } while (0)
+
+template <int wpr, bool MOE>
+__device__ static inline void
+gemvw_q6_row(float *y, const int8_t *xq, const float *xd, const void *weights, int I, int O, int row_bytes,
+             const int *ids, int x_shared) {
     const int lane = (int)(gpuThreadIdx_x & 31), warp = (int)(gpuThreadIdx_x >> 5);
     const int o = (int)gpuBlockIdx_x * (GEMVW_ROWS / wpr) + warp / wpr, ws = warp % wpr;
     __shared__ float part[GEMVW_ROWS];
     if (wpr == 1 && o >= O) return;
+    if (MOE) KQW_MOE_OFFSETS();
     const int n_super = I / 256;
     const uint8_t *wrow = (const uint8_t *)weights + (size_t)(o < O ? o : O - 1) * row_bytes;
     const int half = lane >> 4, u = lane & 15, n = u >> 3, h = (u >> 2) & 1, l = 8 * (u & 3);
@@ -1077,6 +1090,14 @@ picolm_q6_K_gemv_w(float *y, const int8_t *xq, const float *xd, const int16_t *x
     }
 }
 
+template <int wpr>
+__global__ void __launch_bounds__(32 * GEMVW_ROWS)
+picolm_q6_K_gemv_w(float *y, const int8_t *xq, const float *xd, const int16_t *xbsums,
+                    const void *weights, int I, int O, int row_bytes, int y_stride) {
+    (void)xbsums; (void)y_stride;
+    gemvw_q6_row<wpr, false>(y, xq, xd, weights, I, O, row_bytes, NULL, 0);
+}
+
 /* Q4_K / Q5_K: d dmin sc[12] (qh[32]) qs[128]. The blocks are 144/176 bytes,
  * so 16-byte aligned: the header (d, dmin, the 12 packed scale bytes) is one
  * uint4 load and a lane takes 8 qs bytes. Half-warp t>>4 takes every other
@@ -1098,14 +1119,15 @@ __device__ static inline void gemvw_scale_min(int j, uint32_t w1, uint32_t w2, u
     }
 }
 
-template <int Q5, int wpr>
+template <int Q5, int wpr, bool MOE = false>
 __device__ static inline void
 gemvw_q45_row(float *y, const int8_t *xq, const float *xd, const void *weights,
-               int I, int O, int row_bytes) {
+               int I, int O, int row_bytes, const int *ids = NULL, int x_shared = 0) {
     const int lane = (int)(gpuThreadIdx_x & 31), warp = (int)(gpuThreadIdx_x >> 5);
     const int o = (int)gpuBlockIdx_x * (GEMVW_ROWS / wpr) + warp / wpr, ws = warp % wpr;
     __shared__ float part[GEMVW_ROWS];
     if (wpr == 1 && o >= O) return;
+    if (MOE) KQW_MOE_OFFSETS();
     const int n_super = I / 256;
     const int bsz = Q5 ? GPU_BLOCK_Q5_K_SIZE : GPU_BLOCK_Q4_K_SIZE;
     const uint8_t *wrow = (const uint8_t *)weights + (size_t)(o < O ? o : O - 1) * row_bytes;
@@ -1221,17 +1243,16 @@ __device__ static inline int gemv_q3k_scale(const uint8_t *b, int s) {
     return (int)sc[s] - 32;
 }
 
-__global__ void
-picolm_q3_K_gemv(float *y,
-                 const int8_t *xq, const float *xd, const int16_t *xbsums,
-                 const void *weights,
-                 int I, int O, int row_bytes, int y_stride) {
-    (void)xbsums;   /* no mins -> no bias term */
+template <bool MOE>
+__device__ static inline void
+picolm_q3_K_gemv_row(float *y, const int8_t *xq, const float *xd, const void *weights,
+                     int I, int O, int row_bytes, const int *ids, int x_shared) {
     const int lane = (int)(gpuThreadIdx_x & 31);
     const int warp = (int)(gpuThreadIdx_x >> 5);
     const int tid  = warp * 32 + lane;
     const int o    = (int)gpuBlockIdx_x;
     if (o >= O) return;
+    if (MOE) KQW_MOE_OFFSETS();
 
     const int n_super = I / 256;
     const uint8_t *wrow = (const uint8_t *)weights + (size_t)o * row_bytes;
@@ -1301,6 +1322,16 @@ picolm_q3_K_gemv(float *y,
     if (lane == 0) y[o] = sumf;
 }
 
+__global__ void
+picolm_q3_K_gemv(float *y,
+                 const int8_t *xq, const float *xd, const int16_t *xbsums,
+                 const void *weights,
+                 int I, int O, int row_bytes, int y_stride) {
+    (void)xbsums;   /* no mins -> no bias term */
+    (void)y_stride;
+    picolm_q3_K_gemv_row<false>(y, xq, xd, weights, I, O, row_bytes, NULL, 0);
+}
+
 
 /* Q2_K: 256 weights in 84 bytes -- scales[16] qs[64] d(2) dmin(2).
  *
@@ -1312,16 +1343,25 @@ picolm_q3_K_gemv(float *y,
  * exactly 16 values it maps 1:1 onto one Q8_K bsums entry -- no pairing.
  *
  * Transcribed from dequantize_row_q2_K() in quant.c. */
-__global__ void
-picolm_q2_K_gemv(float *y,
-                 const int8_t *xq, const float *xd, const int16_t *xbsums,
-                 const void *weights,
-                 int I, int O, int row_bytes, int y_stride) {
+template <bool MOE>
+__device__ static inline void
+picolm_q2_K_gemv_row(float *y, const int8_t *xq, const float *xd, int16_t *xbsums,
+                     const void *weights, int I, int O, int row_bytes,
+                     const int *ids, int x_shared) {
     const int lane = (int)(gpuThreadIdx_x & 31);
     const int warp = (int)(gpuThreadIdx_x >> 5);
     const int tid  = warp * 32 + lane;
     const int o    = (int)gpuBlockIdx_x;
     if (o >= O) return;
+    if (MOE) {
+        const int g_ = (int)gpuBlockIdx_y;
+        weights = (const uint8_t *)weights + (size_t)ids[g_] * O * row_bytes;
+        if (!x_shared) {
+            xq += (size_t)g_ * I; xd += (size_t)g_ * (I / 256);
+            xbsums += (size_t)g_ * (I / 256) * 16;
+        }
+        y += (size_t)g_ * O;
+    }
 
     const int n_super = I / 256;
     const uint8_t *wrow = (const uint8_t *)weights + (size_t)o * row_bytes;
@@ -1380,6 +1420,123 @@ picolm_q2_K_gemv(float *y,
     if (lane == 0) y[o] = sumf;
 }
 
+__global__ void
+picolm_q2_K_gemv(float *y,
+                 const int8_t *xq, const float *xd, const int16_t *xbsums,
+                 const void *weights,
+                 int I, int O, int row_bytes, int y_stride) {
+    (void)y_stride;
+    picolm_q2_K_gemv_row<false>(y, xq, xd, (int16_t *)xbsums, weights, I, O, row_bytes, NULL, 0);
+}
+
+/* ---- MoE decode from VRAM-resident experts (picolm_gpu_moe_decode_dev) ----
+ *
+ * One token, K routed experts, no host round trip: the router logits stay on
+ * the device, picolm_moe_topk_kernel picks the experts, and each projection is
+ * one GEMV launch over the K slots; slot s reads expert ids[s]'s rows of the
+ * stacked expert tensor (the KQW_MOE_OFFSETS offset). Q4_K/Q5_K/Q6_K use the
+ * warp-per-row kernels (grid.y = slot); Q2_K/Q3_K use their block-per-row
+ * kernels the same way. */
+template <int which, int wpr>
+__global__ void __launch_bounds__(32 * GEMVW_ROWS)
+picolm_kq_gemv_moe_w(float *y, const int8_t *xq, const float *xd, const void *weights,
+                     int I, int O, int row_bytes, const int *ids, int x_shared) {
+    if (which == 6) gemvw_q6_row<wpr, true>(y, xq, xd, weights, I, O, row_bytes, ids, x_shared);
+    else gemvw_q45_row<which == 5, wpr, true>(y, xq, xd, weights, I, O, row_bytes, ids, x_shared);
+}
+
+__global__ void __launch_bounds__(32 * GEMV_WARPS)
+picolm_kq_gemv_moe_b(float *y, const int8_t *xq, const float *xd, const int16_t *xbsums,
+                      const void *weights, int I, int O, int row_bytes, const int *ids,
+                      int x_shared, int which) {
+    if (which == 3) picolm_q3_K_gemv_row<true>(y, xq, xd, weights, I, O, row_bytes, ids, x_shared);
+    else            picolm_q2_K_gemv_row<true>(y, xq, xd, (int16_t *)xbsums, weights, I, O, row_bytes, ids, x_shared);
+}
+
+static int picolm_kquant_gemv_moe_launch(int which, gpuStream_t stream, float *y, const int8_t *xq, const float *xd,
+                                  const int16_t *xbsums, const void *weights, int I, int O, int row_bytes,
+                                  const int *ids, int K, int x_shared) {
+    if (which == 2 || which == 3) {
+        dim3 grid((unsigned)O, (unsigned)K);
+        picolm_kq_gemv_moe_b<<<grid, 32 * GEMV_WARPS, 0, stream>>>(y, xq, xd, xbsums, weights, I, O, row_bytes,
+                                                                    ids, x_shared, which);
+        return 1;
+    }
+    int wpr = which == 6 ? (O <= 2048 ? 2 : 4) : (I >= 8192 || O <= 2048 ? 2 : 1);
+    dim3 grid((unsigned)((O + GEMVW_ROWS / wpr - 1) / (GEMVW_ROWS / wpr)), (unsigned)K);
+#define GEMVM_GO(W) \
+    (wpr == 1 ? picolm_kq_gemv_moe_w<W, 1><<<grid, 32 * GEMVW_ROWS, 0, stream>>>(y, xq, xd, weights, I, O, row_bytes, ids, x_shared) : \
+     wpr == 2 ? picolm_kq_gemv_moe_w<W, 2><<<grid, 32 * GEMVW_ROWS, 0, stream>>>(y, xq, xd, weights, I, O, row_bytes, ids, x_shared) : \
+                picolm_kq_gemv_moe_w<W, 4><<<grid, 32 * GEMVW_ROWS, 0, stream>>>(y, xq, xd, weights, I, O, row_bytes, ids, x_shared))
+    if (which == 4)      GEMVM_GO(4);
+    else if (which == 5) GEMVM_GO(5);
+    else if (which == 6) GEMVM_GO(6);
+    else return 0;
+#undef GEMVM_GO
+    return 1;
+}
+
+/* Softmax over the NE router logits, the top K (ties: lower index), their
+ * weights renormalised to sum 1 -- as moe_forward_impl -- and the shared
+ * expert's gate sigmoid(x . gi) (gi NULL: 1). One block of 256 threads. */
+__global__ void __launch_bounds__(256)
+picolm_moe_topk_kernel(const float *logits, int NE, int K, const float *x, const float *gi, int D,
+                       int *ids, float *w, float *sg) {
+    __shared__ float sv[256]; __shared__ int si[256];
+    __shared__ float sel_l[16];
+    const int tid = (int)gpuThreadIdx_x;
+    unsigned char taken[4] = {0, 0, 0, 0};   /* this thread's experts tid, tid+256, ... (NE <= 1024) */
+    float mx = -INFINITY;
+    for (int e = tid; e < NE; e += 256) mx = fmaxf(mx, logits[e]);
+    sv[tid] = mx; gpuSyncthreads();
+    for (int st = 128; st > 0; st >>= 1) { if (tid < st) sv[tid] = fmaxf(sv[tid], sv[tid + st]); gpuSyncthreads(); }
+    const float gmax = sv[0]; gpuSyncthreads();
+    for (int k = 0; k < K; k++) {
+        float bv = -INFINITY; int bi = 0x7fffffff;
+        for (int e = tid, q = 0; e < NE; e += 256, q++)
+            if (!taken[q] && (logits[e] > bv || (logits[e] == bv && e < bi))) { bv = logits[e]; bi = e; }
+        sv[tid] = bv; si[tid] = bi; gpuSyncthreads();
+        for (int st = 128; st > 0; st >>= 1) {
+            if (tid < st && (sv[tid + st] > sv[tid] || (sv[tid + st] == sv[tid] && si[tid + st] < si[tid]))) {
+                sv[tid] = sv[tid + st]; si[tid] = si[tid + st];
+            }
+            gpuSyncthreads();
+        }
+        const int win = si[0];
+        if (tid == 0) { ids[k] = win; sel_l[k] = sv[0]; }
+        if (win % 256 == tid) taken[win / 256] = 1;
+        gpuSyncthreads();
+    }
+    /* weights: p_i / sum_top p = exp(l_i - max) / sum_top exp(l - max) */
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int k = 0; k < K; k++) sum += expf(sel_l[k] - gmax);
+        const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+        for (int k = 0; k < K; k++) w[k] = expf(sel_l[k] - gmax) * inv;
+    }
+    if (sg) {
+        /* shared expert gate: sigmoid(x . gi), one warp */
+        if (tid < 32) {
+            float acc = 0.0f;
+            for (int d = tid; d < D; d += 32) acc += x[d] * gi[d];
+            for (int m = 16; m > 0; m >>= 1) acc += gpuShflXorSync(0xFFFFFFFFu, acc, m);
+            if (tid == 0) *sg = 1.0f / (1.0f + expf(-acc));
+        }
+    }
+}
+
+/* out[d] = sum_k w[k] * dwn[k][d] + sg * out[d] (out holds the shared expert's
+ * output on entry; sg NULL: gate 1). One block per output element run. */
+__global__ void
+picolm_moe_combine_kernel(float *out, const float *dwn, const float *w, const float *sg, int K, int D) {
+    const int d = (int)(gpuBlockIdx_x * gpuBlockDim_x + gpuThreadIdx_x);
+    if (d >= D) return;
+    float acc = 0.0f;
+    for (int k = 0; k < K; k++) acc += w[k] * dwn[(size_t)k * D + d];
+    const float g = sg ? *sg : 1.0f;
+    out[d] = g * out[d] + acc;
+}
+
 
 /* ================================================================
  * IQ6_K GEMV (decode, S=1) against Q8_K activations
@@ -1410,17 +1567,19 @@ picolm_q2_K_gemv(float *y,
  * threads cover a whole super-block (4 sub-blocks x 4 groups) */
 #define IQ6K_GROUPS_PER_SUPER 16
 
-__global__ void
-picolm_iq6_K_gemv(float *y,
-                  const int8_t *xq, const float *xd, const int16_t *xbsums,
+template <bool MOE>
+__device__ static inline void
+picolm_iq6_K_gemv_row(float *y,
+                  const int8_t *xq, const float *xd,
                   const void *weights,
-                  int I, int O, int row_bytes, int y_stride) {
-    (void)xbsums;   /* no mins term: the bias lives in the LUT value */
+                  int I, int O, int row_bytes,
+                  const int *ids, int x_shared) {
     const int lane = (int)(gpuThreadIdx_x & 31);
     const int warp = (int)(gpuThreadIdx_x >> 5);
     const int tid  = warp * 32 + lane;
     const int o    = (int)gpuBlockIdx_x;
     if (o >= O) return;
+    if (MOE) KQW_MOE_OFFSETS();
 
     const int n_super = I / 256;
     const uint8_t *wrow = (const uint8_t *)weights + (size_t)o * row_bytes;
@@ -1496,6 +1655,26 @@ picolm_iq6_K_gemv(float *y,
     for (int off = 16; off > 0; off >>= 1)
         sumf += gpuShflXorSync(0xFFFFFFFFu, sumf, off);
     if (lane == 0) y[o] = sumf;
+}
+
+__global__ void
+picolm_iq6_K_gemv(float *y,
+                  const int8_t *xq, const float *xd, const int16_t *xbsums,
+                  const void *weights,
+                  int I, int O, int row_bytes, int y_stride) {
+    (void)xbsums;   /* no mins term: the bias lives in the LUT value */
+    (void)y_stride;
+    picolm_iq6_K_gemv_row<false>(y, xq, xd, weights, I, O, row_bytes, NULL, 0);
+}
+
+/* MoE decode (picolm_moe_gemv_launch): blockIdx.y is the routed slot. */
+__global__ void
+picolm_iq6_K_gemv_moe(float *y,
+                      const int8_t *xq, const float *xd,
+                      const void *weights,
+                      int I, int O, int row_bytes,
+                      const int *ids, int x_shared) {
+    picolm_iq6_K_gemv_row<true>(y, xq, xd, weights, I, O, row_bytes, ids, x_shared);
 }
 
 
@@ -1807,16 +1986,18 @@ __device__ static inline void iqg_iq1_s(const uint8_t *wb, int g, int8_t *w, flo
  * cross-group accumulation, matching the IQ6_K GEMV's numerics shape. */
 #define IQG_THREADS_PER_SB 16
 
-template <int WTYPE>
+template <int WTYPE, bool MOE = false>
 __global__ void
 picolm_iq_gemv(float *y, const int8_t *xq, const float *xd, const int16_t *xbsums,
-               const void *weights, int I, int O, int row_bytes, int y_stride) {
+               const void *weights, int I, int O, int row_bytes, int y_stride,
+               const int *ids = NULL, int x_shared = 0) {
     (void)xbsums; (void)y_stride;
     const int lane = (int)(gpuThreadIdx_x & 31);
     const int warp = (int)(gpuThreadIdx_x >> 5);
     const int tid  = warp * 32 + lane;
     const int o    = (int)gpuBlockIdx_x;
     if (o >= O) return;
+    if (MOE) KQW_MOE_OFFSETS();
 
     const int n_super = I / 256;
     /* Block size is a per-type constant; the compiler folds the switch away
@@ -1909,6 +2090,79 @@ int picolm_iq_gemv_launch(int which, gpuStream_t stream, float *y,
     return 1;
 }
 
+/* The same for MoE decode: blockIdx.y is the routed slot (expert ids[slot]'s
+ * O rows of the stacked tensor), the input shared by every slot or slot-major.
+ * One launch per projection over all K routed experts; same dispatch list as
+ * picolm_iq_gemv_launch (the unified IQ GEMV covers every IQ type whose
+ * activations are Q8_K). */
+static int picolm_iq_gemv_moe_launch(int which, gpuStream_t stream, float *y,
+                              const int8_t *xq, const float *xd, const void *weights,
+                              int I, int O, int row_bytes, const int *ids, int K, int x_shared) {
+    dim3 grid((unsigned)O, (unsigned)K);
+#define IQGM_GO(WT) picolm_iq_gemv<WT, true><<<grid, 32 * GEMV_WARPS, 0, stream>>>( \
+        y, xq, xd, NULL, weights, I, O, row_bytes, O, ids, x_shared)
+    switch (which) {
+    case 139: IQGM_GO(139); break;
+    case 23:  IQGM_GO(23);  break;
+    case 18:  IQGM_GO(18);  break;
+    case 138: IQGM_GO(138); break;
+    case 137: IQGM_GO(137); break;
+    case 21:  IQGM_GO(21);  break;
+    case 17:  IQGM_GO(17);  break;
+    case 22:  IQGM_GO(22);  break;
+    case 16:  IQGM_GO(16);  break;
+    case 19:  IQGM_GO(19);  break;
+    default: return 0;
+    }
+#undef IQGM_GO
+    return 1;
+}
+
+/* ---- The one MoE-decode GEMV entry point ----
+ *
+ * `which` is the same vocabulary kquant_gemv_dev() uses for the dense decode
+ * (see kquant_which in backend_gpu_host_core.cu): 2..6 = Q2_K..Q6_K, 141 =
+ * IQ6_K, and the GGUF IQ type ids 139/23/18/138/137/21/17/22/16/19 for the
+ * unified IQ GEMV. One launch per projection over all K routed experts:
+ * blockIdx.y is the routed slot, the weights are expert ids[slot]'s O rows of
+ * the stacked expert tensor, the input is shared by every slot (gate/up) or
+ * slot-major (down).
+ *
+ * This is the ONLY place that decides which quant types the fused MoE decode
+ * can run: picolm_gpu_moe_decode_supported() asks it (through the same
+ * predicate) and so the VRAM-expert upload follows automatically. Add a type
+ * here (and to kquant_which) and it becomes usable for VRAM-resident experts
+ * with no other change. IQ4_NL (20) has Q8_0 activations and is not in this
+ * (Q8_K-activation) set. */
+int picolm_moe_gemv_launch(int which, gpuStream_t stream, float *y,
+                           const int8_t *xq, const float *xd, const int16_t *xbsums,
+                           const void *weights, int I, int O, int row_bytes,
+                           const int *ids, int K, int x_shared) {
+    if (which >= 2 && which <= 6)
+        return picolm_kquant_gemv_moe_launch(which, stream, y, xq, xd, xbsums, weights,
+                                              I, O, row_bytes, ids, K, x_shared);
+    if (which == 141) {
+        dim3 grid((unsigned)O, (unsigned)K);
+        picolm_iq6_K_gemv_moe<<<grid, 32 * GEMV_WARPS, 0, stream>>>(
+            y, xq, xd, weights, I, O, row_bytes, ids, x_shared);
+        return 1;
+    }
+    if (picolm_iq_gemv_moe_launch(which, stream, y, xq, xd, weights, I, O, row_bytes, ids, K, x_shared))
+        return 1;
+    return 0;
+}
+
+/* Does picolm_moe_gemv_launch() have a kernel for this `which`? The same
+ * dispatch list as the launcher above, without launching. */
+int picolm_moe_gemv_supported(int which) {
+    if (which >= 2 && which <= 6) return 1;
+    if (which == 141) return 1;
+    switch (which) {
+    case 139: case 23: case 18: case 138: case 137:
+    case 21: case 17: case 22: case 16: case 19: return 1;
+    default: return 0;
+    }
+}
 /* ---- IQ4_NL GEMV (decode, S=1) ----
  *
  * IQ4_NL is the one IQ type whose activations are Q8_0 (32-value blocks,

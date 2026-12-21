@@ -2288,11 +2288,15 @@ void model_gpu_upload_layer(model_t *m, int l, gpu_layer_weights_t *gl, int devi
                                               c->n_embd, c->n_ff_shexp, device);
         ok_ = ok_ && picolm_gpu_tensor_upload(&gl->shexp_down, lw->ffn_down_shexp, lw->type_ffn_down_shexp,
                                               c->n_ff_shexp, c->n_embd, device);
+        if (ok_ && lw->ffn_gate_inp_shexp)   /* optional: decode computes the gate on the host */
+            picolm_gpu_tensor_upload(&gl->shexp_gate_inp, lw->ffn_gate_inp_shexp, lw->type_ffn_gate_inp_shexp,
+                                     c->n_embd, 1, device);
         if (!ok_) {
             if (gl->moe_router) { picolm_gpu_tensor_free(gl->moe_router); gl->moe_router = NULL; }
             if (gl->shexp_gate) { picolm_gpu_tensor_free(gl->shexp_gate); gl->shexp_gate = NULL; }
             if (gl->shexp_up) { picolm_gpu_tensor_free(gl->shexp_up); gl->shexp_up = NULL; }
             if (gl->shexp_down) { picolm_gpu_tensor_free(gl->shexp_down); gl->shexp_down = NULL; }
+            if (gl->shexp_gate_inp) { picolm_gpu_tensor_free(gl->shexp_gate_inp); gl->shexp_gate_inp = NULL; }
         }
     }
     /* SSM layer tensors (Qwen3.5) */
@@ -2892,9 +2896,111 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                 fprintf(stderr, "WARN: GPU prefill batch buffer alloc failed\n");
                             }
 
-                            /* MoE: page-lock the routed experts now, so the prefill's
-                             * expert streaming (moe_batch_gpu) DMAs at full PCIe speed
-                             * from the first prompt on; this also reads them in once.
+                            /* MoE: the routed experts of as many layers as fit go to VRAM
+                             * (after the KV cache and the pipeline buffers, leaving
+                             * PICOLM_MOE_VRAM_RESERVE_MB, default 1024, for the
+                             * prefill scratch); decode and prefill then run those
+                             * layers' experts on the GPU from VRAM. A 35B-A3B Q4_K_M
+                             * fits a 32 GB card whole. PICOLM_MOE_VRAM=0 keeps them
+                             * all in host RAM. */
+                            if (c->has_moe && c->n_expert > 0 && c->n_ff_exp % 256 == 0 && c->n_embd % 256 == 0 &&
+                                !c->is_glm5 && !c->is_deepseek2) {
+                                const char *e = getenv("PICOLM_MOE_VRAM");
+                                const char *r = getenv("PICOLM_MOE_VRAM_RESERVE_MB");
+                                const size_t reserve = (size_t)(r ? atol(r) : 1024) << 20;
+                                if (!(e && atoi(e) == 0)) {
+#if defined(_WIN32) || defined(CLOCK_MONOTONIC)
+                                    double t0 = pp_now();
+#endif
+                                    size_t up = 0; int nl = 0, all = 0, full = 0;
+                                    for (int l = 0; l < c->n_layers - c->n_mtp_layers; l++) {
+                                        const layer_weights_t *lw = &m->weights.layers[l];
+                                        gpu_layer_weights_t *gl = &m->gpu.layers[l];
+                                        if (!lw->ffn_gate_exps || !lw->ffn_up_exps || !lw->ffn_down_exps) continue;
+                                        /* only the layers whose MoE runs on the GPU (gpu_moe_decode,
+                                         * moe_batch_gpu: router and shared expert uploaded above) */
+                                        if (!gl->moe_router || !gl->shexp_gate) continue;
+                                        /* and only if the fused decode can actually consume these
+                                         * expert tensors. A resident-but-unused expert tensor is a
+                                         * severe slowdown (the upload evicts the model's page cache and
+                                         * decode then streams the experts back off disk), so the
+                                         * question is asked of the backend, which is the only place
+                                         * that knows what its decode supports -- never a type list
+                                         * duplicated here. */
+                                        if (!picolm_gpu_moe_decode_supported((int)lw->type_ffn_gate_exps,
+                                                                             (int)lw->type_ffn_up_exps,
+                                                                             (int)lw->type_ffn_down_exps,
+                                                                             c->n_expert, c->n_expert_used,
+                                                                             c->n_embd, c->n_ff_exp)) continue;
+                                        /* the shared gate is read as F32 by the top-K kernel */
+                                        if (lw->ffn_gate_inp_shexp && lw->type_ffn_gate_inp_shexp != GGUF_TYPE_F32) continue;
+                                        all++;
+                                        if (full) continue;
+                                        size_t gs = (size_t)c->n_expert * c->n_ff_exp * gguf_type_row_size(lw->type_ffn_gate_exps, c->n_embd);
+                                        size_t us = (size_t)c->n_expert * c->n_ff_exp * gguf_type_row_size(lw->type_ffn_up_exps, c->n_embd);
+                                        size_t ds = (size_t)c->n_expert * c->n_embd * gguf_type_row_size(lw->type_ffn_down_exps, c->n_ff_exp);
+                                        size_t fb = 0, tb = 0;
+                                        if (!picolm_gpu_mem_info(device, &fb, &tb) || fb < gs + us + ds + reserve) {
+                                            if (getenv("PICOLM_MOE_VRAM_DBG"))
+                                                fprintf(stderr, "INFO: MoE: VRAM full at layer %d (free %.2f GB, layer %.2f GB + reserve %.2f GB)\n",
+                                                        l, fb / 1e9, (gs + us + ds) / 1e9, reserve / 1e9);
+                                            full = 1; continue;
+                                        }
+                                        int ok_ = picolm_gpu_tensor_upload(&gl->exp_gate, lw->ffn_gate_exps, lw->type_ffn_gate_exps,
+                                                                           c->n_embd, c->n_expert * c->n_ff_exp, device) &&
+                                                  picolm_gpu_tensor_upload(&gl->exp_up, lw->ffn_up_exps, lw->type_ffn_up_exps,
+                                                                           c->n_embd, c->n_expert * c->n_ff_exp, device) &&
+                                                  picolm_gpu_tensor_upload(&gl->exp_down, lw->ffn_down_exps, lw->type_ffn_down_exps,
+                                                                           c->n_ff_exp, c->n_expert * c->n_embd, device);
+                                        if (!ok_) {
+                                            if (getenv("PICOLM_MOE_VRAM_DBG")) fprintf(stderr, "INFO: MoE: expert upload failed at layer %d\n", l);
+                                            if (gl->exp_gate) { picolm_gpu_tensor_free(gl->exp_gate); gl->exp_gate = NULL; }
+                                            if (gl->exp_up) { picolm_gpu_tensor_free(gl->exp_up); gl->exp_up = NULL; }
+                                            if (gl->exp_down) { picolm_gpu_tensor_free(gl->exp_down); gl->exp_down = NULL; }
+                                            full = 1; continue;
+                                        }
+                                        up += gs + us + ds; nl++;
+                                    }
+#if defined(_WIN32) || defined(CLOCK_MONOTONIC)
+                                    double t1 = pp_now();
+                                    if (nl)
+                                        fprintf(stderr, "INFO: MoE: routed experts of %d/%d layers in VRAM (%.1f GB, %.1f s)\n",
+                                                nl, all, up / 1e9, (t1 - t0) / 1e3);
+#else
+                                    if (nl)
+                                        fprintf(stderr, "INFO: MoE: routed experts of %d/%d layers in VRAM (%.1f GB)\n",
+                                                nl, all, up / 1e9);
+#endif
+                                    /* Invariant audit: every VRAM-resident expert tensor must be one
+                                     * the fused decode can consume. If it is not, the layer would
+                                     * hold VRAM while decode still reads it from host RAM, which is
+                                     * a large slowdown for the whole run -- so drop such a tensor
+                                     * back to host RAM rather than leave the trap in place. Should
+                                     * be unreachable: the upload above asks the very same predicate. */
+                                    for (int l = 0; l < c->n_layers - c->n_mtp_layers; l++) {
+                                        gpu_layer_weights_t *gl = &m->gpu.layers[l];
+                                        const layer_weights_t *lw = &m->weights.layers[l];
+                                        if (!gl->exp_gate) continue;
+                                        if (picolm_gpu_moe_decode_supported((int)lw->type_ffn_gate_exps,
+                                                                            (int)lw->type_ffn_up_exps,
+                                                                            (int)lw->type_ffn_down_exps,
+                                                                            c->n_expert, c->n_expert_used,
+                                                                            c->n_embd, c->n_ff_exp)) continue;
+                                        fprintf(stderr, "WARN: MoE: layer %d expert tensors are in VRAM but the \n"
+                                                        "      fused decode cannot consume them (gate type %d, up type %d,\n"
+                                                        "      down type %d); releasing them back to host RAM.\n",
+                                                l, (int)lw->type_ffn_gate_exps, (int)lw->type_ffn_up_exps,
+                                                (int)lw->type_ffn_down_exps);
+                                        picolm_gpu_tensor_free(gl->exp_gate); gl->exp_gate = NULL;
+                                        picolm_gpu_tensor_free(gl->exp_up); gl->exp_up = NULL;
+                                        picolm_gpu_tensor_free(gl->exp_down); gl->exp_down = NULL;
+                                    }
+                                }
+                            }
+
+                            /* MoE: page-lock the routed experts left in host RAM now, so the
+                             * prefill's expert streaming (moe_batch_gpu) DMAs at full PCIe
+                             * speed from the first prompt on; this also reads them in once.
                              * PICOLM_GPU_MOE_PIN=0 leaves them pageable. Pinning is a
                              * best-effort optimisation (cudaHostRegisterReadOnly is not
                              * supported on Windows): the first failure stops the attempt,
@@ -2928,6 +3034,7 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                     for (int l = 0; l < c->n_layers - c->n_mtp_layers; l++) {
                                         const layer_weights_t *lw = &m->weights.layers[l];
                                         if (!lw->ffn_gate_exps || !lw->ffn_up_exps || !lw->ffn_down_exps) continue;
+                                        if (m->gpu.layers[l].exp_gate) continue;   /* in VRAM */
                                         size_t gs = (size_t)c->n_expert * c->n_ff_exp * gguf_type_row_size(lw->type_ffn_gate_exps, c->n_embd);
                                         size_t us = (size_t)c->n_expert * c->n_ff_exp * gguf_type_row_size(lw->type_ffn_up_exps, c->n_embd);
                                         size_t ds = (size_t)c->n_expert * c->n_embd * gguf_type_row_size(lw->type_ffn_down_exps, c->n_ff_exp);
@@ -5023,6 +5130,10 @@ void model_free(model_t *m) {
         if (gl->shexp_gate) { picolm_gpu_tensor_free(gl->shexp_gate); gl->shexp_gate = NULL; }
         if (gl->shexp_up) { picolm_gpu_tensor_free(gl->shexp_up); gl->shexp_up = NULL; }
         if (gl->shexp_down) { picolm_gpu_tensor_free(gl->shexp_down); gl->shexp_down = NULL; }
+        if (gl->shexp_gate_inp) { picolm_gpu_tensor_free(gl->shexp_gate_inp); gl->shexp_gate_inp = NULL; }
+        if (gl->exp_gate) { picolm_gpu_tensor_free(gl->exp_gate); gl->exp_gate = NULL; }
+        if (gl->exp_up) { picolm_gpu_tensor_free(gl->exp_up); gl->exp_up = NULL; }
+        if (gl->exp_down) { picolm_gpu_tensor_free(gl->exp_down); gl->exp_down = NULL; }
         if (gl->ffn_up) { picolm_gpu_tensor_free(gl->ffn_up); gl->ffn_up = NULL; }
         if (gl->ffn_down) { picolm_gpu_tensor_free(gl->ffn_down); gl->ffn_down = NULL; }
     }
