@@ -1974,19 +1974,15 @@ __global__ void
 picolm_gpu_qg_deinterleave_batched_kernel(const float *raw, float *out_q,
                                            float *out_g, int n_heads,
                                            int head_dim, int S) {
-    int idx = gpuBlockIdx_x * gpuBlockDim_x + gpuThreadIdx_x;
-    int total = n_heads * S;
-    if (idx >= total) return;
-    int s = idx / n_heads;
-    int h = idx % n_heads;
-    size_t row_stride = (size_t)n_heads * 2 * head_dim;
-    size_t q_stride = (size_t)n_heads * head_dim;
-    const float *src = raw + (size_t)s * row_stride + (size_t)h * 2 * head_dim;
-    float *dst_q = out_q + (size_t)s * q_stride + (size_t)h * head_dim;
-    float *dst_g = out_g + (size_t)s * q_stride + (size_t)h * head_dim;
-    for (int d = 0; d < head_dim; d++) {
-        dst_q[d] = src[d];
-        dst_g[d] = src[head_dim + d];
+    /* one thread per element, grid-stride (it was one thread per head and token
+     * walking head_dim serially: 11.7 ms per attention layer at 2048 tokens) */
+    const size_t q_stride = (size_t)n_heads * head_dim, total = (size_t)S * q_stride;
+    for (size_t i = gpuBlockIdx_x * (size_t)gpuBlockDim_x + gpuThreadIdx_x; i < total;
+         i += (size_t)gpuGridDim_x * gpuBlockDim_x) {
+        const size_t s = i / q_stride, e = i % q_stride, h = e / head_dim, d = e % head_dim;
+        const float *src = raw + s * 2 * q_stride + h * 2 * head_dim;
+        out_q[i] = src[d];
+        out_g[i] = src[head_dim + d];
     }
 }
 
@@ -2326,9 +2322,9 @@ picolm_gpu_qg_deinterleave_batched_dev(const float *raw_dev, float *out_q_dev,
                                         int head_dim, int S, int device) {
     gpu_device_ctx_t *ctx = find_ctx(device);
     if (!ctx || !select_ctx(ctx)) return 0;
-    int total = n_heads * S;
+    const size_t total = (size_t)n_heads * head_dim * S;
     int n_threads = 256;
-    int n_blocks = min((total + n_threads - 1) / n_threads, 256);
+    int n_blocks = (int)min((total + n_threads - 1) / n_threads, (size_t)4096);
     picolm_gpu_qg_deinterleave_batched_kernel<<<n_blocks, n_threads, 0, ctx->stream>>>(
         raw_dev, out_q_dev, out_g_dev, n_heads, head_dim, S);
     if (!gpu_ok(gpuGetLastError(), "qg_deinterleave_batched kernel")) return 0;

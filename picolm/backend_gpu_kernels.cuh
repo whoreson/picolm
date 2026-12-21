@@ -204,6 +204,15 @@ __global__ void picolm_iq6_k_q8_K_matmul_hmma(float *y, const int8_t *xq, const 
  * grid ((O+63)/64, (S+127)/128), 128 threads. gridDim.z > 1 = split-K over super-blocks
  * (partials into y + z*S*ys, picolm_splitk_reduce). Returns 0 for any other qtype. */
 int picolm_kq_q8_K_matmul_hmma_launch(int qtype, dim3 grid, gpuStream_t stream, float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
+/* Volta prefill, dense fp16 path (picolm_h16_gemm_volta): weights dequantised to
+ * fp16 once per call, activations converted to fp16, one tensor-core GEMM.
+ * qtype: Q8_0/Q4_K/Q5_K/Q6_K/IQ3_S/IQ2_XXS/IQ2_XS/IQ3_XXS/IQ4_NL/IQ2_S. */
+int picolm_h16_supported(int qtype);
+int picolm_h16_block(int qtype);            /* values per quant block: 32 for Q8_0/IQ4_NL, else 256 */
+int picolm_dequant_f16_launch(gpuStream_t stream, __half *dst, const void *weights, int qtype, int I, int O, int row_bytes);
+int picolm_h16_gemm_launch(gpuStream_t stream, float *y, const __half *W, const __half *X, const float *xscale,
+                           int S, int I, int O, int ys);
+int picolm_f32_to_f16_launch(gpuStream_t stream, __half *dst, float *xscale, const float *x, int S, int I, int x_stride);
 /* tiles != NULL: grouped MoE GEMM, grid.y = number of tiles {expert, s0, s1} (the rows
  * are expert-grouped (token, k) pairs, the weights the expert's slice expert_stride apart). */
 int picolm_kq_q8_K_matmul_hmma_grouped_launch(int qtype, dim3 grid, gpuStream_t stream, float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride, const int *tiles, size_t expert_stride);

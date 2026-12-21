@@ -672,6 +672,8 @@ int picolm_gpu_moe_ffn_reduce(int device, float *out_dev, int out_stride, const 
 int picolm_gpu_moe_ffn_reduce_dev(int device, float *out_dev, int out_stride, const float *sh_dev, const float *gv_dev);
 /* Device pointer of a resident tensor (the stacked MoE experts). */
 void *picolm_gpu_tensor_data(void *t);
+/* 1 when the device takes the Volta tensor-core paths (has_hmma). */
+int picolm_gpu_device_has_hmma(int device);
 /* Can picolm_gpu_moe_decode_dev() run MoE decode with these expert types and
  * shapes? The single source of truth for "the fused VRAM MoE decode can
  * consume these expert tensors": model_load asks before uploading a tensor
