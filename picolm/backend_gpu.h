@@ -694,6 +694,15 @@ int picolm_gpu_moe_decode_dev(int device, void *gate_t, void *up_t, void *down_t
                               void *sh_gate_t, void *sh_up_t, void *sh_down_t,
                               const float *logits_dev, const float *x_dev, float *out_dev,
                               int NE, int K, int D, int FF);
+/* Next tensor uploads keep IQ4_NL native (no Q8_0 conversion). */
+void picolm_gpu_upload_native(int on);
+/* glm4moe decode from VRAM-resident IQ experts (IQ2_XS/IQ2_S/IQ3_XXS gate/up,
+ * IQ4_NL down), sigmoid router with expert bias. */
+int picolm_gpu_moe_decode_iq_dev(int device, void *gate_t, void *up_t, void *down_t, const float *bias_dev,
+                                 float scale, int norm, const float *logits_dev, const float *x_dev, float *out_dev,
+                                 int NE, int K, int D, int FF);
+/* Row bias on device: x[r*stride + i] += bias[i], r < n, i < dim (stride 0 = dim). */
+int picolm_gpu_bias_add_rows(float *x, const float *bias, int n, int dim, int stride, int device);
 int picolm_gpu_scale_add_dev(float *y, const float *x, float a, int n, int device);
 /* Page-lock a host range (model mapping) read-only for direct DMA; 1 on success. */
 int picolm_gpu_pin_host(const void *p, size_t n);

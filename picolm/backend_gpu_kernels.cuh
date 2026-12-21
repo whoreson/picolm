@@ -213,6 +213,15 @@ int picolm_dequant_f16_launch(gpuStream_t stream, __half *dst, const void *weigh
 int picolm_h16_gemm_launch(gpuStream_t stream, float *y, const __half *W, const __half *X, const float *xscale,
                            int S, int I, int O, int ys);
 int picolm_f32_to_f16_launch(gpuStream_t stream, __half *dst, float *xscale, const float *x, int S, int I, int x_stride);
+/* glm4moe decode: sigmoid router with expert bias (top-K into ids/weights and the
+ * GEMV weight tables) and the float-activation IQ GEMVs for resident experts. */
+int picolm_moe_topk_sig_launch(gpuStream_t stream, const float *logits, const float *bias, int NE, int K, float scale,
+                               int norm, int *ids, float *w, float *sg, const uint8_t *bg, const uint8_t *bu,
+                               const uint8_t *bd, size_t gs, size_t ds, const void **tab_gu, const void **tab_d);
+int picolm_iq_gemv_moe_launch(int qt, gpuStream_t stream, float *y, const float *x, const void *const *wtab,
+                              int I, int O, int row_bytes, int S, int x_shared);
+/* Dense IQ GEMV (decode, one token, float x): y[O] = W x. 0 when not covered. */
+int picolm_iq_f32_gemv_launch(int qt, gpuStream_t stream, float *y, const float *x, const void *w, int I, int O, int row_bytes);
 /* tiles != NULL: grouped MoE GEMM, grid.y = number of tiles {expert, s0, s1} (the rows
  * are expert-grouped (token, k) pairs, the weights the expert's slice expert_stride apart). */
 int picolm_kq_q8_K_matmul_hmma_grouped_launch(int qtype, dim3 grid, gpuStream_t stream, float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride, const int *tiles, size_t expert_stride);

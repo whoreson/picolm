@@ -58,6 +58,13 @@ typedef struct {
                             digit grouping; see qwen_tokenize.c QWEN_PRETOK_GLM4). */
     int is_glm5;        /* 1 if model architecture is glm5next / glm5-next */
     int is_deepseek2;   /* 1 if model architecture is deepseek2 (DeepSeek V3) */
+    int is_glm4moe;     /* 1 if model architecture is glm4moe (GLM-4.5 / 4.5-Air):
+                            GQA attention with Q/K/V biases and partial NEOX RoPE,
+                            n_layer_dense_lead dense FFN layers, then MoE with a
+                            sigmoid router + expert bias (exp_probs_b), normalised
+                            top-k weights times expert_weights_scale, one shared
+                            expert. Trailing NextN (MTP) layer is skipped. The keys
+                            are parsed through the qwen35moe matchers. */
     /* ---- DeepSeek V3 (GGUF arch "deepseek2") ----
      * MLA attention with partial RoPE + MoE FFN. Reuses the GLM-5 fields
      * glm5_q_lora / glm5_kv_lora / glm5_moe_scale / glm5_moe_norm /
@@ -352,6 +359,7 @@ typedef struct {
     void *shexp_down;
     void *shexp_gate_inp;      /* MoE shared expert sigmoid gate [n_embd x 1] */
     void *exp_gate, *exp_up, *exp_down;  /* MoE routed experts resident in VRAM (all NE, one tensor each), else NULL */
+    void *moe_bias;            /* glm4moe: router expert bias exp_probs_b, device float [n_expert] */
     void *ssm_alpha;           /* SSM: [dim x dt_rank] f32 or quantized */
     void *ssm_beta;            /* SSM: [dim x dt_rank] f32 or quantized */
 } gpu_layer_weights_t;
@@ -381,6 +389,9 @@ typedef struct {
     void *attn_qk_norm_q_dev[MAX_LAYERS]; /* device copy of attn_q_norm_w[l] [head_dim] */
     void *attn_qk_norm_k_dev[MAX_LAYERS]; /* device copy of attn_k_norm_w[l] [head_dim] */
     void *attn_qkv_bias_dev[MAX_LAYERS];  /* GPT-2: [3*dim] F32 */
+    void *attn_q_bias_dev[MAX_LAYERS];    /* glm4moe: [q_dim] F32 */
+    void *attn_k_bias_dev[MAX_LAYERS];    /* glm4moe: [kv_dim] F32 */
+    void *attn_v_bias_dev[MAX_LAYERS];    /* glm4moe: [kv_dim] F32 */
     void *attn_output_bias_dev[MAX_LAYERS];  /* GPT-2: [dim] F32 */
     void *ffn_up_bias_dev[MAX_LAYERS];     /* GPT-2: [n_ffn] F32 */
     void *ffn_down_bias_dev[MAX_LAYERS];   /* GPT-2: [dim] F32 */
@@ -432,6 +443,10 @@ typedef struct {
     const void *attn_qkv;       /* GPT-2: fused [n_embd, 3*n_embd] / SSM: [n_embd, conv_dim] */
     const void *attn_qkv_bias;  /* GPT-2: [3*n_embd] F32 */
     const void *attn_output_bias; /* GPT-2: [n_embd] F32 */
+    /* Separate Q/K/V biases (GLM-4.5 glm4moe), F32 [q_dim]/[kv_dim]/[kv_dim] */
+    const void *attn_q_bias;
+    const void *attn_k_bias;
+    const void *attn_v_bias;
     const void *ffn_up_bias;    /* GPT-2: [n_ffn] F32 */
     const void *ffn_down_bias;  /* GPT-2: [n_embd] F32 */
     /* GPT-2 LayerNorm biases (F32) */

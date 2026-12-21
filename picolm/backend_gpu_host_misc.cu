@@ -867,7 +867,8 @@ static int attn_decode_warp_ok(int head_dim, int kv_mul, int kv_type, int kv_typ
     static int off = -1;
     if (off < 0) off = getenv("PICOLM_NO_ATTN_DECODE_WARP") ? 1 : 0;
     return !off && kv_type >= 0 && kv_type <= 2 && kv_type_v >= 0 && kv_type_v <= 2
-        && (head_dim == 64 || head_dim == 128 || head_dim == 256) && kv_mul <= 8;
+        && (head_dim == 64 || head_dim == 128 || head_dim == 256) &&
+           (kv_mul <= 8 || (kv_mul <= 16 && head_dim <= 128));
 #endif
 }
 
@@ -1027,7 +1028,7 @@ picolm_gpu_attention_decode(float *xb_out, const float *q_host,
     if (head_dim > 256) return 0;
 
     int kv_mul = n_heads / n_kv_heads;
-    if (kv_mul < 1 || kv_mul > 8) return 0;
+    if (kv_mul < 1 || kv_mul > 16 || (kv_mul > 8 && !attn_decode_warp_ok(head_dim, kv_mul, 0, 0))) return 0;
 
     size_t x_bytes = (size_t)n_heads * head_dim * sizeof(float);
     size_t y_bytes = x_bytes;
@@ -1069,7 +1070,7 @@ picolm_gpu_attention_decode_dev(float *xb_out_dev, const float *q_dev,
     if (head_dim > 256) return 0; /* stack array limit */
 
     int kv_mul = n_heads / n_kv_heads;
-    if (kv_mul < 1 || kv_mul > 8) return 0;
+    if (kv_mul < 1 || kv_mul > 16 || (kv_mul > 8 && !attn_decode_warp_ok(head_dim, kv_mul, 0, 0))) return 0;
 
     return attn_decode_dispatch(xb_out_dev, q_dev, layer_ordinal, pos,
                                  n_heads, n_kv_heads, head_dim, max_seq_len,
@@ -2273,6 +2274,24 @@ picolm_gpu_rope_apply_batched(float *x, int n_heads, int head_dim,
         x, n_heads, head_dim, cos_tbl_base, sin_tbl_base, half_dim, start_pos, S, rope_type);
     if (!gpu_ok(gpuGetLastError(), "rope batched kernel")) return 0;
     return 1;
+}
+
+__global__ void picolm_bias_add_rows_kernel(float *x, const float *bias, int n, int dim, int stride) {
+    const long total = (long)n * dim;
+    for (long i = (long)gpuBlockIdx_x * gpuBlockDim_x + gpuThreadIdx_x; i < total; i += (long)gpuGridDim_x * gpuBlockDim_x) {
+        const int r = (int)(i / dim), c = (int)(i % dim);
+        x[(size_t)r * stride + c] += bias[c];
+    }
+}
+
+extern "C" int
+picolm_gpu_bias_add_rows(float *x, const float *bias, int n, int dim, int stride, int device) {
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx) || n < 1 || dim < 1) return 0;
+    const long total = (long)n * dim;
+    const int nb = (int)min((total + 255) / 256, 4096L);
+    picolm_bias_add_rows_kernel<<<nb, 256, 0, ctx->stream>>>(x, bias, n, dim, stride > 0 ? stride : dim);
+    return gpu_ok(gpuGetLastError(), "bias_add_rows kernel");
 }
 
 extern "C" int

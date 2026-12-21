@@ -112,7 +112,7 @@ static int key_has_suffix(gguf_str_t s, const char *suffix) {
  * full_attention_interval) are matched separately on the raw key.
  * Returns a pointer to a static buffer when rewriting, else original. */
 static char arch_keybuf[256];
-static gguf_str_t arch_normalize_key(gguf_str_t key, int is_glm5, int is_sensenova, int is_qwen4, int is_deepseek41) {
+static gguf_str_t arch_normalize_key(gguf_str_t key, int is_glm5, int is_sensenova, int is_qwen4, int is_deepseek41, int is_glm4moe) {
     if (is_glm5 && key.len >= 10 && memcmp(key.str, "glm5-next.", 10) == 0) {
         size_t rest = key.len - 9; /* "glm5-next." -> "glm5next." loses 1 char */
         if (rest < sizeof(arch_keybuf) - 1) {
@@ -148,6 +148,19 @@ static gguf_str_t arch_normalize_key(gguf_str_t key, int is_glm5, int is_senseno
             memcpy(arch_keybuf + pl, key.str + 9, rest);
             arch_keybuf[pl + rest] = 0;
             gguf_str_t out; out.str = arch_keybuf; out.len = pl + rest;
+            return out;
+        }
+    }
+    /* GLM-4.5 (glm4moe): the generic keys are the qwen35moe ones (same names,
+     * NEOX rope picked by the "qwen" key prefix); the MoE routing keys are
+     * matched by suffix under is_glm4moe. */
+    if (is_glm4moe && key.len >= 8 && memcmp(key.str, "glm4moe.", 8) == 0) {
+        size_t rest = key.len - 8;
+        if (rest < sizeof(arch_keybuf) - 11) {
+            memcpy(arch_keybuf, "qwen35moe.", 10);
+            memcpy(arch_keybuf + 10, key.str + 8, rest);
+            arch_keybuf[10 + rest] = 0;
+            gguf_str_t out; out.str = arch_keybuf; out.len = 10 + rest;
             return out;
         }
     }
@@ -1481,7 +1494,7 @@ int parse_gguf(model_t *m, int max_seq_len) {
         /* Canonicalise "glm5-next." prefix to "glm5next." so the str_eq
          * chains below only need one spelling. No-op for other arches and
          * for the already-canonical "glm5next." spelling. */
-        key = arch_normalize_key(key, cfg->is_glm5, cfg->is_sensenova_loop, cfg->is_qwen4, cfg->is_deepseek41);
+        key = arch_normalize_key(key, cfg->is_glm5, cfg->is_sensenova_loop, cfg->is_qwen4, cfg->is_deepseek41, cfg->is_glm4moe);
 
         if (str_eq(key, "general.architecture")) {
             int dummy;
@@ -1539,6 +1552,11 @@ int parse_gguf(model_t *m, int max_seq_len) {
                  * "deepseek4" with a different (non-MLA) attention. */
                 if (arch.len == 9 && memcmp(arch.str, "deepseek2", 9) == 0) {
                     cfg->is_deepseek2 = 1;
+                    cfg->has_moe = 1;
+                }
+                /* GLM-4.5 / 4.5-Air: "glm4moe" */
+                if (arch.len == 7 && memcmp(arch.str, "glm4moe", 7) == 0) {
+                    cfg->is_glm4moe = 1;
                     cfg->has_moe = 1;
                 }
                 /* Check for SenseNova-Loop: "sensenova_loop" */
@@ -1658,6 +1676,8 @@ int parse_gguf(model_t *m, int max_seq_len) {
              * supports multimodal Qwen3-VL/Qwen3.5-VL, plain half-split will
              * no longer be sufficient and the mrope section layout will have to
              * be implemented. See notes/picolm/qwen36_divergence_findings.md. */
+        } else if (cfg->is_glm4moe && str_eq(key, "qwen35moe.feed_forward_length")) {
+            cfg->n_ffn = (int)read_ffn_length(&r, vtype);   /* dense lead layers */
         } else if (str_eq(key, "glm5next.feed_forward_length") || str_eq(key, "deepseek2.feed_forward_length") || str_eq(key, "llama.feed_forward_length") || str_eq(key, "general.feed_forward_length")
             || str_eq(key, "qwen2.feed_forward_length") || str_eq(key, "qwen3.feed_forward_length") || str_eq(key, "qwen35.feed_forward_length")
             || str_eq(key, "gemma3n.feed_forward_length") || str_eq(key, "gpt2.feed_forward_length") || str_eq(key, "stablelm.feed_forward_length")
@@ -2072,7 +2092,7 @@ int parse_gguf(model_t *m, int max_seq_len) {
              * a [n_embd] output buffer. Clobbering it to n_ff_exp (2048) makes
              * that buffer too small. Qwen35moe has no dense FFN, so it keeps
              * the old reuse. */
-            if (!cfg->is_glm5) cfg->n_ffn = cfg->n_ff_exp;
+            if (!cfg->is_glm5 && !cfg->is_glm4moe) cfg->n_ffn = cfg->n_ff_exp;
         } else if (str_eq(key, "glm5next.expert_shared_feed_forward_length") || str_eq(key, "qwen35moe.expert_shared_feed_forward_length")
                  || str_eq(key, "llama.expert_shared_feed_forward_length")) {
             int dummy; cfg->n_ff_shexp = (int)skip_meta_value(&r, vtype, &dummy);
@@ -2157,6 +2177,18 @@ int parse_gguf(model_t *m, int max_seq_len) {
         } else if (cfg->is_deepseek2 && str_eq(key, "deepseek2.expert_shared_count")) {
             int dummy; cfg->n_expert_shared = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (cfg->is_deepseek2 && str_eq(key, "deepseek2.leading_dense_block_count")) {
+            int dummy; cfg->n_layer_dense_lead = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_glm4moe && str_eq(key, "qwen35moe.expert_weights_scale")) {
+            if (vtype == GGUF_META_FLOAT32) { cfg->glm5_moe_scale = read_f32(&r); cfg->glm5_moe_scale_set = 1; }
+            else { skip_meta_value(&r, vtype, NULL); }
+        } else if (cfg->is_glm4moe && str_eq(key, "qwen35moe.expert_weights_norm")) {
+            if (vtype == GGUF_META_BOOL) { cfg->glm5_moe_norm = (int)read_u8(&r); }
+            else { skip_meta_value(&r, vtype, NULL); }
+        } else if (cfg->is_glm4moe && str_eq(key, "qwen35moe.expert_gating_func")) {
+            int dummy; cfg->expert_gating_func = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_glm4moe && str_eq(key, "qwen35moe.expert_shared_count")) {
+            int dummy; cfg->n_expert_shared = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_glm4moe && str_eq(key, "qwen35moe.leading_dense_block_count")) {
             int dummy; cfg->n_layer_dense_lead = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (cfg->is_deepseek2 && str_eq(key, "deepseek2.expert_count")) {
             int dummy; cfg->n_expert = (int)skip_meta_value(&r, vtype, &dummy); cfg->has_moe = 1;
@@ -3393,6 +3425,17 @@ int parse_gguf(model_t *m, int max_seq_len) {
                         m->weights.glm5g.nextn_shared_head_norm = ptr;
                     }
                 }
+                /* GLM-4.5 (glm4moe): separate Q/K/V biases and the router's
+                 * expert-selection bias (all F32) */
+                else if (cfg->is_glm4moe && strcmp(suffix, "attn_q.bias") == 0 && qtype == GGUF_TYPE_F32) {
+                    lw->attn_q_bias = ptr;
+                } else if (cfg->is_glm4moe && strcmp(suffix, "attn_k.bias") == 0 && qtype == GGUF_TYPE_F32) {
+                    lw->attn_k_bias = ptr;
+                } else if (cfg->is_glm4moe && strcmp(suffix, "attn_v.bias") == 0 && qtype == GGUF_TYPE_F32) {
+                    lw->attn_v_bias = ptr;
+                } else if (cfg->is_glm4moe && strcmp(suffix, "exp_probs_b.bias") == 0 && qtype == GGUF_TYPE_F32) {
+                    lw->exp_probs_b = ptr;
+                }
                 /* GPT-2 bias tensors (all F32) */
                 else if (strcmp(suffix, "attn_qkv.bias") == 0) {
                     lw->attn_qkv_bias = ptr;
@@ -3527,6 +3570,25 @@ int parse_gguf(model_t *m, int max_seq_len) {
         cfg->weight_type = w->layers[0].type_attn_qkv;
     } else {
         cfg->weight_type = w->layers[0].type_attn_q;
+    }
+
+    /* GLM-4.5 (glm4moe): defaults for the routing keys, shared-expert width. */
+    if (cfg->is_glm4moe) {
+        if (cfg->n_expert_shared <= 0) cfg->n_expert_shared = 1;
+        if (cfg->n_ff_shexp <= 0) cfg->n_ff_shexp = cfg->n_ff_exp * cfg->n_expert_shared;
+        if (!cfg->glm5_moe_scale_set) cfg->glm5_moe_scale = 1.0f;
+        if (cfg->expert_gating_func <= 0) cfg->expert_gating_func = 2;   /* sigmoid */
+        cfg->rope_type = 1;   /* NEOX half-split over rope.dimension_count dims */
+        if (cfg->n_expert > 256 || cfg->n_expert_used > 8) {
+            fprintf(stderr, "ERROR: glm4moe: %d experts / %d used not supported (max 256 / 8)\n",
+                    cfg->n_expert, cfg->n_expert_used);
+            return -1;
+        }
+        fprintf(stderr, "  glm4moe: %d dense lead layer(s), %d experts top-%d, ff_exp %d, shared %d x %d, "
+                "gating %d, norm %d, scale %.3f, rope %d of %d\n",
+                cfg->n_layer_dense_lead, cfg->n_expert, cfg->n_expert_used, cfg->n_ff_exp,
+                cfg->n_expert_shared, cfg->n_ff_shexp, cfg->expert_gating_func, cfg->glm5_moe_norm,
+                (double)cfg->glm5_moe_scale, cfg->rope_dim, cfg->head_dim);
     }
 
     /* DeepSeek V3 (deepseek2): derive config and validate. */

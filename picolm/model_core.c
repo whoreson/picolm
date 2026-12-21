@@ -2293,6 +2293,8 @@ void model_gpu_upload_layer(model_t *m, int l, gpu_layer_weights_t *gl, int devi
                                               c->n_embd, c->n_ff_shexp, device);
         ok_ = ok_ && picolm_gpu_tensor_upload(&gl->shexp_down, lw->ffn_down_shexp, lw->type_ffn_down_shexp,
                                               c->n_ff_shexp, c->n_embd, device);
+        if (ok_ && lw->exp_probs_b)
+            gl->moe_bias = picolm_gpu_upload_f32((float *)lw->exp_probs_b, c->n_expert, device);
         if (ok_ && lw->ffn_gate_inp_shexp)   /* optional: decode computes the gate on the host */
             picolm_gpu_tensor_upload(&gl->shexp_gate_inp, lw->ffn_gate_inp_shexp, lw->type_ffn_gate_inp_shexp,
                                      c->n_embd, 1, device);
@@ -2367,6 +2369,20 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
             /* GLM-5 / DeepSeek V3 / DeepSeek V4.1: validated in the arch-specific block
              * below (dense lead layers have no MoE tensors; the DeepSeek
              * shared expert has no gate input tensor). */
+        } else if (m->config.is_glm4moe) {
+            /* GLM-4.5: dense lead layers, then MoE with an ungated shared expert */
+            const model_config_t *gc = &m->config;
+            for (int l = 0; l < gc->n_layers - gc->n_mtp_layers; l++) {
+                const layer_weights_t *gw = &m->weights.layers[l];
+                const int moe = l >= gc->n_layer_dense_lead;
+                if (!gw->attn_q || !gw->attn_k || !gw->attn_v || !gw->attn_output || !gw->post_attn_norm ||
+                    (moe ? (!gw->ffn_gate_exps || !gw->ffn_up_exps || !gw->ffn_down_exps || !gw->ffn_gate_inp ||
+                            !gw->ffn_gate_shexp || !gw->ffn_up_shexp || !gw->ffn_down_shexp)
+                         : (!gw->ffn_gate || !gw->ffn_up || !gw->ffn_down))) {
+                    fprintf(stderr, "ERROR: glm4moe: layer %d is missing tensors\n", l);
+                    return -1;
+                }
+            }
         } else if (m->config.has_moe) {
             /* MoE model: check MoE tensors */
             if (m->config.is_ergo) {
@@ -2934,7 +2950,7 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                              * layers' experts on the GPU from VRAM. A 35B-A3B Q4_K_M
                              * fits a 32 GB card whole. PICOLM_MOE_VRAM=0 keeps them
                              * all in host RAM. */
-                            if (c->has_moe && c->n_expert > 0 && c->n_ff_exp % 256 == 0 && c->n_embd % 256 == 0 &&
+                            if (c->has_moe && c->n_expert > 0 && (c->n_ff_exp % 256 == 0 || c->is_glm4moe) && c->n_embd % 256 == 0 &&
                                 !c->is_glm5 && !c->is_deepseek2) {
                                 const char *e = getenv("PICOLM_MOE_VRAM");
                                 const char *r = getenv("PICOLM_MOE_VRAM_RESERVE_MB");
@@ -2977,12 +2993,14 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                                         l, fb / 1e9, (gs + us + ds) / 1e9, reserve / 1e9);
                                             full = 1; continue;
                                         }
+                                        picolm_gpu_upload_native(1);
                                         int ok_ = picolm_gpu_tensor_upload(&gl->exp_gate, lw->ffn_gate_exps, lw->type_ffn_gate_exps,
                                                                            c->n_embd, c->n_expert * c->n_ff_exp, device) &&
                                                   picolm_gpu_tensor_upload(&gl->exp_up, lw->ffn_up_exps, lw->type_ffn_up_exps,
                                                                            c->n_embd, c->n_expert * c->n_ff_exp, device) &&
                                                   picolm_gpu_tensor_upload(&gl->exp_down, lw->ffn_down_exps, lw->type_ffn_down_exps,
                                                                            c->n_ff_exp, c->n_expert * c->n_embd, device);
+                                        picolm_gpu_upload_native(0);
                                         if (!ok_) {
                                             if (getenv("PICOLM_MOE_VRAM_DBG")) fprintf(stderr, "INFO: MoE: expert upload failed at layer %d\n", l);
                                             if (gl->exp_gate) { picolm_gpu_tensor_free(gl->exp_gate); gl->exp_gate = NULL; }
@@ -3206,6 +3224,15 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                 if (m->weights.layers[l].attn_qkv_bias) {
                                     m->gpu.attn_qkv_bias_dev[l] =
                                         picolm_gpu_upload_f32((float *)m->weights.layers[l].attn_qkv_bias, 3*c->n_embd, device);
+                                }
+                                /* glm4moe separate Q/K/V biases */
+                                if (m->weights.layers[l].attn_q_bias) {
+                                    const int qd = c->n_heads * c->head_dim, kvd = c->n_kv_heads * c->head_dim;
+                                    m->gpu.attn_q_bias_dev[l] = picolm_gpu_upload_f32((float *)m->weights.layers[l].attn_q_bias, qd, device);
+                                    if (m->weights.layers[l].attn_k_bias)
+                                        m->gpu.attn_k_bias_dev[l] = picolm_gpu_upload_f32((float *)m->weights.layers[l].attn_k_bias, kvd, device);
+                                    if (m->weights.layers[l].attn_v_bias)
+                                        m->gpu.attn_v_bias_dev[l] = picolm_gpu_upload_f32((float *)m->weights.layers[l].attn_v_bias, kvd, device);
                                 }
                                 /* GPT-2 output bias: [dim] F32 */
                                 if (m->weights.layers[l].attn_output_bias) {
@@ -4654,6 +4681,7 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
 #endif
         int this_q_dim = (c->has_ssm && lw->is_attn_layer) ? q_full_dim : q_dim;
         matmul(s->q, s->xb, lw->attn_q, dim, this_q_dim, lw->type_attn_q);
+        if (lw->attn_q_bias) vec_add(s->q, (const float *)lw->attn_q_bias, q_dim);
         if (getenv("PICOLM_DBG") && l == 0)
             fprintf(stderr, "[CPUT L0 Q_t3_h0][:4]={%.6f,%.6f,%.6f,%.6f}\n",
                     s->q[0],s->q[1],s->q[2],s->q[3]);
@@ -4704,6 +4732,7 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
         float *k_tmp = c->use_parallel_residual ? s->hb : s->xb2;
         matmul(k_tmp, s->xb, lw->attn_k, dim, kv_dim, lw->type_attn_k);
         tensor_set_repacked(NULL);
+        if (lw->attn_k_bias) vec_add(k_tmp, (const float *)lw->attn_k_bias, kv_dim);
 
         int this_attn_ordinal = attn_ordinal++;
         /* GQA layout: kcache_layer points to this layer's K cache [seq_len][kv_row_size_gqa] */
@@ -4804,6 +4833,7 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
         float *v_tmp = s->xb2;
         matmul(v_tmp, s->xb, lw->attn_v, dim, kv_dim, lw->type_attn_v);
         tensor_set_repacked(NULL);
+        if (lw->attn_v_bias) vec_add(v_tmp, (const float *)lw->attn_v_bias, kv_dim);
         /* Store V: GQA row quantization */
         {
             uint8_t *val_pos = vcache_layer + (size_t)pos * s->kv_row_size_v;
@@ -7419,6 +7449,14 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
                           lw->attn_k, lw->attn_v, dim, kv_dim,
                           lw->type_attn_k, lw->type_attn_v);
         tensor_set_repacked(NULL);
+        /* GLM-4.5: Q/K/V biases (q_batch is q_dim-strided here: no Q+gate) */
+        if (lw->attn_q_bias || lw->attn_k_bias || lw->attn_v_bias) {
+            for (bi = 0; bi < n_tokens; bi++) {
+                if (lw->attn_q_bias) vec_add(q_batch + (size_t)bi * q_dim, (const float *)lw->attn_q_bias, q_dim);
+                if (lw->attn_k_bias) vec_add(k_batch + (size_t)bi * kv_dim, (const float *)lw->attn_k_bias, kv_dim);
+                if (lw->attn_v_bias) vec_add(v_batch + (size_t)bi * kv_dim, (const float *)lw->attn_v_bias, kv_dim);
+            }
+        }
 
         PP_MARK(2);
         /* Per-position: RoPE, KV store */

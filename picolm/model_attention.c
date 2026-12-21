@@ -222,14 +222,14 @@ void attention_group_ref(int kv_head_idx, void *ctx_ptr) {
     size_t kv_head_stride_k = ctx->kv_head_stride_k;
     size_t kv_head_stride_v = ctx->kv_head_stride_v;
     
-    /* Per-Q-head softmax state (kv_mul up to 8) */
-    assert(kv_mul <= 8 && head_dim <= 256 && "attention_group: stack arrays too small for this model");
-    float max_score[8], sum_exp[8];
+    /* Per-Q-head softmax state (kv_mul up to 16: GLM-4.5-Air has 96 q / 8 kv heads) */
+    assert(kv_mul <= 16 && head_dim <= 256 && "attention_group: stack arrays too small for this model");
+    float max_score[16], sum_exp[16];
     for (int g = 0; g < kv_mul; g++) {
         max_score[g] = -1e30f;
         sum_exp[g] = 0.0f;
     }
-    float acc[8][256];
+    float acc[16][256];
     for (int g = 0; g < kv_mul; g++)
         for (int d = 0; d < head_dim; d++) acc[g][d] = 0.0f;
 
@@ -557,10 +557,10 @@ static void prefill_attn_task_grouped(int flat_idx, void *ctx_ptr) {
                    + kv_h * kv_mul * head_dim;
 
     /* Per-Q-head online-softmax state */
-    assert(kv_mul <= 8 && head_dim <= 256);
-    float max_score[8], sum_exp[8];
+    assert(kv_mul <= 16 && head_dim <= 256);
+    float max_score[16], sum_exp[16];
     for (int g = 0; g < kv_mul; g++) { max_score[g] = -1e30f; sum_exp[g] = 0.0f; }
-    float acc[8][256];
+    float acc[16][256];
     memset(acc, 0, sizeof(acc));
 
     /* Sliding window */
@@ -574,7 +574,7 @@ static void prefill_attn_task_grouped(int flat_idx, void *ctx_ptr) {
                           + kv_h * ctx->kv_head_stride_v;
 
         /* Compute scores for all kv_mul Q heads against this K position */
-        float score[8];
+        float score[16];
         for (int g = 0; g < kv_mul; g++) {
             const float *qh = q_base + g * head_dim;
             if (ctx->kv_type_k == KV_CACHE_Q8_0)
@@ -2576,7 +2576,9 @@ void batch_attention_layer(
                     (_tiled_aggressive
                          ? (long)_tiled_eff * _n_tiled_tasks >= tensor_get_n_threads()
                          : (long)_n_tiled_tasks >= 1));
-    int _use_tiled = _size_ok && attn_tiled_kv_ok(kv_type_k, kv_type_v);
+    /* The tiled kernel's per-tile buffers hold ATTN_TILE * 8 query rows
+     * (kv_mul <= 8); wider GQA groups (GLM-4.5-Air: 12) take the grouped path. */
+    int _use_tiled = _size_ok && attn_tiled_kv_ok(kv_type_k, kv_type_v) && n_heads / n_kv_heads <= 8;
     if (_use_tiled && !(kv_type_k == KV_CACHE_F16 && kv_type_v == KV_CACHE_F16)) {
         /* Opt-out for quantized caches (unchanged default: tiled). */
         static int _kv_quant_ok = -1;
