@@ -96,6 +96,7 @@ static inline hipError_t picolm_hipMemcpy2D(void *dst, size_t dpitch,
 #define gpuMemcpyToSymbol hipMemcpyToSymbol
 #define gpuStream_t hipStream_t
 #define gpuStreamCreateWithFlags hipStreamCreateWithFlags
+#define gpuStreamNonBlocking hipStreamNonBlocking
 #define gpuStreamDestroy hipStreamDestroy
 #define gpuStreamSynchronize hipStreamSynchronize
 #define gpuMemGetInfo hipMemGetInfo
@@ -247,6 +248,7 @@ static inline cudaError_t picolm_cudaMemcpy2D(void *dst, size_t dpitch,
 #define gpuMemcpyToSymbol cudaMemcpyToSymbol
 #define gpuStream_t cudaStream_t
 #define gpuStreamCreateWithFlags cudaStreamCreateWithFlags
+#define gpuStreamNonBlocking cudaStreamNonBlocking
 #define gpuStreamDestroy cudaStreamDestroy
 #define gpuStreamSynchronize cudaStreamSynchronize
 #define gpuMemGetInfo cudaMemGetInfo

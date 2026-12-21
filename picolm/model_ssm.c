@@ -2836,6 +2836,114 @@ ssm_ffn_done:
  * routed experts, read from host RAM -- and copies the result to out_dev at
  * the same stride. One sync and two strided copies per call. The routed
  * experts are never uploaded, so this also runs a MoE larger than VRAM. */
+/* Grow a static scratch buffer; returns it, NULL on OOM. */
+static void *moe_grow(void **p, size_t *cap, size_t bytes) {
+    if (*cap >= bytes) return *p;
+    void *q = realloc(*p, bytes);
+    if (!q) return NULL;
+    *p = q; *cap = bytes;
+    return q;
+}
+
+/* MoE FFN of a prefill chunk with the routed experts on the GPU. The normed
+ * rows stay on the device (in_dev, stride floats apart); x is their host copy,
+ * used for the routing and the shared expert. Routing (softmax, top-k,
+ * renormalised: as moe_forward_batch) runs on the host; the device gathers each
+ * expert's rows, streams the layer's expert weights from host RAM and runs
+ * gate/up, SwiGLU and down per expert (picolm_gpu_moe_ffn_routed); meanwhile
+ * the host computes the shared expert, and one reduce kernel writes
+ * sum_k w_k * expert_k + shared into out_dev. Returns 0 with nothing written
+ * when the chunk is below PICOLM_GPU_MOE_MIN (32) tokens, PICOLM_GPU_MOE=0, or a
+ * type has no plain GPU layout; the caller then runs moe_forward_batch.
+ * model_load page-locks the expert tensors (PICOLM_GPU_MOE_PIN). */
+static int moe_batch_gpu(model_t *m, const layer_weights_t *lw, const float *x, int n,
+                         const float *in_dev, float *out_dev, int stride, int dev) {
+    const model_config_t *c = &m->config;
+    const int D = c->n_embd, NE = c->n_expert, K = c->n_expert_used, FF = c->n_ff_exp;
+    static int on = -1, min_n = 32;
+    if (on < 0) {
+        const char *e = getenv("PICOLM_GPU_MOE"); on = !(e && atoi(e) == 0);
+        e = getenv("PICOLM_GPU_MOE_MIN"); if (e && atoi(e) > 0) min_n = atoi(e);
+    }
+    if (!on || n < min_n || K < 1 || K > NE || !lw->ffn_gate_exps || !lw->ffn_up_exps ||
+        !lw->ffn_down_exps || !lw->ffn_gate_inp) return 0;
+    const size_t gate_stride = (size_t)FF * gguf_type_row_size(lw->type_ffn_gate_exps, D);
+    const size_t down_stride = (size_t)D * gguf_type_row_size(lw->type_ffn_down_exps, FF);
+    if ((size_t)FF * gguf_type_row_size(lw->type_ffn_up_exps, D) != gate_stride) return 0;
+
+    static void *b_lg, *b_id, *b_w, *b_cnt, *b_cur, *b_fill, *b_slot, *b_src, *b_sh;
+    static size_t c_lg, c_id, c_w, c_cnt, c_cur, c_fill, c_slot, c_src, c_sh;
+    const size_t pairs = (size_t)n * K;
+    float *lg = (float *)moe_grow(&b_lg, &c_lg, (size_t)n * NE * sizeof(float));
+    int *ids  = (int *)moe_grow(&b_id, &c_id, pairs * sizeof(int));
+    float *wt = (float *)moe_grow(&b_w, &c_w, pairs * sizeof(float));
+    int *cnt  = (int *)moe_grow(&b_cnt, &c_cnt, (size_t)NE * sizeof(int));
+    int *cur  = (int *)moe_grow(&b_cur, &c_cur, (size_t)NE * sizeof(int));
+    int *fill = (int *)moe_grow(&b_fill, &c_fill, (size_t)NE * sizeof(int));
+    int *slot = (int *)moe_grow(&b_slot, &c_slot, pairs * sizeof(int));
+    int *src  = (int *)moe_grow(&b_src, &c_src, pairs * sizeof(int));
+    float *sh = (float *)moe_grow(&b_sh, &c_sh, (size_t)n * D * sizeof(float));
+    if (!lg || !ids || !wt || !cnt || !cur || !fill || !slot || !src || !sh) return 0;
+
+    /* Route every token (top-k by insertion, earlier expert first on ties, as
+     * moe_forward_batch's selection), then group the (token, k) pairs by expert. */
+    matmul_batch(lg, x, n, lw->ffn_gate_inp, D, NE, lw->type_ffn_gate_inp);
+    memset(cnt, 0, (size_t)NE * sizeof(int));
+    for (int t = 0; t < n; t++) {
+        float *l = lg + (size_t)t * NE, *w = wt + (size_t)t * K, wsum = 0.0f;
+        int *id = ids + (size_t)t * K, have = 0;
+        softmax(l, NE);
+        for (int e = 0; e < NE; e++) {
+            if (have == K && !(l[e] > w[K - 1])) continue;
+            int q = have < K ? have++ : K - 1;
+            while (q > 0 && l[e] > w[q - 1]) { w[q] = w[q - 1]; id[q] = id[q - 1]; q--; }
+            w[q] = l[e]; id[q] = e;
+        }
+        for (int i = 0; i < K; i++) wsum += w[i];
+        const float inv = wsum > 0.0f ? 1.0f / wsum : 0.0f;
+        for (int i = 0; i < K; i++) { w[i] *= inv; cnt[id[i]]++; }
+    }
+    for (int e = 0, acc = 0; e < NE; e++) { cur[e] = acc; fill[e] = acc; acc += cnt[e]; }
+    for (size_t p = 0; p < pairs; p++) {
+        const int sl = fill[ids[p]]++;
+        slot[p] = sl;
+        src[sl] = (int)(p / K);
+    }
+
+    if (!picolm_gpu_moe_ffn_routed(dev, NE, cnt, cur, (int)pairs, n, K, D, FF, in_dev, stride,
+                                   src, slot, wt, lw->ffn_gate_exps, lw->ffn_up_exps, lw->ffn_down_exps,
+                                   (int)lw->type_ffn_gate_exps, (int)lw->type_ffn_up_exps,
+                                   (int)lw->type_ffn_down_exps, gate_stride, down_stride))
+        return 0;
+
+    /* Shared expert on the host while the GPU works:
+     * sh = sigmoid(x . gate_inp_shexp) * down(silu(gate x) * up x). */
+    const float *shp = NULL;
+    if (lw->ffn_gate_shexp && lw->ffn_up_shexp && lw->ffn_down_shexp) {
+        const int SFF = c->n_ff_shexp;
+        static void *b_sg, *b_su, *b_gv;
+        static size_t c_sg, c_su, c_gv;
+        float *sg = (float *)moe_grow(&b_sg, &c_sg, (size_t)n * SFF * sizeof(float));
+        float *su = (float *)moe_grow(&b_su, &c_su, (size_t)n * SFF * sizeof(float));
+        float *gv = (float *)moe_grow(&b_gv, &c_gv, (size_t)n * sizeof(float));
+        if (!sg || !su || !gv) { picolm_gpu_moe_ffn_reduce(dev, out_dev, stride, NULL); return 0; }
+        matmul_batch(sg, x, n, lw->ffn_gate_shexp, D, SFF, lw->type_ffn_gate_shexp);
+        matmul_batch(su, x, n, lw->ffn_up_shexp, D, SFF, lw->type_ffn_up_shexp);
+        silu(sg, n * SFF);
+        elemwise_mul(sg, sg, su, n * SFF);
+        matmul_batch(sh, sg, n, lw->ffn_down_shexp, SFF, D, lw->type_ffn_down_shexp);
+        if (lw->ffn_gate_inp_shexp) {
+            matmul_batch(gv, x, n, lw->ffn_gate_inp_shexp, D, 1, lw->type_ffn_gate_inp_shexp);
+            for (int t = 0; t < n; t++) {
+                const float g = 1.0f / (1.0f + expf(-gv[t]));
+                for (int d = 0; d < D; d++) sh[(size_t)t * D + d] *= g;
+            }
+        }
+        shp = sh;
+    }
+    return picolm_gpu_moe_ffn_reduce(dev, out_dev, stride, shp);
+}
+
 static int gpu_pipeline_moe_ffn(model_t *m, const layer_weights_t *lw,
                                 float *out_dev, const float *in_dev,
                                 int n, int stride, int dev) {
@@ -2853,6 +2961,9 @@ static int gpu_pipeline_moe_ffn(model_t *m, const layer_weights_t *lw,
     size_t row = (size_t)dim * sizeof(float), pitch = (size_t)stride * sizeof(float);
     if (!picolm_gpu_memcpy_2d(h_in, row, in_dev, pitch, row, (size_t)n, -1, dev)) return 0;
     tensor_set_gpu_tensor(NULL, 0);
+    /* Routed experts on the GPU for the whole chunk when it is big enough;
+     * that path writes out_dev itself. */
+    if (moe_batch_gpu(m, lw, h_in, n, in_dev, out_dev, stride, dev)) return 1;
     /* moe_forward_batch keeps at most 256 tokens per expert (mm_id). */
     for (int i = 0; i < n; i += 256) {
         int k = n - i < 256 ? n - i : 256;

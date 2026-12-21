@@ -2873,6 +2873,40 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                 fprintf(stderr, "WARN: GPU prefill batch buffer alloc failed\n");
                             }
 
+                            /* MoE: page-lock the routed experts now, so the prefill's
+                             * expert streaming (moe_batch_gpu) DMAs at full PCIe speed
+                             * from the first prompt on; this also reads them in once.
+                             * PICOLM_GPU_MOE_PIN=0 leaves them pageable. */
+                            if (c->has_moe && c->n_expert > 0) {
+                                const char *e = getenv("PICOLM_GPU_MOE_PIN");
+                                if (!(e && atoi(e) == 0)) {
+#if defined(_WIN32) || defined(CLOCK_MONOTONIC)
+                                    double t0 = pp_now();
+#endif
+                                    size_t pinned = 0;
+                                    for (int l = 0; l < c->n_layers - c->n_mtp_layers; l++) {
+                                        const layer_weights_t *lw = &m->weights.layers[l];
+                                        if (!lw->ffn_gate_exps || !lw->ffn_up_exps || !lw->ffn_down_exps) continue;
+                                        size_t gs = (size_t)c->n_expert * c->n_ff_exp * gguf_type_row_size(lw->type_ffn_gate_exps, c->n_embd);
+                                        size_t us = (size_t)c->n_expert * c->n_ff_exp * gguf_type_row_size(lw->type_ffn_up_exps, c->n_embd);
+                                        size_t ds = (size_t)c->n_expert * c->n_embd * gguf_type_row_size(lw->type_ffn_down_exps, c->n_ff_exp);
+                                        if (picolm_gpu_pin_host(lw->ffn_gate_exps, gs)) pinned += gs;
+                                        if (picolm_gpu_pin_host(lw->ffn_up_exps, us)) pinned += us;
+                                        if (picolm_gpu_pin_host(lw->ffn_down_exps, ds)) pinned += ds;
+                                    }
+#if defined(_WIN32) || defined(CLOCK_MONOTONIC)
+                                    double t1 = pp_now();
+                                    if (pinned)
+                                        fprintf(stderr, "INFO: MoE: pinned %.1f GB of routed experts for GPU expert streaming (%.1f s)\n",
+                                                pinned / 1e9, (t1 - t0) / 1e3);
+#else
+                                    if (pinned)
+                                        fprintf(stderr, "INFO: MoE: pinned %.1f GB of routed experts for GPU expert streaming\n",
+                                                pinned / 1e9);
+#endif
+                                }
+                            }
+
                             /* Pre-allocate logits buffer for GPU decode output projection */
                             {
                                 size_t logits_bytes = (size_t)c->vocab_size * sizeof(float);
