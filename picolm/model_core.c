@@ -164,12 +164,17 @@ static void pp_report(int n_tokens, int n_layers) {
 /* Tokens per batched-prefill compute chunk. See model.h for why this is
  * shared between the allocator and the forward pass. Cached because it is
  * read from an allocation path and from a per-prefill-call path. */
+/* Model-chosen default for picolm_prefill_ubatch() when PICOLM_UBATCH is not
+ * set; only effective before the first picolm_prefill_ubatch() call. */
+static int g_ubatch_default = PICOLM_PREFILL_UBATCH_DEFAULT;
+void picolm_prefill_ubatch_set_default(int n) { if (n > 0) g_ubatch_default = n; }
+
 int picolm_prefill_ubatch(void) {
     static int cached = 0;
     if (cached > 0) return cached;
     const char *ev = getenv("PICOLM_UBATCH");
     int n = ev ? atoi(ev) : 0;
-    if (n <= 0) n = PICOLM_PREFILL_UBATCH_DEFAULT;
+    if (n <= 0) n = g_ubatch_default;
     cached = n;
     return cached;
 }
@@ -2720,6 +2725,14 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                     if (eligible && ngl == 0 && !m->gpu.stream_active) { eligible = 0; el_reason = 11; }
 
                     if (eligible) {
+                        /* MoE on the GPU pipelines: the prefill streams every
+                         * layer's routed experts from host RAM once per ubatch,
+                         * so 2048-token ubatches move a quarter of the bytes per
+                         * token (Qwen3.6-35B-A3B on a V100: 230 -> 442 tok/s).
+                         * PICOLM_UBATCH still overrides. Set before anything
+                         * below (KV streaming included) calls
+                         * picolm_prefill_ubatch(), which caches on first call. */
+                        if (c->has_moe) picolm_prefill_ubatch_set_default(2048);
                         /* Compute KV cache sizes matching CPU allocation */
                         int kv_layers = 0;
                         /* Only attention layers in the GPU range get a device KV
