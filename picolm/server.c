@@ -3249,23 +3249,97 @@ static char *deepseek2_chat_build(cJSON *messages, const char *system_template) 
     return cb_release(&b, NULL);
 }
 
+/* Gemma 4 (tokenizer.chat_template in the GGUF, text-only, thinking off).
+ * From the jinja:
+ *   {{ bos_token }}
+ *   <|turn>system\n{system}<turn|>\n                (when messages[0] is system/developer)
+ *   <|turn>{role}\n{content}<turn|>\n               (role assistant -> "model", content trimmed)
+ *   add_generation_prompt: <|turn>model\n<|channel>thought\n<channel|>
+ *     (enable_thinking is not set, so the thought channel is closed at once)
+ * The BOS comes from the encode path (tokenizer.ggml.add_bos_token defaults to
+ * 1; the gemma4 GGUF ships no add_bos_token key and bos_token_id=2), matching
+ * the template's {{ bos_token }} -- so it is not emitted here. The <|turn>,
+ * <turn|>, <|channel>, <channel|> markers are special tokens in the gemma4
+ * vocab (ids 105, 106, 100, 101) and tokenize to single ids. */
+#define G4_TURN_OPEN  "<|turn>"
+#define G4_TURN_CLOSE "<turn|>\n"
+#define G4_GEN_PROMPT "<|turn>model\n<|channel>thought\n<channel|>"
+
+static char *gemma4_chat_build(cJSON *messages, const char *system_template) {
+    int n = cJSON_GetArraySize(messages);
+    chat_buf_t b; cb_init(&b);
+    if (!b.buf) return NULL;
+
+    int first = 0;
+    if (n > 0) {
+        cJSON *m0 = cJSON_GetArrayItem(messages, 0);
+        cJSON *r0 = cJSON_GetObjectItem(m0, "role");
+        const char *rs0 = r0 ? cJSON_GetStringValue(r0) : NULL;
+        if (rs0 && (strcmp(rs0, "system") == 0 || strcmp(rs0, "developer") == 0)) {
+            cJSON *c0 = cJSON_GetObjectItem(m0, "content");
+            cb_append(&b, G4_TURN_OPEN); cb_append(&b, "system\n");
+            if (system_template && *system_template) cb_append_trimmed(&b, system_template);
+            else cb_append_json_trimmed(&b, c0);
+            cb_append(&b, G4_TURN_CLOSE);
+            first = 1;
+        }
+    }
+    /* A system_template with no system message: prepend it as a system turn. */
+    if (first == 0 && system_template && *system_template) {
+        cb_append(&b, G4_TURN_OPEN); cb_append(&b, "system\n");
+        cb_append_trimmed(&b, system_template);
+        cb_append(&b, G4_TURN_CLOSE);
+    }
+
+    for (int i = first; i < n; i++) {
+        cJSON *msg = cJSON_GetArrayItem(messages, i);
+        cJSON *role = cJSON_GetObjectItem(msg, "role");
+        cJSON *content = cJSON_GetObjectItem(msg, "content");
+        const char *rs = role ? cJSON_GetStringValue(role) : NULL;
+        if (!rs) continue;
+        cb_append(&b, G4_TURN_OPEN);
+        if (strcmp(rs, "assistant") == 0) {
+            cb_append(&b, "model\n");
+            cb_append_json_trimmed(&b, content);   /* jinja: strip_thinking, trimmed */
+        } else {
+            cb_append(&b, rs);
+            cb_append(&b, "\n");
+            cb_append_json_trimmed(&b, content);
+        }
+        cb_append(&b, G4_TURN_CLOSE);
+    }
+
+    cb_append(&b, G4_GEN_PROMPT);
+    return cb_release(&b, NULL);
+}
+
 /* Convert chat messages to a prompt string.
  * Qwen models get the chatml template (verified correct for instruct Qwen);
  * Granite 4.x gets its im-start/im-end chatml; Mistral/Ministral 3 gets the
- * [INST] format; other models get the simple "### {role}\n{text}\n\n" template.
+ * [INST] format; Gemma 4 gets the <|turn> template (gemma4_chat_build, from the
+ * GGUF tokenizer.chat_template); other models get the simple
+ * "### {role}\n{text}\n\n" template.
  * Returns a malloc'd string. */
 static char *chat_to_prompt(cJSON *messages, const char *system_template,
                             int is_qwen, int is_granite, int is_mistral3,
-                            int is_deepseek2, size_t *out_len) {
+                            int is_deepseek2, int is_gemma4, size_t *out_len) {
     if (out_len) *out_len = 0;
+    /* Only qwen_chatml_build() reports the true byte length (it may carry
+     * interior NULs); the other builders use C strings. Fill *out_len from
+     * strlen() when a builder leaves it at 0 -- the caller sizes the token
+     * buffer from it (max_pt = prompt_len + max_tokens + ...), so a 0 here
+     * silently truncated long prompts to a handful of tokens. */
+#define CHAT_LEN(r) do { if (out_len && *out_len == 0 && (r)) *out_len = strlen(r); return (r); } while (0)
     if (is_qwen)
-        return qwen_chatml_build(messages, system_template, out_len);
+        CHAT_LEN(qwen_chatml_build(messages, system_template, out_len));
     if (is_granite)
-        return granite_chatml_build(messages, system_template);
+        CHAT_LEN(granite_chatml_build(messages, system_template));
     if (is_mistral3)
-        return mistral3_chat_build(messages, system_template);
+        CHAT_LEN(mistral3_chat_build(messages, system_template));
     if (is_deepseek2)
-        return deepseek2_chat_build(messages, system_template);
+        CHAT_LEN(deepseek2_chat_build(messages, system_template));
+    if (is_gemma4)
+        CHAT_LEN(gemma4_chat_build(messages, system_template));
     size_t total_len = 0;
     int n_msgs = cJSON_GetArraySize(messages);
 
@@ -3325,7 +3399,8 @@ static char *chat_to_prompt(cJSON *messages, const char *system_template,
         }
     }
 
-    return prompt;
+    CHAT_LEN(prompt);
+#undef CHAT_LEN
 }
 
 /* Prompt caching: find the shared prefix between `ptokens` (this request) and
@@ -3517,7 +3592,8 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
         chat_prompt = chat_to_prompt(messages, sys_template,
                                      model->config.is_qwen, model->config.is_granite,
                                      model->config.is_mistral3,
-                                     model->config.is_deepseek2, &prompt_len);
+                                     model->config.is_deepseek2,
+                                     model->config.is_gemma4, &prompt_len);
         if (!chat_prompt) {
             http_send(sock, 400, "application/json", "{\"error\":{\"message\":\"Failed to build prompt\"}}");
             cJSON_Delete(req);
