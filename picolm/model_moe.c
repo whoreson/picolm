@@ -444,6 +444,17 @@ void moe_forward_batch(model_t *m, run_state_t *s,
         moe_forward(m, s, (const float *)x_batch, residual_batch, lw);
         return;
     }
+    /* The routing map keeps at most 256 tokens per expert (mm_id: assigned[256])
+     * and the shared-expert buffers hold 256 tokens, so larger batches (the CPU
+     * prefill's 512-token chunks) are done in slices; tokens past 256 on one
+     * expert used to get no expert output and sh_gate/sh_up overflowed. */
+    if (n_tokens > 256) {
+        for (int t0 = 0; t0 < n_tokens; t0 += 256) {
+            const int k = n_tokens - t0 < 256 ? n_tokens - t0 : 256;
+            moe_forward_batch(m, s, x_batch + (size_t)t0 * dim, residual_batch + (size_t)t0 * dim, k, lw);
+        }
+        return;
+    }
 
     int saved_threads = tensor_get_n_threads();
     /* Phase 1-2: routing and quantization are lightweight, keep single-threaded */
