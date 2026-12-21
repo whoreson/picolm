@@ -2876,23 +2876,48 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                             /* MoE: page-lock the routed experts now, so the prefill's
                              * expert streaming (moe_batch_gpu) DMAs at full PCIe speed
                              * from the first prompt on; this also reads them in once.
-                             * PICOLM_GPU_MOE_PIN=0 leaves them pageable. */
+                             * PICOLM_GPU_MOE_PIN=0 leaves them pageable. Pinning is a
+                             * best-effort optimisation (cudaHostRegisterReadOnly is not
+                             * supported on Windows): the first failure stops the attempt,
+                             * the tensors stay pageable and the DMA still works. */
                             if (c->has_moe && c->n_expert > 0) {
                                 const char *e = getenv("PICOLM_GPU_MOE_PIN");
                                 if (!(e && atoi(e) == 0)) {
 #if defined(_WIN32) || defined(CLOCK_MONOTONIC)
                                     double t0 = pp_now();
 #endif
-                                    size_t pinned = 0;
+                                    size_t pinned = 0, pin_cap = (size_t)-1;
+#ifdef __linux__
+                                    {
+                                        /* Page-locked memory cannot be reclaimed: never pin
+                                         * past MemAvailable minus PICOLM_GPU_MOE_PIN_RESERVE_MB
+                                         * (default 6144), so a model larger than RAM + VRAM
+                                         * leaves the rest pageable instead of starving the
+                                         * system. */
+                                        const char *rs = getenv("PICOLM_GPU_MOE_PIN_RESERVE_MB");
+                                        const size_t res = (size_t)(rs ? atol(rs) : 6144) << 20;
+                                        FILE *mi = fopen("/proc/meminfo", "r");
+                                        if (mi) {
+                                            char ln[256]; unsigned long long kb = 0;
+                                            while (fgets(ln, sizeof ln, mi))
+                                                if (sscanf(ln, "MemAvailable: %llu kB", &kb) == 1) break;
+                                            fclose(mi);
+                                            if (kb) pin_cap = (size_t)kb * 1024 > res ? (size_t)kb * 1024 - res : 0;
+                                        }
+                                    }
+#endif
                                     for (int l = 0; l < c->n_layers - c->n_mtp_layers; l++) {
                                         const layer_weights_t *lw = &m->weights.layers[l];
                                         if (!lw->ffn_gate_exps || !lw->ffn_up_exps || !lw->ffn_down_exps) continue;
                                         size_t gs = (size_t)c->n_expert * c->n_ff_exp * gguf_type_row_size(lw->type_ffn_gate_exps, c->n_embd);
                                         size_t us = (size_t)c->n_expert * c->n_ff_exp * gguf_type_row_size(lw->type_ffn_up_exps, c->n_embd);
                                         size_t ds = (size_t)c->n_expert * c->n_embd * gguf_type_row_size(lw->type_ffn_down_exps, c->n_ff_exp);
-                                        if (picolm_gpu_pin_host(lw->ffn_gate_exps, gs)) pinned += gs;
-                                        if (picolm_gpu_pin_host(lw->ffn_up_exps, us)) pinned += us;
-                                        if (picolm_gpu_pin_host(lw->ffn_down_exps, ds)) pinned += ds;
+                                        if (pinned + gs + us + ds > pin_cap) break;
+                                        int np_ = 0;
+                                        if (picolm_gpu_pin_host(lw->ffn_gate_exps, gs)) { pinned += gs; np_++; }
+                                        if (picolm_gpu_pin_host(lw->ffn_up_exps, us)) { pinned += us; np_++; }
+                                        if (picolm_gpu_pin_host(lw->ffn_down_exps, ds)) { pinned += ds; np_++; }
+                                        if (np_ != 3) break;   /* pinning not available here */
                                     }
 #if defined(_WIN32) || defined(CLOCK_MONOTONIC)
                                     double t1 = pp_now();

@@ -3190,6 +3190,12 @@ __global__ void picolm_glm5_swiglu_kernel(float *g, const float *u, size_t n, fl
  * Returns 1 on success; on failure the range stays pageable. */
 extern "C" int picolm_gpu_pin_host(const void *p, size_t n) {
     if (!p || !n) return 0;
+#ifdef _WIN32
+    /* cudaHostRegisterReadOnly is not supported on Windows (the call fails
+     * with "out of memory"); the mapping stays pageable and the DMA still
+     * works, slower. Say nothing: this is not an error worth a line per tensor. */
+    return 0;
+#else
     const uintptr_t a = (uintptr_t)p & ~(uintptr_t)4095, b = ((uintptr_t)p + n + 4095) & ~(uintptr_t)4095;
 #ifdef __HIP__
     const unsigned fl = hipHostRegisterReadOnly;
@@ -3203,6 +3209,7 @@ extern "C" int picolm_gpu_pin_host(const void *p, size_t n) {
         return 0;
     }
     return 1;
+#endif
 }
 
 static int moe_plain_type(int qt) {
