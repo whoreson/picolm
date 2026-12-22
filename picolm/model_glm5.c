@@ -4185,16 +4185,14 @@ static int g5s_on;
 static picolm_gpu_tensor_t *g5s_views[96];
 static int g5s_nviews;
 
-/* Weight types picolm_gpu_matmul_dev() multiplies (its generic kernel's list). */
-static int g5d_type_ok(gguf_type_t t) {
-    switch ((int)t) {
-    case 0: case 1: case 30: case 2: case 3: case 6: case 7: case 8: case 10: case 11: case 12: case 13: case 14:
-    case 20: case 41: case 42: case 133: case 141: return 1;
-    case 203: return 1;   /* Q8_0_R8: picolm_gpu_tensor_upload() repacks it to Q8_0 */
-    default: return 0;
-    }
-}
-
+/* No type whitelist here: whether a quant type can be uploaded (and repacked
+ * on the way in, e.g. Q8_0_R8 -> Q8_0) and multiplied on the device is the
+ * backend's knowledge (picolm_gpu_tensor_upload / picolm_gpu_matmul_dev), and
+ * depends on the GPU and build as much as on the type.  The model-side gates
+ * are geometry only (g5d: n < 64), then the upload is simply tried -- as the
+ * generic GPU pipeline in model_core.c does.  A hand-written type list here
+ * went stale twice: Q8_0_R8 (203) and IQ6_K (141) were rejected before the
+ * backend's own handling could run. */
 static int g5d_bad(const void *W, gguf_type_t qt, int n, int d, int *ok) {
     fprintf(stderr, "INFO: GLM-5 GPU decode: no GPU weight for %stype %d, %d -> %d\n",
             W ? "" : "a missing tensor, ", (int)qt, n, d);
@@ -4210,7 +4208,7 @@ static picolm_gpu_tensor_t *g5s_add(picolm_gpu_tensor_t *t) {
 
 static picolm_gpu_tensor_t *g5d_w(const void *W, gguf_type_t qt, int n, int d, int *ok) {
     if (!*ok) return NULL;
-    if (!W || !g5d_type_ok(qt) || n < 64) { g5d_bad(W, qt, n, d, ok); return NULL; }
+    if (!W || n < 64) { g5d_bad(W, qt, n, d, ok); return NULL; }
     if (g5s_on) {
         /* -ngl streamed layer: a fresh upload into the stash (never the registry) */
         picolm_gpu_tensor_t *t = NULL;
@@ -4228,12 +4226,14 @@ static picolm_gpu_tensor_t *g5d_w(const void *W, gguf_type_t qt, int n, int d, i
  * the same heads on the CPU, with the head-0 slice at the same pointer. */
 static picolm_gpu_tensor_t *g5d_heads(const void *W, gguf_type_t qt, int NH, int n, int d, int *ok) {
     if (!*ok) return NULL;
-    const int plain = qt == 0 || qt == 1 || qt == 2 || qt == 8 || (qt >= 10 && qt <= 14) || (int)qt == 203;   /* Q8_0_R8: repacked to Q8_0 at upload */
     /* BF16 k_b/v_b (as some Q4_K_M files ship them): the grouped GEMVs and the
      * prefill's per-head GEMMs have no BF16 kernels, so the device copy is
      * Q8_0, quantised here once (the activations are int8 on those paths anyway). */
     const int bf16 = (int)qt == 30 && n % 32 == 0;
-    if (!W || !(plain || bf16) || n < 64) { g5d_bad(W, qt, n, d, ok); return NULL; }
+    /* Other types: the upload decides whether the device can take them (and
+     * repacks some at upload); picolm_gpu_matmul_dev_grouped() re-checks the
+     * device qtype it can multiply per head. */
+    if (!W || n < 64) { g5d_bad(W, qt, n, d, ok); return NULL; }
     picolm_gpu_tensor_t *t = NULL;
     if (bf16) {
         const size_t rows = (size_t)NH * d, rb = gguf_type_row_size(GGUF_TYPE_Q8_0, n);

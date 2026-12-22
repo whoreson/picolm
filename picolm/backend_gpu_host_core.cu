@@ -3514,9 +3514,15 @@ extern "C" int picolm_gpu_pin_host(const void *p, size_t n) {
 }
 
 /* Expert types the grouped GEMMs (and the per-expert streaming path) can use.
+ * These are DEVICE-layout types: what the MoE expert streaming
+ * (picolm_gpu_moe_experts: the expert tensor's bytes are copied into a device
+ * buffer raw -- no picolm_gpu_tensor_upload, no repack), the grouped per-head
+ * GEMV and the MoE expert loops multiply.  Checked on the uploaded tensor's
+ * qtype (Q8_0_R8 (203) is Q8_0 (8) after the upload), not on the GGUF type.
  * Must stay a SUPERSET of what picolm_gpu_moe_decode_supported() accepts:
  * model_load only uploads an expert tensor to VRAM if the decode accepts it,
- * and then both prefill and decode must be able to run it. */
+ * and then both prefill and decode must be able to run it (IQ6_K (141) is in
+ * kquant_which()'s list, so it is here too). */
 static int moe_plain_type(int qt) {
     return qt == 0 || qt == 1 || qt == 2 || qt == 8 || qt == 10 || qt == 11 ||
            qt == 12 || qt == 13 || qt == 14 || qt == 141;   /* 141: IQ6_K (GLM-5.3-Flash IQ6_K experts) */
