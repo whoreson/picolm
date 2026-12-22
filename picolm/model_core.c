@@ -5316,8 +5316,108 @@ static size_t weight_tensor_bytes(int nrows, int ncols, gguf_type_t type) {
     return row_bytes * (size_t)nrows;
 }
 
+/* ---- GLM-5 per-layer weight list (for --mem: the byte count and the pinning
+ * ranges) ----
+ *
+ * GLM-5's KDA / MLA / hyper-connection / indexer tensors live in
+ * w->glm5[layer], not in the llama-shaped layer_weights_t fields, so the
+ * generic accounting either misses them or uses the wrong shapes (attn_q is
+ * [n_embd, kda_d_inner], not [n_embd, n_heads*head_dim]).  Each entry is a
+ * tensor pointer and its size in bytes, in GGUF layout; shapes as the loader
+ * records them (and as g5d_layer_stream_bytes() in model_glm5.c sizes the GPU
+ * uploads).  Returns the number of entries written (<= max). */
+typedef struct { const void *ptr; size_t bytes; } pin_range_t;
+static int glm5_layer_ranges(const model_t *m, int layer, pin_range_t *out, int max) {
+    const model_config_t *c = &m->config;
+    if (!c->is_glm5 || !m->weights.glm5 || layer < 0 || layer >= c->n_layers) return 0;
+    const layer_weights_t *lw = &m->weights.layers[layer];
+    const glm5_layer_weights_t *g = &m->weights.glm5[layer];
+    const int D = c->n_embd, NH = c->n_heads, S = c->glm5_hc, M = (2 + S) * S;
+    const int H = c->glm5_n_kda_heads, KD = c->glm5_kda_dim;
+    const int DI = c->glm5_kda_d_inner > 0 ? c->glm5_kda_d_inner : H * KD;
+    const int QL = c->glm5_q_lora, KVL = c->glm5_kv_lora, MHD = c->glm5_mla_head_dim;
+    const int CK = c->ssm_d_conv, NE = c->n_expert, SFF = c->n_ff_shexp;
+    int n = 0;
+#define RANGE2(p, nrows, ncols, qt) do { if ((p) && n < max) { \
+        out[n].ptr = (p); out[n].bytes = weight_tensor_bytes((nrows), (ncols), (qt)); n++; } } while (0)
+#define RANGEV(p, nfloats) do { if ((p) && n < max) { \
+        out[n].ptr = (p); out[n].bytes = (size_t)(nfloats) * sizeof(float); n++; } } while (0)
+    /* norms */
+    RANGEV(lw->attn_norm, D);
+    RANGEV(lw->post_attn_norm, D);
+    RANGE2(g->hc_attn_fn, M, S * D, g->type_hc_attn_fn);
+    RANGE2(g->hc_ffn_fn, M, S * D, g->type_hc_ffn_fn);
+    RANGEV(g->hc_attn_base, M);
+    RANGEV(g->hc_ffn_base, M);
+    RANGEV(g->hc_attn_scale, 3);
+    RANGEV(g->hc_ffn_scale, 3);
+    if (c->glm5_layer_mla_ord[layer] >= 0) {
+        /* MLA: q_a, q_b, kv_a, k_b/v_b (3-D per-head), attn_output, the norms */
+        RANGE2(g->mla_q_a, QL, D, g->type_mla_q_a);
+        RANGE2(g->mla_q_b, NH * MHD, QL, g->type_mla_q_b);
+        RANGE2(g->mla_kv_a_mqa, KVL, D, g->type_mla_kv_a_mqa);
+        RANGE2(g->mla_k_b, NH * KVL, MHD, g->type_mla_k_b);
+        RANGE2(g->mla_v_b, NH * MHD, KVL, g->type_mla_v_b);
+        RANGE2(lw->attn_output, D, NH * MHD, lw->type_attn_output);
+        RANGEV(g->mla_q_a_norm, QL);
+        RANGEV(g->mla_kv_a_norm, KVL);
+        /* DSA indexer (optional) */
+        RANGE2(g->idx_proj, c->glm5_idx_nh, D, g->type_idx_proj);
+        RANGE2(g->idx_attn_k, c->glm5_idx_dim, D, g->type_idx_attn_k);
+        RANGE2(g->idx_q_b, D, c->glm5_idx_dim, g->type_idx_q_b);
+        RANGE2(g->idx_gate, c->glm5_idx_dim, D, g->type_idx_gate);
+        RANGE2(g->idx_ape, c->glm5_idx_kpool, c->glm5_idx_dim, g->type_idx_ape);
+        RANGEV(g->idx_k_norm_w, c->glm5_idx_dim);
+        RANGEV(g->idx_k_norm_b, c->glm5_idx_dim);
+    } else {
+        /* KDA: q/k/v, f_a/f_b, g_a/g_b, beta, attn_output, conv, bias, a, norm */
+        RANGE2(lw->attn_q, DI, D, lw->type_attn_q);
+        RANGE2(lw->attn_k, DI, D, lw->type_attn_k);
+        RANGE2(lw->attn_v, DI, D, lw->type_attn_v);
+        RANGE2(g->kda_f_a, KD, D, g->type_kda_f_a);
+        RANGE2(g->kda_f_b, DI, KD, g->type_kda_f_b);
+        RANGE2(g->kda_g_a, KD, D, g->type_kda_g_a);
+        RANGE2(g->kda_g_b, DI, KD, g->type_kda_g_b);
+        RANGE2(g->kda_beta, H, D, g->type_kda_beta);
+        RANGE2(lw->attn_output, D, DI, lw->type_attn_output);
+        RANGEV(g->kda_conv_q, CK * DI);
+        RANGEV(g->kda_conv_k, CK * DI);
+        RANGEV(g->kda_conv_v, CK * DI);
+        RANGEV(g->kda_dt_bias, DI);
+        RANGEV(g->kda_a, H);
+        RANGEV(g->kda_norm, KD);
+    }
+    if (layer < c->n_layer_dense_lead) {
+        RANGE2(lw->ffn_gate, c->n_ffn, D, lw->type_ffn_gate);
+        RANGE2(lw->ffn_up, c->n_ffn, D, lw->type_ffn_up);
+        RANGE2(lw->ffn_down, D, c->n_ffn, lw->type_ffn_down);
+    } else {
+        RANGE2(lw->ffn_gate_inp, NE, D, lw->type_ffn_gate_inp);
+        RANGEV(g->exp_probs_b, NE);
+        if (lw->ffn_gate_exps)
+            RANGE2(lw->ffn_gate_exps, (size_t)c->n_ff_exp * NE, D, lw->type_ffn_gate_exps);
+        if (lw->ffn_up_exps)
+            RANGE2(lw->ffn_up_exps, (size_t)c->n_ff_exp * NE, D, lw->type_ffn_up_exps);
+        if (lw->ffn_down_exps)
+            RANGE2(lw->ffn_down_exps, (size_t)D * NE, c->n_ff_exp, lw->type_ffn_down_exps);
+        if (lw->ffn_gate_shexp) RANGE2(lw->ffn_gate_shexp, SFF, D, lw->type_ffn_gate_shexp);
+        if (lw->ffn_up_shexp)   RANGE2(lw->ffn_up_shexp, SFF, D, lw->type_ffn_up_shexp);
+        if (lw->ffn_down_shexp) RANGE2(lw->ffn_down_shexp, D, SFF, lw->type_ffn_down_shexp);
+    }
+#undef RANGE2
+#undef RANGEV
+    return n;
+}
+
 /* Compute the total byte size for one layer's weight tensors. */
 static size_t layer_weight_bytes(const model_t *m, int layer) {
+    if (m->config.is_glm5) {
+        pin_range_t pr[48];
+        const int n = glm5_layer_ranges(m, layer, pr, (int)(sizeof pr / sizeof pr[0]));
+        size_t t = 0;
+        for (int i = 0; i < n; i++) t += pr[i].bytes;
+        return t;
+    }
     const model_config_t *c = &m->config;
     const layer_weights_t *lw = &m->weights.layers[layer];
     int q_dim = c->n_heads * c->head_dim;
@@ -5435,7 +5535,7 @@ static const uint8_t *page_align_down(const uint8_t *p) {
  *
  * Returns the number of layers locked, or 0 on failure. */
 int model_lock_layers(model_t *m, size_t mem_bytes) {
-#if defined(_WIN32) || defined(PICOLM_DOS)
+#ifdef PICOLM_DOS
     (void)m; (void)mem_bytes;
     return 0;
 }
@@ -5489,10 +5589,10 @@ int model_lock_layers(model_t *m, size_t mem_bytes) {
      * The GGUF may not store tensors contiguously, so we lock per-tensor
      * ranges individually to avoid locking gaps. */
     int n_ranges = 0;
-    const uint8_t *ranges_start[200];
-    const uint8_t *ranges_end[200];
-    size_t ranges_size[200];
-    #define NR_MAX 200
+    const uint8_t *ranges_start[1024];
+    const uint8_t *ranges_end[1024];
+    size_t ranges_size[1024];
+    #define NR_MAX 1024
 
     /* Helper: add a tensor range */
     #define ADD_RANGE(ptr, sz) do { \
@@ -5515,6 +5615,12 @@ int model_lock_layers(model_t *m, size_t mem_bytes) {
     int q_dim = c->n_heads * c->head_dim;
     int kv_dim = c->n_kv_heads * c->head_dim;
     for (int l = 0; l < layers_locked; l++) {
+        if (c->is_glm5) {
+            pin_range_t pr[48];
+            const int np = glm5_layer_ranges(m, l, pr, (int)(sizeof pr / sizeof pr[0]));
+            for (int i = 0; i < np; i++) ADD_RANGE(pr[i].ptr, pr[i].bytes);
+            continue;
+        }
         const layer_weights_t *lw = &m->weights.layers[l];
         ADD_RANGE(lw->attn_norm, lw->attn_norm ? weight_tensor_bytes(1, c->n_embd, lw->type_attn_norm) : 0);
         ADD_RANGE(lw->attn_q, lw->attn_q ? weight_tensor_bytes(q_dim, c->n_embd, lw->type_attn_q) : 0);
@@ -5601,13 +5707,21 @@ int model_lock_layers(model_t *m, size_t mem_bytes) {
          * ERROR_WORKING_SET_QUOTA. SetProcessWorkingSetSize with 0x7FFFFFFF
          * means "no limit from Windows" - the OS still respects physical memory. */
         if (!got_lock_priv) {
-            /* MAXIMUM_INTEGER32 (0x7FFFFFFF) is the sentinel meaning "no
-             * upper limit" for the working set. This does NOT require
-             * SE_INCREASE_QUOTA_NAME. Without it, VirtualLock fails with
-             * ERROR_WORKING_SET_QUOTA (1453) because the default quota is
-             * very small on non-admin accounts. */
-            SetProcessWorkingSetSize(GetCurrentProcess(),
-                                     (SIZE_T)0x7FFFFFFF, (SIZE_T)0x7FFFFFFF);
+            /* Without SE_LOCK_MEMORY_NAME VirtualLock is capped by the process's
+             * working set: the 0x7FFFFFFF "no limit" sentinel only lets ~1-2 GB
+             * be locked (measured: 1 GB ok, 2 GB ERROR_WORKING_SET_QUOTA 1453).
+             * SetProcessWorkingSetSize(min, max) with explicit sizes raises the
+             * cap without any privilege (measured: 20 GB locked with a 24 GB
+             * working set on the 86 GB box).  max must be >= the total locked,
+             * min large enough for the OS to keep the pages in the working set:
+             * size both to the --mem budget plus slack. */
+            SIZE_T ws = (SIZE_T)mem_bytes + ((SIZE_T)512 << 20);
+            if (!SetProcessWorkingSetSize(GetCurrentProcess(), ws, ws)) {
+                SIZE_T cur = ws;
+                (void)cur;
+                fprintf(stderr, "Lock: SetProcessWorkingSetSize(%.1f GB) failed (error %lu)\n",
+                        (double)ws / (1024.0 * 1024.0 * 1024.0), (unsigned long)GetLastError());
+            }
         }
     }
 #endif
@@ -5646,7 +5760,7 @@ int model_lock_layers(model_t *m, size_t mem_bytes) {
 
 /* Unlock previously pinned weight layers. */
 int model_unlock_layers(model_t *m) {
-#if defined(_WIN32) || defined(PICOLM_DOS)
+#ifdef PICOLM_DOS
     (void)m;
     return 0;
 }
@@ -5657,9 +5771,9 @@ int model_unlock_layers(model_t *m) {
 
     /* Re-compute the ranges (same logic as lock, then munmap) */
     int n_ranges = 0;
-    const uint8_t *ranges_start[200];
-    const uint8_t *ranges_end[200];
-    #define NR_MAX 200
+    const uint8_t *ranges_start[1024];
+    const uint8_t *ranges_end[1024];
+    #define NR_MAX 1024
     #define ADD_RANGE(ptr, sz) do { \
         size_t _sz = (sz); \
         if (ptr && _sz > 0 && n_ranges < NR_MAX) { \
@@ -5677,6 +5791,12 @@ int model_unlock_layers(model_t *m) {
     int q_dim = c->n_heads * c->head_dim;
     int kv_dim = c->n_kv_heads * c->head_dim;
     for (int l = 0; l < m->locked_layers; l++) {
+        if (c->is_glm5) {
+            pin_range_t pr[48];
+            const int np = glm5_layer_ranges(m, l, pr, (int)(sizeof pr / sizeof pr[0]));
+            for (int i = 0; i < np; i++) ADD_RANGE(pr[i].ptr, pr[i].bytes);
+            continue;
+        }
         const layer_weights_t *lw = &m->weights.layers[l];
         ADD_RANGE(lw->attn_norm, lw->attn_norm ? weight_tensor_bytes(1, c->n_embd, lw->type_attn_norm) : 0);
         ADD_RANGE(lw->attn_q, lw->attn_q ? weight_tensor_bytes(q_dim, c->n_embd, lw->type_attn_q) : 0);
