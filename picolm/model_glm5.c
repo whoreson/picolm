@@ -2883,6 +2883,7 @@ static void glm5_moe_ffn_ex(const model_t *m, const glm5_layer_weights_t *gw,
         for (int i = 0; i < NE; i++) {
             if (logits[i] > bv) { bv = logits[i]; best = i; }
         }
+        if (best < 0) best = 0;
         sel[k] = best;
         logits[best] = -1e30f;  /* remove from further selection */
     }
@@ -3155,6 +3156,7 @@ static void glm5_moe_ffn_batch_ref(const model_t *m, const glm5_layer_weights_t 
             int best = -1; float bv = -1e30f;
             for (int i = 0; i < NE; i++)
                 if (logits[i] > bv) { bv = logits[i]; best = i; }
+            if (best < 0) best = 0;
             sel_all[t*AK + k] = best;
             logits[best] = -1e30f;
         }
@@ -3348,6 +3350,7 @@ static void ep_route_task(int t, void *vp) {
     for (int k = 0; k < AK; k++) {
         int best = -1; float bv = -1e30f;
         for (int i = 0; i < NE; i++) if (logits[i] > bv) { bv = logits[i]; best = i; }
+        if (best < 0) best = 0;
         sel[k] = best;
         logits[best] = -1e30f;
     }
@@ -3585,6 +3588,9 @@ static int glm5_moe_ffn_batch_ep_any(const model_t *m, const glm5_layer_weights_
         for (int k = 0; k < AK; k++) {
             int best = -1; float bv = -1e30f;
             for (int i = 0; i < NE; i++) if (sel_logits[i] > bv) { bv = sel_logits[i]; best = i; }
+            /* Guard: if all sel_logits are NaN/invalid, best stays -1.
+             * Clamp to expert 0 to avoid out-of-bounds access. */
+            if (best < 0) best = 0;
             sl[k] = best; sel_logits[best] = -1e30f; sel_count[best]++;
         }
         float sum = 0.f;

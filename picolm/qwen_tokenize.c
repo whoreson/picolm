@@ -457,6 +457,320 @@ static int pretok_next_gpt2(const char *s, int n) {
     }
 }
 
+/* ---- Kimi K2 pretokenizer ----
+ *
+ * Based on the regex from tokenization_kimi.py (Kimi K2):
+ *   [\p{Han}]+
+ * | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*
+ *               [\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+
+ *               (?i:'s|'t|'re|'ve|'m|'ll|'d)?
+ * | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+
+ *               [\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*
+ *               (?i:'s|'t|'re|'ve|'m|'ll|'d)?
+ * | \p{N}{1,3}
+ * |  ?[^\s\p{L}\p{N}]+[\r\n]*
+ * | \s*[\r\n]+
+ * | \s+(?!\S)
+ * | \s+
+ *
+ * Helper: is the codepoint a Han (CJK) ideograph? */
+static int is_han(uint32_t cp) {
+    /* CJK Unified Ideographs + extensions */
+    if (cp >= 0x4E00 && cp <= 0x9FFF) return 1;
+    if (cp >= 0x3400 && cp <= 0x4DBF) return 1;  /* Ext-A */
+    if (cp >= 0x20000 && cp <= 0x2A6DF) return 1; /* Ext-B */
+    if (cp >= 0x2A700 && cp <= 0x2B73F) return 1; /* Ext-C */
+    if (cp >= 0x2B740 && cp <= 0x2B81F) return 1; /* Ext-D */
+    if (cp >= 0x2B820 && cp <= 0x2CEAF) return 1; /* Ext-E */
+    if (cp >= 0xF900 && cp <= 0xFAFF) return 1;   /* Compatibility */
+    if (cp >= 0x2F800 && cp <= 0x2FA1F) return 1;  /* Ext-G */
+    return 0;
+}
+
+/* Is this codepoint Lu|Lt|Lm|Lo|M (upper-like), excluding Han? */
+/* Kimi K2 pretokenizer: upper-like = Lu (uppercase) or shared (Lo/Lm/M).
+ * lower-like = Ll (lowercase) or shared (Lo/Lm/M).
+ * For camelCase splitting, we need Lu vs Ll distinction.
+ * For non-Latin scripts (Lo) and combining marks (M), both apply. */
+static int is_Lu(uint32_t cp) {
+    /* Main uppercase ranges: Latin, Greek, Cyrillic, Georgian, Armenian, Fullwidth */
+    if (cp >= 0x0041 && cp <= 0x005A) return 1;
+    if (cp >= 0x00C0 && cp <= 0x00D6) return 1;
+    if (cp >= 0x00D8 && cp <= 0x00DE) return 1;
+    if (cp >= 0x0100 && cp <= 0x0136) return 1; /* Latin Extended-A/B upper (broad) */
+    if (cp >= 0x0139 && cp <= 0x0147) return 1;
+    if (cp >= 0x014A && cp <= 0x0178) return 1;
+    if (cp >= 0x0179 && cp <= 0x0179) return 1;
+    if (cp >= 0x017B && cp <= 0x017D) return 1;
+    if (cp >= 0x0181 && cp <= 0x0182) return 1;
+    if (cp >= 0x0184 && cp <= 0x0186) return 1;
+    if (cp >= 0x0187 && cp <= 0x0189) return 1;
+    if (cp >= 0x018B && cp <= 0x018B) return 1;
+    if (cp >= 0x018E && cp <= 0x018F) return 1;
+    if (cp >= 0x0391 && cp <= 0x03A1) return 1; /* Greek upper */
+    if (cp >= 0x03A3 && cp <= 0x03AB) return 1;
+    if (cp >= 0x03CF && cp <= 0x03CF) return 1;
+    if (cp >= 0x03D0 && cp <= 0x03D7) return 1;
+    if (cp >= 0x03DA && cp <= 0x03F4) return 1;
+    if (cp >= 0x03F7 && cp <= 0x03FB) return 1;
+    if (cp >= 0x03FD && cp <= 0x03FF) return 1;
+    if (cp >= 0x0410 && cp <= 0x042F) return 1; /* Cyrillic upper */
+    if (cp >= 0x048A && cp <= 0x0527) return 1; /* Cyrillic extended upper */
+    if (cp >= 0x0531 && cp <= 0x0556) return 1; /* Armenian */
+    if (cp >= 0x10A0 && cp <= 0x10C5) return 1; /* Georgian upper */
+    if (cp >= 0x10C7 && cp <= 0x10C7) return 1;
+    if (cp >= 0x10CD && cp <= 0x10CD) return 1;
+    if (cp >= 0x13A0 && cp <= 0x13F5) return 1; /* Ethiopic */
+    if (cp >= 0xFF21 && cp <= 0xFF3A) return 1; /* Fullwidth A-Z */
+    return 0;
+}
+static int is_Ll(uint32_t cp) {
+    /* Main lowercase ranges: Latin, Greek, Cyrillic, Georgian, Fullwidth */
+    if (cp >= 0x0061 && cp <= 0x007A) return 1;
+    if (cp >= 0x00B5 && cp <= 0x00B5) return 1;
+    if (cp >= 0x00DF && cp <= 0x00F6) return 1;
+    if (cp >= 0x00F8 && cp <= 0x00FF) return 1;
+    if (cp >= 0x0130 && cp <= 0x0133) return 1; /* Latin Extended lower (broad) */
+    if (cp >= 0x0135 && cp <= 0x0149) return 1;
+    if (cp >= 0x014B && cp <= 0x0172) return 1;
+    if (cp >= 0x0174 && cp <= 0x0176) return 1;
+    if (cp >= 0x0178 && cp <= 0x017E) return 1;
+    if (cp >= 0x017F && cp <= 0x0180) return 1;
+    if (cp >= 0x0183 && cp <= 0x0183) return 1;
+    if (cp >= 0x0185 && cp <= 0x0185) return 1;
+    if (cp >= 0x0188 && cp <= 0x0188) return 1;
+    if (cp >= 0x018C && cp <= 0x018D) return 1;
+    if (cp >= 0x018F && cp <= 0x018F) return 1;
+    if (cp >= 0x0192 && cp <= 0x0192) return 1;
+    if (cp >= 0x03B1 && cp <= 0x03C9) return 1; /* Greek lower */
+    if (cp >= 0x03D1 && cp <= 0x03D1) return 1;
+    if (cp >= 0x03D5 && cp <= 0x03D7) return 1;
+    if (cp >= 0x03F0 && cp <= 0x03F1) return 1;
+    if (cp >= 0x03F5 && cp <= 0x03F6) return 1;
+    if (cp >= 0x0430 && cp <= 0x044F) return 1; /* Cyrillic lower */
+    if (cp >= 0x0450 && cp <= 0x045F) return 1; /* Cyrillic extended lower */
+    if (cp >= 0x0461 && cp <= 0x04C1) return 1;
+    if (cp >= 0x04CF && cp <= 0x04F5) return 1;
+    if (cp >= 0x04F8 && cp <= 0x04F9) return 1;
+    if (cp >= 0x0561 && cp <= 0x0587) return 1; /* Armenian lower */
+    if (cp >= 0x10D0 && cp <= 0x10F5) return 1; /* Georgian lower */
+    if (cp == 0x10F7) return 1;
+    if (cp >= 0x10FD && cp <= 0x10FF) return 1;
+    if (cp >= 0xFF41 && cp <= 0xFF5A) return 1; /* Fullwidth a-z */
+    return 0;
+}
+/* Is this codepoint "upper-like" for the Kimi K2 regex?
+ * Upper-like = Lu (uppercase) OR shared (Lo/Lm/M, non-Han).
+ * These can start EITHER pattern 2 or pattern 3. */
+static int is_kimi_upper_like(uint32_t cp) {
+    if (is_han(cp)) return 0;
+    if (is_Lu(cp)) return 1;
+    /* Shared: Lo, Lm, M (non-Han, non-Lu, non-Ll letters and marks) */
+    if (is_L(cp) || is_M(cp)) return 1;
+    return 0;
+}
+/* Is this codepoint "lower-like" for the Kimi K2 regex?
+ * Lower-like = Ll (lowercase) OR shared (Lo/Lm/M, non-Han). */
+static int is_kimi_lower_like(uint32_t cp) {
+    if (is_han(cp)) return 0;
+    if (is_Ll(cp)) return 1;
+    /* Shared: Lo, Lm, M (non-Han, non-Lu, non-Ll letters and marks) */
+    if (is_L(cp) || is_M(cp)) return 1;
+    return 0;
+}
+
+/* Check for English contractions: 's, 't, 're, 've, 'm, 'll, 'd (case-insensitive) */
+static int kimi_contraction(const char *s, int n) {
+    if (n >= 3 && s[0] == '\'') {
+        char c1 = s[1] | 0x20;
+        if (n >= 4 && ((s[1] == 'r' && s[2] == 'e') ||
+                       (s[1] == 'v' && s[2] == 'e') ||
+                       (s[1] == 'l' && s[2] == 'l'))) return 3;
+        if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
+    }
+    return 0;
+}
+
+static int pretok_next_kimi_k2(const char *s, int n) {
+    if (n <= 0) return 0;
+
+    int cp, adv = utf8_next(s, n, &cp);
+
+    /* Pattern 1: [\p{Han}]+ - Chinese characters */
+    if (is_han(cp)) {
+        int j = adv;
+        while (j < n) {
+            int c2, a2 = utf8_next(s + j, n - j, &c2);
+            if (!is_han(c2)) break;
+            j += a2;
+        }
+        return j;
+    }
+
+    /* Pattern 2 & 3: letter words with optional contractions.
+     * Pattern 2: [prefix]? [UPPER-LIKE]* [LOWER-LIKE]+ [contraction]?
+     * Pattern 3: [prefix]? [UPPER-LIKE]+ [LOWER-LIKE]* [contraction]?
+     * prefix = [^\r\n\p{L}\p{N}]?
+     * UPPER-LIKE = Lu|Lt|Lm|Lo|M minus Han
+     * LOWER-LIKE = Ll|Lm|Lo|M minus Han
+     * Both share Lm|Lo|M (non-case letters + marks). The distinction is
+     * Lu (uppercase) vs Ll (lowercase). */
+    {
+        /* Determine the start offset (0 = direct letter, >0 = after prefix char) */
+        int letter_start = -1;
+
+        if (is_kimi_upper_like(cp) || is_kimi_lower_like(cp)) {
+            /* Current char is a letter (upper-like or lower-like) */
+            letter_start = 0;
+        } else if (!is_L(cp) && !is_N(cp) && cp != '\r' && cp != '\n' && cp != 0) {
+            /* Possible prefix char: check if next char is a letter */
+            if (adv < n) {
+                int c2, a2 = utf8_next(s + adv, n - adv, &c2);
+                if (is_kimi_upper_like(c2) || is_kimi_lower_like(c2)) {
+                    letter_start = adv + a2;
+                }
+            }
+        }
+
+        if (letter_start >= 0) {
+            /* Consume upper-like chars, then lower-like chars.
+             * We need at least one upper-like OR one lower-like to match.
+             * Pattern 3: UPPER+LOWER*  (need at least 1 upper)
+             * Pattern 2: UPPER*LOWER+  (need at least 1 lower)
+             * We greedily consume both, then check which pattern matched. */
+            int j = (letter_start == 0) ? adv : letter_start;
+            int has_upper = 0, has_lower = 0;
+
+            /* First pass: consume all upper-like chars */
+            while (j < n) {
+                int c2, a2 = utf8_next(s + j, n - j, &c2);
+                if (is_kimi_upper_like(c2)) {
+                    has_upper = 1;
+                    j += a2;
+                } else if (is_kimi_lower_like(c2)) {
+                    break; /* switch to lower phase */
+                } else {
+                    break;
+                }
+            }
+            /* Second pass: consume all lower-like chars */
+            while (j < n) {
+                int c2, a2 = utf8_next(s + j, n - j, &c2);
+                if (is_kimi_lower_like(c2)) {
+                    has_lower = 1;
+                    j += a2;
+                } else {
+                    break;
+                }
+            }
+
+            /* Valid match: need upper-like OR lower-like (pattern 2 or 3) */
+            if (has_upper || has_lower) {
+                /* Check for trailing contraction */
+                int cl = kimi_contraction(s + j, n - j);
+                if (cl > 0) j += cl;
+                return j;
+            }
+        }
+    }
+
+    /* Pattern 4: \p{N}{1,3} - 1-3 digit numbers */
+    if (is_N(cp)) {
+        int j = adv;
+        int count = 1;
+        while (j < n) {
+            int c2, a2 = utf8_next(s + j, n - j, &c2);
+            if (!is_N(c2)) break;
+            j += a2;
+            count++;
+            if (count >= 3) {
+                /* Emit this chunk of 3, then restart */
+                return j;
+            }
+        }
+        return j;
+    }
+
+    /* Pattern 5:  ?[^\s\p{L}\p{N}]+[\r\n]* - optional space + non-word chars + optional newlines */
+    {
+        int j = 0;
+        int cp_check = cp;
+        if (cp == ' ') {
+            j = adv;
+            if (j < n) {
+                int c2;
+                utf8_next(s + j, n - j, &c2);
+                cp_check = c2;
+            }
+        }
+        /* Check if cp_check (or next char after space) is non-whitespace, non-letter, non-number */
+        if (cp_check && !is_WS(cp_check) && !is_L(cp_check) && !is_N(cp_check)) {
+            int pj = j;
+            while (pj < n) {
+                int c2, a2 = utf8_next(s + pj, n - pj, &c2);
+                if (is_WS(c2) || is_L(c2) || is_N(c2)) break;
+                pj += a2;
+            }
+            /* Match optional [\r\n]* */
+            while (pj < n) {
+                int c2, a2 = utf8_next(s + pj, n - pj, &c2);
+                if (c2 != '\r' && c2 != '\n') break;
+                pj += a2;
+            }
+            return pj;
+        }
+    }
+
+    /* Count whitespace characters for patterns 6-8 */
+    int num_ws = 0;
+    int last_rn = 0;
+    {
+        int j = 0;
+        while (j < n) {
+            int c2, a2 = utf8_next(s + j, n - j, &c2);
+            if (!is_WS(c2)) break;
+            if (c2 == '\r' || c2 == '\n') last_rn = j + a2;
+            j += a2;
+            num_ws++;
+        }
+    }
+
+    /* Pattern 6: \s*[\r\n]+ - whitespace containing newlines */
+    if (last_rn > 0) {
+        /* Find end of the whitespace+newline run */
+        int j = last_rn;
+        while (j < n) {
+            int c2, a2 = utf8_next(s + j, n - j, &c2);
+            if (!is_WS(c2)) break;
+            if (c2 != '\r' && c2 != '\n') break;
+            j += a2;
+        }
+        return j;
+    }
+
+    /* Pattern 7: \s+(?!\S) - trailing whitespace (only if not at end, then pattern 8) */
+    if (num_ws > 1) {
+        int j = 0;
+        while (j < n) { int c2, a2 = utf8_next(s + j, n - j, &c2); if (!is_WS(c2)) break; j += a2; }
+        if (j >= n) return j; /* truly trailing */
+        /* Not trailing - fall through to pattern 8 */
+    }
+
+    /* Pattern 8: \s+ - general whitespace */
+    if (is_WS(cp)) {
+        int j = adv;
+        while (j < n) {
+            int c2, a2 = utf8_next(s + j, n - j, &c2);
+            if (!is_WS(c2)) break;
+            j += a2;
+        }
+        return j;
+    }
+
+    /* Fallback: single codepoint */
+    return adv;
+}
+
 static int pretok_next_common(const char *s, int n, int glm4_digits) {
     int cp, adv;
 
@@ -730,6 +1044,35 @@ static int pretok_next_tekken(const char *s, int n) {
 
 /* ---- BPE encode one pretoken ---- */
 static int bpe_piece(qwen_enc_t *enc, const char *s, int n, int *out, int cap) {
+    /* Vocab-only mode (no merges, e.g. Kimi K2): direct lookup on the raw
+     * UTF-8 piece. The vocab stores UTF-8 bytes as-is, so we must NOT run
+     * them through the g_fwd BPE byte-mapping which corrupts multi-byte
+     * characters. */
+    if (!enc->merges && n > 0 && cap > 0) {
+        int id = tok_lookup(enc->vocab, enc->vocab_len, enc->tok_tab,
+                            enc->vocab_size, s, n);
+        if (id >= 0) { out[0] = id; return 1; }
+        /* Piece not found: greedy longest-prefix match, then byte fallback. */
+        for (int plen = n - 1; plen >= 1; plen--) {
+            int pid = tok_lookup(enc->vocab, enc->vocab_len, enc->tok_tab,
+                                 enc->vocab_size, s, plen);
+            if (pid >= 0) {
+                out[0] = pid;
+                /* Recurse on the remainder */
+                int rem = bpe_piece(enc, s + plen, n - plen, out + 1, cap - 1);
+                return 1 + rem;
+            }
+        }
+        /* Nothing matched: byte-by-byte fallback on raw UTF-8 bytes. */
+        int m2 = 0;
+        for (int i = 0; i < n && m2 < cap; i++) {
+            int id2 = tok_lookup(enc->vocab, enc->vocab_len, enc->tok_tab,
+                                 enc->vocab_size, s + i, 1);
+            if (id2 >= 0) out[m2++] = id2;
+        }
+        return m2;
+    }
+
     char buf[2048];
     int st[512], ln[512], ns = 0, w = 0;
 
@@ -797,7 +1140,7 @@ int qwen_tokenize_should_use(const model_t *m) {
     return m->config.is_qwen || m->config.is_gpt2 || m->config.is_tekken ||
            m->config.is_gptneox || m->config.is_glm4_tok || m->config.is_spark25 ||
            m->config.is_granite || m->config.is_deepseek2 || m->config.is_deepseek41 ||
-           m->config.is_ergo || m->from_safetensors;
+           m->config.is_ergo || m->config.is_kimi_k2 || m->from_safetensors;
 }
 
 /* Initialize the Qwen tokenizer from model data */
@@ -811,6 +1154,7 @@ int qwen_tokenize_init(qwen_enc_t *enc, const model_t *m) {
                      : m->config.is_deepseek2 ? QWEN_PRETOK_DEEPSEEK3
                      : m->config.is_deepseek41 ? QWEN_PRETOK_DEEPSEEK3
                      : m->config.is_ergo ? QWEN_PRETOK_ERGO
+                     : m->config.is_kimi_k2 ? QWEN_PRETOK_KIMI_K2
                      : QWEN_PRETOK_DEFAULT;
     enc->ignore_merges = m->config.tok_ignore_merges;
     /* granite-docling (and all families): type-3+4 tokens are whole tokens
@@ -873,44 +1217,48 @@ int qwen_tokenize_init(qwen_enc_t *enc, const model_t *m) {
         }
     }
 
-    /* Parse merges from GGUF metadata */
-    if (!m->tok_merges_data) {
-        fprintf(stderr, "ERROR: Qwen tokenizer requested but tok_merges_data is missing\n");
-        return -1;
-    }
-    const uint8_t *p = (const uint8_t *)m->tok_merges_data;
-    uint64_t n_merges = m->tok_n_merges;
-    enc->n_merges = (int)n_merges;
-    enc->merges = (qwen_merge_t *)malloc(sizeof(qwen_merge_t) * (size_t)enc->n_merges);
-    if (!enc->merges) return -1;
+    /* Parse merges from GGUF metadata.
+     * Kimi K2 (vocab-only, no merges): skip entirely. */
+    if (m->tok_merges_data) {
+        const uint8_t *p = (const uint8_t *)m->tok_merges_data;
+        uint64_t n_merges = m->tok_n_merges;
+        enc->n_merges = (int)n_merges;
+        enc->merges = (qwen_merge_t *)malloc(sizeof(qwen_merge_t) * (size_t)enc->n_merges);
+        if (!enc->merges) return -1;
 
-    {
-        uint32_t mc = 1u << QWEN_MRGHASH_BITS;
-        enc->mrg_tab = (int *)malloc(mc * sizeof(int));
-        if (!enc->mrg_tab) return -1;
-        memset(enc->mrg_tab, -1, mc * sizeof(int));
-        uint32_t mm = mc - 1;
+        {
+            uint32_t mc = 1u << QWEN_MRGHASH_BITS;
+            enc->mrg_tab = (int *)malloc(mc * sizeof(int));
+            if (!enc->mrg_tab) return -1;
+            memset(enc->mrg_tab, -1, mc * sizeof(int));
+            uint32_t mm = mc - 1;
 
-        for (int i = 0; i < enc->n_merges; i++) {
-            /* GGUF v3: [u64 LE len][bytes]. Same format as vocab strings. */
-            uint32_t l32 = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-                           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-            uint32_t l32hi = (uint32_t)p[4] | ((uint32_t)p[5] << 8) |
-                             ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
-            uint64_t l64 = (uint64_t)l32 | ((uint64_t)l32hi << 32);
-            uint32_t l = (uint32_t)l64;
-            p += 8;
-            const char *s = (const char *)p; p += l;
-            int sp = -1;
-            for (int j = 0; j < (int)l; j++) { if (s[j] == ' ') { sp = j; break; } }
-            enc->merges[i].lp = s;
-            enc->merges[i].ll = sp;
-            enc->merges[i].rp = s + sp + 1;
-            enc->merges[i].rl = (int)l - sp - 1;
-            uint32_t h = (fnv(s, sp, 0) * 31u + fnv(s + sp + 1, (int)l - sp - 1, 7)) & mm;
-            while (enc->mrg_tab[h] >= 0) h = (h + 1) & mm;
-            enc->mrg_tab[h] = i;
+            for (int i = 0; i < enc->n_merges; i++) {
+                /* GGUF v3: [u64 LE len][bytes]. Same format as vocab strings. */
+                uint32_t l32 = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                                ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+                uint32_t l32hi = (uint32_t)p[4] | ((uint32_t)p[5] << 8) |
+                                 ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
+                uint64_t l64 = (uint64_t)l32 | ((uint64_t)l32hi << 32);
+                uint32_t l = (uint32_t)l64;
+                p += 8;
+                const char *s = (const char *)p; p += l;
+                int sp = -1;
+                for (int j = 0; j < (int)l; j++) { if (s[j] == ' ') { sp = j; break; } }
+                enc->merges[i].lp = s;
+                enc->merges[i].ll = sp;
+                enc->merges[i].rp = s + sp + 1;
+                enc->merges[i].rl = (int)l - sp - 1;
+                uint32_t h = (fnv(s, sp, 0) * 31u + fnv(s + sp + 1, (int)l - sp - 1, 7)) & mm;
+                while (enc->mrg_tab[h] >= 0) h = (h + 1) & mm;
+                enc->mrg_tab[h] = i;
+            }
         }
+    } else {
+        /* No merges: vocab-only lookup (e.g. Kimi K2). */
+        enc->n_merges = 0;
+        enc->merges = NULL;
+        enc->mrg_tab = NULL;
     }
 
     /* Parse special tokens from token_type (3=control, 4=user_defined).
@@ -1012,6 +1360,8 @@ int qwen_tokenize_encode_n(qwen_enc_t *enc, const char *text, int text_len, int 
                       ? pretok_next_gpt2(text + q, end - q)
                       : (enc->pretok_type == QWEN_PRETOK_ERGO)
                       ? pretok_next(text + q, end - q)
+                      : (enc->pretok_type == QWEN_PRETOK_KIMI_K2)
+                      ? pretok_next_kimi_k2(text + q, end - q)
                       : pretok_next(text + q, end - q);
             if (pl <= 0) pl = 1;
             m2 += bpe_piece(enc, text + q, pl, out + m2, cap - m2);

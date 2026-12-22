@@ -83,6 +83,7 @@ typedef struct {
     int is_gemma4;      /* 1 if model architecture is gemma4 (own load/forward path, model_gemma4.c) */
     int is_ergo;        /* 1 if model architecture is ergo (Amazon Ergo) */
     int is_deepseek41;  /* 1 if model architecture is deepseek41 (DeepSeek V4.1) */
+    int is_kimi_k2;     /* 1 if tokenizer.ggml.pre == "kimi-k2" (Kimi K2, vocab-only BPE) */
     /* general.architecture exactly as spelled in the GGUF ("" if unknown).
      * Only used for reporting: --list-kv already shows it, and the qprobe
      * dumps must name the same arch as the llama.cpp reference or the

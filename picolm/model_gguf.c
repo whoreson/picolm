@@ -1487,6 +1487,7 @@ int parse_gguf(model_t *m, int max_seq_len) {
     m->tok_add_bos = 1;
     m->tok_add_space_prefix = 1;
 
+    int ds2_have_v_mla = 0;
     for (uint64_t i = 0; i < n_metadata; i++) {
         gguf_str_t key = read_gguf_string(&r);
         uint32_t vtype = read_u32(&r);
@@ -2160,8 +2161,16 @@ int parse_gguf(model_t *m, int max_seq_len) {
          * The generic keys (embedding_length, head_count, block_count,
          * rope.*, attention.key_length, expert_*) are handled by the
          * matchers above; this block covers the MLA-only ones. */
-        } else if (cfg->is_deepseek2 && str_eq(key, "deepseek2.attention.value_length")) {
+        /* Mainline-style MLA metadata: key_length/value_length are the latent
+         * cache widths (kv_lora+rope, kv_lora); per-head widths are *_mla. */
+        } else if (cfg->is_deepseek2 && str_eq(key, "deepseek2.attention.key_length_mla")) {
+            int dummy; cfg->glm5_mla_head_dim = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek2 && str_eq(key, "deepseek2.attention.value_length_mla")) {
             int dummy; cfg->ds2_head_v = (int)skip_meta_value(&r, vtype, &dummy);
+            ds2_have_v_mla = 1;
+        } else if (cfg->is_deepseek2 && str_eq(key, "deepseek2.attention.value_length")) {
+            int dummy; int v = (int)skip_meta_value(&r, vtype, &dummy);
+            if (!ds2_have_v_mla) cfg->ds2_head_v = v;
         } else if (cfg->is_deepseek2 && str_eq(key, "deepseek2.attention.q_lora_rank")) {
             int dummy; cfg->glm5_q_lora = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (cfg->is_deepseek2 && str_eq(key, "deepseek2.attention.kv_lora_rank")) {
@@ -2597,6 +2606,14 @@ int parse_gguf(model_t *m, int max_seq_len) {
                      * selects it via QWEN_PRETOK_DEEPSEEK_V3 in qwen_tokenize.c. */
                     m->tok_unknown_model = 0;
                     m->tok_space_marker = 0; /* literal space, GPT-2 BPE */
+                } else if (pre.len == 7 && strncmp(pre.str, "kimi-k2", 7) == 0) {
+                    /* Kimi K2: GPT-2 BPE vocab-only tokenizer (no merges).
+                     * Each pretokenized chunk maps directly to a vocab entry.
+                     * Custom pretokenizer regex (Han chars, letters w/ contractions,
+                     * 1-3 digit numbers, punctuation, whitespace). */
+                    m->tok_unknown_model = 0;
+                    m->tok_space_marker = 0; /* literal space */
+                    cfg->is_kimi_k2 = 1;
                 } else {
                     m->tok_space_marker = 0; /* U+2581 (default, SPM models) */
                 }
@@ -3605,9 +3622,17 @@ int parse_gguf(model_t *m, int max_seq_len) {
         if (cfg->ds2_head_v <= 0) cfg->ds2_head_v = 128;
         cfg->ds2_nope = cfg->glm5_mla_head_dim - cfg->ds2_rope;
         if (cfg->ds2_nope <= 0) {
-            fprintf(stderr, "ERROR: deepseek2: key_length(%d) <= rope.dimension_count(%d)\n",
+            fprintf(stderr, "ERROR: deepseek2: key_length_mla(%d) <= rope.dimension_count(%d)\n",
                     cfg->glm5_mla_head_dim, cfg->ds2_rope);
             return -1;
+        }
+        /* Validate that k_hd and v_hd are reasonable (not the latent cache width).
+         * k_hd should be <= head_dim/4 and != kv_lora_rank. If k_hd == kv_lora_rank
+         * (e.g. 512 == 512), the *_mla keys were probably not parsed. */
+        if (cfg->glm5_mla_head_dim == cfg->glm5_kv_lora) {
+            fprintf(stderr, "WARN: deepseek2: k_hd(%d) == kv_lora_rank(%d), "
+                    "check that key_length_mla was parsed (not key_length)\n",
+                    cfg->glm5_mla_head_dim, cfg->glm5_kv_lora);
         }
         if (cfg->glm5_kv_lora <= 0) cfg->glm5_kv_lora = 512;
         cfg->ds2_has_q_lora = (cfg->glm5_q_lora > 0) ? 1 : 0;
