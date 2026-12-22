@@ -25,6 +25,11 @@
 #include "backend_gpu.h"
 /* >= 0: PICOLM_GPU hybrid active on this device (glm5_gpu_allow_weights). */
 static int glm5_gpu_dev = -1;
+/* Benchmark: the GPU decode/prefill paths emit the same per-layer lines as
+ * the CPU ones (--benchmark-live).  The callback and user data are defined in
+ * model_core.c (same as model_ssm.c's GPU paths). */
+extern bench_layer_cb_t g_bench_cb;
+extern void *g_bench_user_data;
 #endif
 
 #ifdef PICOLM_VIZ
@@ -4660,6 +4665,11 @@ static float *glm5_gpu_forward(model_t *m, int token, int pos) {
         G5D(picolm_gpu_memcpy(g5d.hx[0], s->glm5.hc_x, (size_t)S * D * sizeof(float), 1, dev));
     }
     int xi = 0;
+    /* --benchmark-live: the GPU work is asynchronous, so the per-layer lines
+     * are emitted after the loop's work has completed (the logits D2H forces
+     * it), as an equal share of the measured total -- exactly like the
+     * model_ssm.c GPU prefill/decode paths do. */
+    const double _gpu_layer_t0 = glm5_prof_now();
     for (int il = 0; il < n_trunk; il++) {
         const layer_weights_t *lw = &w->layers[il];
         const glm5_layer_weights_t *gw = &w->glm5[il];
@@ -4767,6 +4777,10 @@ static float *glm5_gpu_forward(model_t *m, int token, int pos) {
     double th = glm5_prof_mode() ? glm5_prof_now() : 0.0;
     G5D(picolm_gpu_glm5_d2h(dev, s->logits, g5d.logits, (size_t)c->vocab_size * sizeof(float)));
     if (th) { glm5_prof_add(GP_GPUW, th); t_wait += glm5_prof_now() - th; }
+    if (g_bench_cb && n_trunk > 0) {
+        const double per = (glm5_prof_now() - _gpu_layer_t0) / (double)n_trunk;
+        for (int l = 0; l < n_trunk; l++) g_bench_cb(l, 0, per, 0, 0, g_bench_user_data);
+    }
     if (c->glm5_n_mla > 0) {
         G5D(picolm_gpu_glm5_d2h(dev, g5d.h_kv, g5d.kv_new, (size_t)c->glm5_n_mla * KVL * sizeof(float)));
         for (int ord = 0; ord < c->glm5_n_mla; ord++) {
@@ -4875,6 +4889,7 @@ static float *glm5_gpu_prefill(model_t *m, const int *tokens, int N, int start) 
         G5D(picolm_gpu_memcpy(g5p.hx[0], g5p.h_x, (size_t)N * SD * sizeof(float), 1, dev));
     }
     int xi = 0;
+    const double _gpu_layer_t0 = glm5_prof_now();   /* --benchmark-live: see glm5_gpu_forward */
     for (int il = 0; il < n_trunk; il++) {
         const layer_weights_t *lw = &w->layers[il];
         const glm5_layer_weights_t *gw = &w->glm5[il];
@@ -4998,6 +5013,10 @@ static float *glm5_gpu_prefill(model_t *m, const int *tokens, int N, int start) 
         if (head != g5d.head) { picolm_gpu_stash_view_free(head); g5s_nviews = 0; }
     }
     G5D(picolm_gpu_glm5_d2h(dev, s->logits, g5d.logits, (size_t)c->vocab_size * sizeof(float)));
+    if (g_bench_cb && n_trunk > 0) {
+        const double per = (glm5_prof_now() - _gpu_layer_t0) / (double)n_trunk;
+        for (int l = 0; l < n_trunk; l++) g_bench_cb(l, 1, per, 0, 0, g_bench_user_data);
+    }
     g5d.host_stale = 1;
     if (prof)
         fprintf(stderr, "[glm5 gpu prefill] %d tokens at %d: %.1f ms (moe %.1f ms)\n",
