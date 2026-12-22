@@ -4806,13 +4806,16 @@ static float *glm5_gpu_forward(model_t *m, int token, int pos) {
     free(hin);
     if (n_gpu < n_trunk) {
         /* -ngl hybrid decode: hand the residual streams back to the host and
-         * let the CPU run layers [n_gpu, n_trunk).  The D2H completes the GPU
-         * range, so the benchmark lines are emitted here. */
+         * let the CPU run layers [n_gpu, n_trunk). */
+        G5D(picolm_gpu_glm5_d2h(dev, s->glm5.hc_x, g5d.hx[xi], (size_t)S * D * sizeof(float)));
+        /* The D2H above completes the GPU range: emit its --benchmark-live
+         * lines now (an equal share of the measured total, as model_ssm.c
+         * does).  Before the D2H the range is still in flight and the lines
+         * read 0.0 ms (launch time only). */
         if (g_bench_cb && n_gpu > 0) {
             const double per = (glm5_prof_now() - _gpu_layer_t0) / (double)n_gpu;
             for (int l = 0; l < n_gpu; l++) g_bench_cb(l, 0, per, 0, 0, g_bench_user_data);
         }
-        G5D(picolm_gpu_glm5_d2h(dev, s->glm5.hc_x, g5d.hx[xi], (size_t)S * D * sizeof(float)));
         if (c->glm5_n_mla > 0) {
             /* this token's latents for the GPU MLA layers into the host cache,
              * as the full path does below */
