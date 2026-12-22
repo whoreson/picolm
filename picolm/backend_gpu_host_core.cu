@@ -2071,7 +2071,7 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
      * IQ4_K (139) need S >= f16g_min_s to beat their int8 paths (S==1 keeps the
      * GEMV below). */
     {
-        static int f16g = -1, f16g_min_s = 32;
+        static int f16g = -1, f16g_min_s = 2;
         if (f16g < 0) {
             const char *e = getenv("PICOLM_F16_GEMM");
             f16g = (!e || atoi(e)) ? 1 : 0;
