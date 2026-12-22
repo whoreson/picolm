@@ -4175,7 +4175,24 @@ static struct {
     int host_stale;     /* device KDA states are ahead of the host's */
     int *kv_rows;       /* [n_mla]: device latent rows [0, kv_rows) equal the host's */
     int n_resident;     /* -ngl: layers [0, n_resident) keep their weights in VRAM (-1 = unset: all) */
+    int prefix_done;    /* a mixed -ngl decode token: the GPU ran layers [0, n_resident),
+                         * the CPU continues at n_resident (model_forward_glm5) */
+    int cpu_kda_stale;  /* the GPU prefill (which runs ALL layers) advanced the device KDA
+                         * state of the CPU layers [n_resident, n_trunk): download it once
+                         * before the CPU tail uses it (mixed -ngl decode) */
 } g5d;
+
+/* -ngl: layer il < n_resident runs on the GPU (mixed decode); the rest on the
+ * CPU.  An MLA ordinal is a GPU one iff its layer is in that range. */
+static int g5d_gpu_layers(void) {
+    return g5d.n_resident < g5d.n_trunk ? g5d.n_resident : g5d.n_trunk;
+}
+static int g5d_ord_on_gpu(const model_config_t *c, int ord) {
+    const int ng = g5d_gpu_layers();
+    for (int il = 0; il < ng; il++)
+        if (c->glm5_layer_mla_ord[il] == ord) return 1;
+    return 0;
+}
 static int g5d_ngl_init;   /* g5d.n_resident initialised to -1 */
 
 /* -ngl layer weight streaming (GLM-5): the weights of a layer that is not
@@ -4509,26 +4526,38 @@ static int glm5_gpu_decode_prepare(model_t *m) {
         return 0;
     }
     g5d.ready = 1;
-    if (g5d.n_resident < g5d.n_trunk)
-        fprintf(stderr, "INFO: GLM-5 -ngl %d: decode stays on the CPU (%d of %d layers resident; prefill streams the rest)\n",
-                g5d.n_resident, g5d.n_resident, g5d.n_trunk);
+    if (g5d.n_resident <= 0)
+        fprintf(stderr, "INFO: GLM-5 -ngl 0: decode on the CPU (no resident layers; prefill streams every layer)\n");
+    else if (g5d.n_resident < g5d.n_trunk)
+        fprintf(stderr, "INFO: GLM-5 -ngl %d: hybrid decode -- layers 0-%d on GPU %d, %d-%d on the CPU "
+                        "(prefill on GPU, layers %d-%d streamed)\n",
+                g5d.n_resident, g5d.n_resident - 1, glm5_gpu_dev,
+                g5d.n_resident, g5d.n_trunk - 1, g5d.n_resident, g5d.n_trunk - 1);
     else
         fprintf(stderr, "INFO: GLM-5 decode on GPU %d (routed experts on the CPU)\n", glm5_gpu_dev);
     return 1;
 }
 
-/* Copies the device KDA states to the host if they are ahead. */
-static int glm5_gpu_kda_download(model_t *m) {
-    if (!g5d.host_stale) return 1;
+/* Copies the device KDA state of layers [lo, hi) to the host. */
+static int glm5_gpu_kda_download_range(model_t *m, int lo, int hi) {
     const model_config_t *c = &m->config;
     const size_t DI = (size_t)c->glm5_n_kda_heads * c->glm5_kda_dim;
     const size_t cs = (size_t)(c->ssm_d_conv - 1) * 3 * DI, st = DI * c->glm5_kda_dim;
-    for (int il = 0; il < g5d.n_trunk; il++) {
+    if (hi > g5d.n_trunk) hi = g5d.n_trunk;
+    for (int il = lo; il < hi; il++) {
         if (c->glm5_layer_mla_ord[il] >= 0 || !g5d.L[il].state) continue;
         if (!picolm_gpu_glm5_d2h(glm5_gpu_dev, m->state.glm5.kda_conv_state[il], g5d.L[il].conv_state, cs * sizeof(float)) ||
             !picolm_gpu_glm5_d2h(glm5_gpu_dev, m->state.glm5.kda_state[il], g5d.L[il].state, st * sizeof(float)))
             return 0;
     }
+    return 1;
+}
+
+/* Copies all device KDA states to the host if they are ahead (the host is
+ * about to read or rewrite them: CPU decode, CPU prefill, state save/restore). */
+static int glm5_gpu_kda_download(model_t *m) {
+    if (!g5d.host_stale) return 1;
+    if (!glm5_gpu_kda_download_range(m, 0, g5d.n_trunk)) return 0;
     g5d.host_stale = 0;
     return 1;
 }
@@ -4545,6 +4574,7 @@ static void glm5_gpu_state_host(model_t *m, int write, int kv_from) {
     }
     if (write) {
         g5d.kda_dev = 0;
+        g5d.cpu_kda_stale = 0;
         for (int o = 0; o < m->config.glm5_n_mla; o++)
             if (g5d.kv_rows[o] > kv_from) g5d.kv_rows[o] = kv_from;
     }
@@ -4595,7 +4625,7 @@ static int glm5_gpu_state_device(model_t *m, int pos) {
     if (!g5d.kda_dev) {
         const size_t DI = (size_t)c->glm5_n_kda_heads * c->glm5_kda_dim;
         const size_t cs = (size_t)(c->ssm_d_conv - 1) * 3 * DI, st = DI * c->glm5_kda_dim;
-        for (int il = 0; il < g5d.n_trunk; il++) {
+        for (int il = 0; il < g5d_gpu_layers(); il++) {
             if (c->glm5_layer_mla_ord[il] >= 0 || !g5d.L[il].state) continue;
             if (!picolm_gpu_memcpy(g5d.L[il].conv_state, s->glm5.kda_conv_state[il], cs * sizeof(float), 1, glm5_gpu_dev) ||
                 !picolm_gpu_memcpy(g5d.L[il].state, s->glm5.kda_state[il], st * sizeof(float), 1, glm5_gpu_dev))
@@ -4604,7 +4634,7 @@ static int glm5_gpu_state_device(model_t *m, int pos) {
         g5d.kda_dev = 1;
     }
     for (int ord = 0; ord < c->glm5_n_mla; ord++)
-        if (!g5d_kv_upload(m, ord, pos)) return 0;
+        if (g5d_ord_on_gpu(c, ord) && !g5d_kv_upload(m, ord, pos)) return 0;
     return 1;
 }
 
@@ -4633,7 +4663,6 @@ static void g5d_chk(const char *tag, int il, const float *dev_p, const float *re
 #define G5D(x) do { if (!(x)) { fail_line = __LINE__; goto fail; } } while (0)
 
 static float *glm5_gpu_forward(model_t *m, int token, int pos) {
-    if (g5d.n_resident < g5d.n_trunk) return NULL;   /* -ngl partial: CPU decode */
     model_config_t *c = &m->config;
     model_weights_t *w = &m->weights;
     run_state_t *s = &m->state;
@@ -4665,12 +4694,15 @@ static float *glm5_gpu_forward(model_t *m, int token, int pos) {
         G5D(picolm_gpu_memcpy(g5d.hx[0], s->glm5.hc_x, (size_t)S * D * sizeof(float), 1, dev));
     }
     int xi = 0;
+    /* -ngl N < n_trunk: the GPU runs layers [0, N); the CPU tail (model_forward_glm5)
+     * continues at layer N from the residual streams copied back below. */
+    const int n_gpu = g5d_gpu_layers();
     /* --benchmark-live: the GPU work is asynchronous, so the per-layer lines
-     * are emitted after the loop's work has completed (the logits D2H forces
-     * it), as an equal share of the measured total -- exactly like the
-     * model_ssm.c GPU prefill/decode paths do. */
+     * are emitted after the loop's work has completed (the D2H that ends the
+     * GPU range forces it), as an equal share of the measured total -- exactly
+     * like the model_ssm.c GPU prefill/decode paths do. */
     const double _gpu_layer_t0 = glm5_prof_now();
-    for (int il = 0; il < n_trunk; il++) {
+    for (int il = 0; il < n_gpu; il++) {
         const layer_weights_t *lw = &w->layers[il];
         const glm5_layer_weights_t *gw = &w->glm5[il];
         const g5d_layer_t *L = &g5d.L[il];
@@ -4772,6 +4804,37 @@ static float *glm5_gpu_forward(model_t *m, int token, int pos) {
         xi ^= 1;
     }
     free(hin);
+    if (n_gpu < n_trunk) {
+        /* -ngl hybrid decode: hand the residual streams back to the host and
+         * let the CPU run layers [n_gpu, n_trunk).  The D2H completes the GPU
+         * range, so the benchmark lines are emitted here. */
+        if (g_bench_cb && n_gpu > 0) {
+            const double per = (glm5_prof_now() - _gpu_layer_t0) / (double)n_gpu;
+            for (int l = 0; l < n_gpu; l++) g_bench_cb(l, 0, per, 0, 0, g_bench_user_data);
+        }
+        G5D(picolm_gpu_glm5_d2h(dev, s->glm5.hc_x, g5d.hx[xi], (size_t)S * D * sizeof(float)));
+        if (c->glm5_n_mla > 0) {
+            /* this token's latents for the GPU MLA layers into the host cache,
+             * as the full path does below */
+            G5D(picolm_gpu_glm5_d2h(dev, g5d.h_kv, g5d.kv_new, (size_t)c->glm5_n_mla * KVL * sizeof(float)));
+            for (int ord = 0; ord < c->glm5_n_mla; ord++) {
+                if (!g5d_ord_on_gpu(c, ord)) continue;
+                const float *kvh = g5d.h_kv + (size_t)ord * KVL;
+                const size_t off = (size_t)ord * c->max_seq_len * KVL + (size_t)pos * KVL;
+                memcpy(s->glm5.mla_kv + off, kvh, (size_t)KVL * sizeof(float));
+                if (s->glm5.mla_kv16)
+                    for (int d = 0; d < KVL; d++) s->glm5.mla_kv16[off + d] = fp32_to_fp16(kvh[d]);
+                g5d.kv_rows[ord] = pos + 1;
+            }
+        }
+        g5d.host_stale = 1;      /* the device KDA state of the GPU layers is ahead */
+        g5d.prefix_done = 1;
+        if (t_tok) {
+            g_gp.ms[GP_GPU] += glm5_prof_now() - t_tok - t_wait;
+            if (g_gp.tokens++ == 0) atexit(glm5_prof_print);
+        }
+        return NULL;
+    }
     G5D(picolm_gpu_glm5_head_in(dev, S, D, g5d.hx[xi], g5d.out_norm, eps, g5d.cur));
     G5D(picolm_gpu_matmul_dev(g5d.head, g5d.logits, g5d.cur, 1, dev, 0, 0));
     double th = glm5_prof_mode() ? glm5_prof_now() : 0.0;
@@ -5018,6 +5081,7 @@ static float *glm5_gpu_prefill(model_t *m, const int *tokens, int N, int start) 
         for (int l = 0; l < n_trunk; l++) g_bench_cb(l, 1, per, 0, 0, g_bench_user_data);
     }
     g5d.host_stale = 1;
+    g5d.cpu_kda_stale = 1;   /* the prefill ran all layers on the device */
     if (prof)
         fprintf(stderr, "[glm5 gpu prefill] %d tokens at %d: %.1f ms (moe %.1f ms)\n",
                 N, start, glm5_prof_now() - t0, t_moe);
@@ -5062,12 +5126,31 @@ void model_glm5_gpu_state_sync(model_t *m, int write, int kv_from) {
 
 float *model_forward_glm5(model_t *m, int token, int pos)
 {
+    int l0 = 0;   /* first layer for the CPU loop (0 = CPU does the embedding) */
 #ifdef PICOLM_GPU
     if (glm5_gpu_dev >= 0 && !g5d_prefill_depth && glm5_gpu_decode_prepare(m)) {
         float *r = glm5_gpu_forward(m, token, pos);
         if (r) return r;
+        if (g5d.prefix_done) {
+            /* -ngl hybrid decode: the GPU ran layers [0, n_resident) of this token
+             * and put the residual streams in s->glm5.hc_x; the CPU continues the
+             * loop at layer n_resident.  The device KDA/MLA state of the GPU
+             * layers stays authoritative (no host hand-over here). */
+            l0 = g5d_gpu_layers();
+            g5d.prefix_done = 0;
+            if (g5d.cpu_kda_stale) {
+                /* the GPU prefill ran all layers, so the CPU tail's KDA state is on
+                 * the device: bring the CPU layers' copy down once (the GPU layers'
+                 * device state stays authoritative, no per-token round trip) */
+                if (!glm5_gpu_kda_download_range(m, l0, g5d.n_trunk)) {
+                    fprintf(stderr, "FATAL: GLM-5 GPU decode: KDA state download failed\n");
+                    exit(1);
+                }
+                g5d.cpu_kda_stale = 0;
+            }
+        }
     }
-    glm5_gpu_state_host(m, 1, pos);
+    if (l0 == 0) glm5_gpu_state_host(m, 1, pos);
 #endif
     model_config_t *c = &m->config;
     model_weights_t *w = &m->weights;
@@ -5076,8 +5159,9 @@ float *model_forward_glm5(model_t *m, int token, int pos)
     const int S = c->glm5_hc;
     const int M = (2 + S) * S;
 
-    /* Token embedding lookup + hc_init: broadcast to all S streams */
-    {
+    /* Token embedding lookup + hc_init: broadcast to all S streams
+     * (skipped when the GPU prefix already produced the streams) */
+    if (l0 == 0) {
         size_t row_bytes = gguf_type_row_size(w->type_token_embd, D);
         const void *embd_row = (const uint8_t *)w->token_embd + (size_t)token * row_bytes;
         dequantize_row(embd_row, s->x, D, w->type_token_embd);
@@ -5101,7 +5185,7 @@ float *model_forward_glm5(model_t *m, int token, int pos)
                       ? c->n_layer_kv_from_start : c->n_layers;
     const int stop_layer = glm5_stop_layer();
     char lt[64], t[96];
-    for (int il = 0; il < n_trunk; il++) {
+    for (int il = l0; il < n_trunk; il++) {
 #ifdef PICOLM_VIZ
         int l = viz_layer_permute(il);
 #else
@@ -7320,7 +7404,7 @@ int glm5_gpu_allow_weights(model_t *m, int device) {
             fprintf(stderr, "INFO: GLM-5 -ngl 0: no resident weights, layers 0-%d, the head and the experts streamed at prefill; decode on the CPU\n",
                     n_trunk - 1);
         else if (ngl < n_trunk)
-            fprintf(stderr, "INFO: GLM-5 -ngl %d: layers 0-%d weights resident on GPU, %d-%d streamed at prefill; decode on the CPU\n",
+            fprintf(stderr, "INFO: GLM-5 -ngl %d: layers 0-%d weights resident on GPU (decode + prefill), %d-%d streamed at prefill\n",
                     ngl, ngl - 1, ngl, n_trunk - 1);
     }
 #define ALLOW(p) do { if (p) { tensor_gpu_allow((p), device); n++; } } while (0)
