@@ -1979,6 +1979,20 @@ static int h16_prefill_wanted(const gpu_device_ctx_t *ctx, int S) {
     return h16 && ctx->has_hmma && S >= h16_min;
 }
 
+/* The IQ grid types (IQ2_XXS / IQ2_XS / IQ3_XXS / IQ2_S) have only the one-token
+ * GEMV and the generic picolm_quant_matmul below the h16 threshold, and the
+ * generic kernel is far slower than dequantising once (~35 ms vs ~1 ms for a
+ * 60-token 4096 x 12288 IQ2_S projection): they take the h16 GEMM from two
+ * tokens on, unless PICOLM_H16_MIN is set. */
+static int h16_prefill_wanted_t(const gpu_device_ctx_t *ctx, int S, int qt) {
+    if (h16_prefill_wanted(ctx, S)) return 1;
+    const int iq_grid = qt == GGUF_TYPE_IQ2_XXS || qt == GGUF_TYPE_IQ2_XS || qt == GGUF_TYPE_IQ3_XXS ||
+                        qt == GGUF_TYPE_IQ2_S;
+    static int min_set = -1;
+    if (min_set < 0) min_set = getenv("PICOLM_H16_MIN") ? 1 : 0;
+    return iq_grid && S >= 2 && !min_set && h16_prefill_wanted(ctx, 1 << 30);
+}
+
 /* With cuBLAS the fp16 GEMM beats the int8 IMMA kernels the fused Q8_0 QKV and
  * gate+up calls use, so on Volta prefill those calls decline and the callers run
  * the projections one by one through picolm_gpu_matmul_dev. */
@@ -2025,7 +2039,7 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
      * Q8_0/IQ3_S (and the IQ grid types/IQ4_NL for glm4moe experts);
      * PICOLM_H16_GEMM=0 keeps the fused kernels. */
     {
-        if (h16_prefill_wanted(ctx, S) && picolm_h16_supported((int)t->qtype) &&
+        if (h16_prefill_wanted_t(ctx, S, (int)t->qtype) && picolm_h16_supported((int)t->qtype) &&
             (I % 256 == 0 || (t->qtype == GGUF_TYPE_IQ4_NL && I % 32 == 0)) &&
             (x_stride <= 0 || x_stride >= I) && !picolm_gpu_force_f32()) {
             static __half *wbuf[PICOLM_GPU_MAX_DEVICES], *xbuf[PICOLM_GPU_MAX_DEVICES];
@@ -3734,6 +3748,57 @@ moe_expert_loop(gpu_device_ctx_t *ctx, int device, int di, int NE, const int *co
         }
         return gpu_ok(gpuGetLastError(), "moe h16");
     }
+    /* Few rows per expert (short prompts, chat turns): one float-activation IQ
+     * GEMV launch per projection over all routed rows (slot p reads its expert's
+     * weights through a pointer table) instead of a dequantise + fp16 GEMM per
+     * expert and projection. Those GEMMs are only O/64 blocks wide and cost
+     * about the same for 4 rows as for 64; the GEMV reads the quantised weights
+     * once per row. Up to MOE_IQV_ROWS rows per routed expert on average. */
+    {
+        auto iqv_t = [](int q) { return q == 17 || q == 18 || q == 22; };
+        int active = 0, iq_pairs = 0;
+        for (int e = 0; e < NE; e++) { active += count[e] > 0; iq_pairs += count[e]; }
+        const int MOE_IQV_ROWS = 24;
+        const size_t us = gate_stride;   /* up stride == gate stride in moe_expert_loop */
+        if (iqv_t(qt_gate) && iqv_t(qt_up) && (iqv_t(qt_down) || qt_down == GGUF_TYPE_IQ4_NL) && D % 256 == 0 &&
+            (qt_down == GGUF_TYPE_IQ4_NL ? FF % 32 == 0 : FF % 256 == 0) && FF % 4 == 0 && iq_pairs <= 65535 &&
+            iq_pairs <= MOE_IQV_ROWS * active) {
+            static const void **htab; static size_t htab_cap;
+            static const void **dtab[PICOLM_GPU_MAX_DEVICES]; static size_t dtab_cap[PICOLM_GPU_MAX_DEVICES];
+            const size_t tn = (size_t)3 * iq_pairs;
+            if (htab_cap < tn) {
+                const void **nt = (const void **)realloc(htab, tn * sizeof(void *));
+                if (!nt) return 0;
+                htab = nt; htab_cap = tn;
+            }
+            if (dtab_cap[di] < tn) {
+                if (dtab[di]) gpuFree(dtab[di]);
+                dtab[di] = NULL; dtab_cap[di] = 0;
+                if (!gpu_ok(gpuMalloc((void **)&dtab[di], tn * sizeof(void *)), "moe iqv tables")) return 0;
+                dtab_cap[di] = tn;
+            }
+            for (int e = 0; e < NE; e++)
+                for (int p = cursor[e]; p < cursor[e] + count[e]; p++) {
+                    htab[p] = dg + (size_t)e * gate_stride;
+                    htab[iq_pairs + p] = du + (size_t)e * us;
+                    htab[2 * (size_t)iq_pairs + p] = dd + (size_t)e * down_stride;
+                }
+            const void *const *tg = dtab[di], *const *tu = tg + iq_pairs, *const *td = tu + iq_pairs;
+            if (!gpu_ok(gpuMemcpyAsync(dtab[di], htab, tn * sizeof(void *), gpuMemcpyHostToDevice, ctx->stream), "moe iqv H2D") ||
+                (!resident && (!gpu_ok(gpuEventRecord(cev[di], cs[di]), "moe copy record") ||
+                               !gpu_ok(gpuStreamWaitEvent(ctx->stream, cev[di], 0), "moe copy wait"))))
+                return 0;
+            if (!picolm_iq_gemv_moe_launch(qt_gate, ctx->stream, dgu, dxg, tg, D, FF, (int)(gate_stride / FF), iq_pairs, 0) ||
+                !picolm_iq_gemv_moe_launch(qt_up, ctx->stream, dgu2, dxg, tu, D, FF, (int)(us / FF), iq_pairs, 0))
+                return 0;
+            const size_t m = (size_t)iq_pairs * FF;
+            unsigned nb = (unsigned)((m + 255) / 256); if (nb > 4096) nb = 4096;
+            picolm_glm5_swiglu_kernel<<<nb, 256, 0, ctx->stream>>>(dgu, dgu2, m, clamp_v);
+            if (!picolm_iq_gemv_moe_launch(qt_down, ctx->stream, ddwn, dgu, td, FF, D, (int)(down_stride / D), iq_pairs, 0))
+                return 0;
+            return gpu_ok(gpuGetLastError(), "moe iqv");
+        }
+    }
     picolm_gpu_tensor_t tg, tu, td;
     memset(&tg, 0, sizeof tg); tg.qtype = (gguf_type_t)qt_gate; tg.I = D; tg.O = FF; tg.device = device;
     tg.row_bytes = gate_stride / FF; tg.block_size = gguf_block_size((gguf_type_t)qt_gate);
@@ -3815,7 +3880,10 @@ __global__ void picolm_moe_reduce_kernel(float *out, int out_stride, const float
     const int t = (int)gpuBlockIdx_x;
     for (int d = (int)gpuThreadIdx_x; d < D; d += (int)gpuBlockDim_x) {
         float acc = 0.0f;
-        for (int i = 0; i < K; i++) acc += w[(size_t)t * K + i] * dwn[(size_t)slot[(size_t)t * K + i] * D + d];
+        for (int i = 0; i < K; i++) {
+            const float wi = w[(size_t)t * K + i];   /* 0: a pair with no row (computed elsewhere) */
+            if (wi != 0.0f) acc += wi * dwn[(size_t)slot[(size_t)t * K + i] * D + d];
+        }
         if (sh) acc += sh[(size_t)t * D + d];
         out[(size_t)t * out_stride + d] = acc;
     }
@@ -3824,7 +3892,9 @@ __global__ void picolm_moe_reduce_kernel(float *out, int out_stride, const float
 /* MoE FFN of n tokens whose normed rows are already on the device: x_dev rows
  * x_stride floats apart, routed on the host to K experts each. src[pairs] is the
  * token of each expert-grouped row (count/cursor: the expert-grouped rows),
- * slot[n*K] and w[n*K] the grouped row and weight of each (token, k). Gathers on
+ * slot[n*K] and w[n*K] the grouped row and weight of each (token, k). pairs may
+ * be below n*K when the caller computes some experts itself: their (token, k)
+ * entries have w 0 and no row. Gathers on
  * the device, runs the experts streamed from host RAM, and queues nothing else:
  * picolm_gpu_moe_ffn_reduce writes the result. Avoids the [pairs][D] round trip.
  * Returns 0 (nothing queued that matters) on failure. */
@@ -3839,14 +3909,15 @@ picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *curso
                           size_t gate_stride, size_t down_stride,
                           const void *next_gate, const void *next_up, const void *next_down,
                           size_t next_gate_stride, size_t next_down_stride, int on_device) {
-    if (NE < 1 || pairs < 1 || n < 1 || K < 1 || D < 1 || FF < 1 || pairs != n * K) return 0;
+    if (NE < 1 || pairs < 1 || n < 1 || K < 1 || D < 1 || FF < 1 || pairs > n * K) return 0;
+    const int np = n * K;   /* (token, k) entries of slot and w; pairs is the expert rows */
     gpu_device_ctx_t *ctx = find_ctx(device);
     if (!ctx || !select_ctx(ctx)) return 0;
     if (!moe_types_ok(ctx, qt_gate, qt_up, qt_down)) return 0;
     const int di = device < PICOLM_GPU_MAX_DEVICES ? device : 0;
     const size_t wbytes = on_device ? 0 : (size_t)NE * (2 * gate_stride + down_stride);
     /* xg, gu, gu2, dwn, then src/slot/w and the shared-expert rows */
-    const size_t fl = (size_t)pairs * (2 * (size_t)D + 2 * (size_t)FF) + (size_t)pairs * 3 + (size_t)n * D;
+    const size_t fl = (size_t)pairs * (2 * (size_t)D + 2 * (size_t)FF) + (size_t)pairs + 2 * (size_t)np + (size_t)n * D;
     /* the slots must also hold the next layer, whose types (strides) may differ */
     const size_t nbytes = (on_device || !next_gate) ? 0 : (size_t)NE * (2 * next_gate_stride + next_down_stride);
     const size_t slot_bytes = wbytes > nbytes ? wbytes : nbytes;
@@ -3863,8 +3934,13 @@ picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *curso
     static const void *owner[PICOLM_GPU_MAX_DEVICES][2];
     static gpuEvent_t ready_ev[PICOLM_GPU_MAX_DEVICES][2], done_ev[PICOLM_GPU_MAX_DEVICES][2];
     static int done_rec[PICOLM_GPU_MAX_DEVICES][2], ev_ok[PICOLM_GPU_MAX_DEVICES];
-    static int pf_min = -1;
-    if (pf_min < 0) { const char *e = getenv("PICOLM_MOE_PREFETCH_MIN"); pf_min = e ? atoi(e) : 256; }
+    static int pf_min = 0;
+    /* Default: prefetch once the chunk routes about four rows per expert (all but
+     * ~2% of the experts get rows, so copying the whole next layer wastes little);
+     * 128 tokens for 128 experts top-8, where a fixed 256 left chat turns without it. */
+    static int pf_set = -1;   /* PICOLM_MOE_PREFETCH_MIN: tokens (0: never) instead of the default */
+    if (pf_set < 0) { const char *e = getenv("PICOLM_MOE_PREFETCH_MIN"); pf_set = e ? 1 : 0; pf_min = e ? atoi(e) : 0; }
+    const int pf_n = pf_set ? (pf_min > 0 ? pf_min : 1 << 30) : (4 * NE + K - 1) / K;
     if (!ev_ok[di]) {
         ev_ok[di] = 1;
         for (int i = 0; i < 2; i++)
@@ -3878,7 +3954,7 @@ picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *curso
     const int h16x = ctx->has_hmma && (moe_h16_type(qt_gate) || moe_h16_type(qt_up) || moe_h16_type(qt_down)) &&
                      picolm_h16_supported(qt_gate) && picolm_h16_supported(qt_up) && picolm_h16_supported(qt_down) &&
                      D % 256 == 0 && FF % 32 == 0;
-    const int pf_ok = !on_device && ev_ok[di] == 1 && pf_min > 0 && n >= pf_min &&
+    const int pf_ok = !on_device && ev_ok[di] == 1 && n >= pf_n &&
                       ((kq3 && ctx->has_hmma && picolm_gpu_q8_hmma() && D % 256 == 0 && FF % 256 == 0 &&
                         !(getenv("PICOLM_MOE_GROUPED") && atoi(getenv("PICOLM_MOE_GROUPED")) == 0)) || h16x);
     if (!on_device) {
@@ -3912,10 +3988,10 @@ picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *curso
     float *dxg = ab, *dgu = dxg + (size_t)pairs * D, *dgu2 = dgu + (size_t)pairs * FF,
           *ddwn = dgu2 + (size_t)pairs * FF;
     int *dsrc = (int *)(ddwn + (size_t)pairs * D), *dslot = dsrc + pairs;
-    float *dw = (float *)(dslot + pairs), *dsh = dw + pairs;
+    float *dw = (float *)(dslot + np), *dsh = dw + np;
     if (!gpu_ok(gpuMemcpyAsync(dsrc, src, (size_t)pairs * sizeof(int), gpuMemcpyHostToDevice, ctx->stream), "moe H2D src") ||
-        !gpu_ok(gpuMemcpyAsync(dslot, slot, (size_t)pairs * sizeof(int), gpuMemcpyHostToDevice, ctx->stream), "moe H2D slot") ||
-        !gpu_ok(gpuMemcpyAsync(dw, w, (size_t)pairs * sizeof(float), gpuMemcpyHostToDevice, ctx->stream), "moe H2D w"))
+        !gpu_ok(gpuMemcpyAsync(dslot, slot, (size_t)np * sizeof(int), gpuMemcpyHostToDevice, ctx->stream), "moe H2D slot") ||
+        !gpu_ok(gpuMemcpyAsync(dw, w, (size_t)np * sizeof(float), gpuMemcpyHostToDevice, ctx->stream), "moe H2D w"))
         return 0;
     picolm_moe_gather_kernel<<<(unsigned)pairs, 256, 0, ctx->stream>>>(dxg, x_dev, dsrc, D, x_stride > 0 ? x_stride : D);
     if (!gpu_ok(gpuGetLastError(), "moe gather")) return 0;
@@ -3971,7 +4047,10 @@ __global__ void picolm_moe_reduce_dev_kernel(float *out, int out_stride, const f
     const float g = gv ? 1.0f / (1.0f + expf(-gv[t])) : 1.0f;
     for (int d = (int)gpuThreadIdx_x; d < D; d += (int)gpuBlockDim_x) {
         float acc = 0.0f;
-        for (int i = 0; i < K; i++) acc += w[(size_t)t * K + i] * dwn[(size_t)slot[(size_t)t * K + i] * D + d];
+        for (int i = 0; i < K; i++) {
+            const float wi = w[(size_t)t * K + i];   /* 0: a pair the caller computes elsewhere (no row) */
+            if (wi != 0.0f) acc += wi * dwn[(size_t)slot[(size_t)t * K + i] * D + d];
+        }
         out[(size_t)t * out_stride + d] = acc + g * sh[(size_t)t * D + d];
     }
 }
