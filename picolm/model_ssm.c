@@ -6379,6 +6379,18 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
          * orders the kernels before the default-stream D2H below. */
         picolm_gpu_batch_end(gpu_dev);
         picolm_gpu_memcpy(s->x, pipe_x, (size_t)dim * sizeof(float), -1, gpu_dev);
+        /* --benchmark-live: the GPU layers' lines, same even-share split of the
+         * measured GPU range as the full-offload path below (the D2H above has
+         * completed the work).  The CPU tail (model_forward_range) emits its
+         * own per-layer lines through the BENCH_LAYER hooks.  Without this the
+         * hybrid split (-ngl N < n_layers) printed the CPU layers only and the
+         * GPU range was invisible. */
+        {
+            const double _gt = ssm_now_ms() - _gpu_layer_t0;
+            const double _per = n_gpu_layers > 0 ? _gt / (double)n_gpu_layers : 0.0;
+            for (int _bl = 0; _bl < n_gpu_layers; _bl++)
+                _gpu_bench_emit(_bl, 0, _per, 0, 0);
+        }
         model_forward_range(m, token, pos, n_gpu_layers,
                             c->n_layers - c->n_mtp_layers, 0, 0);
         /* Residual is in s->x; the tail's final norm + projection are the
