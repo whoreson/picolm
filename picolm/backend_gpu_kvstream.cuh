@@ -359,18 +359,35 @@ static void kvs_probe_h2d(kvs_state_t *st, size_t wave_rows)
     if (st->nb > 0 && st->bounce[0]) { sk = st->bounce[0]; sv = st->bounce[0] + nk; }
     else if (!st->pageable) { sk = st->host_k; sv = st->host_v; }
     if (!sk || !st->ring_k[0] || !st->ring_v[0]) return;
-    for (int w = 0; w < 2; w++) {                          /* warm-up, then measure */
+    /* A PCIe link idles at a low speed (seen: 1.7 GB/s on a cold link, 13 GB/s once busy) and ramps up under load, so keep it busy for
+     * ~250 ms first and report the first-copy rate separately. */
+    double cold = 0.0;
+    {
         const double t0 = kvs_now_ms();
-        const int reps = w ? 8 : 1;
-        for (int r = 0; r < reps; r++) {
+        gpuMemcpyAsync(st->ring_k[0], sk, nk, gpuMemcpyHostToDevice, st->s_h2d);
+        gpuMemcpyAsync(st->ring_v[0], sv, nv, gpuMemcpyHostToDevice, st->s_h2d);
+        gpuStreamSynchronize(st->s_h2d);
+        const double ms = kvs_now_ms() - t0;
+        cold = ms > 0 ? (double)(nk + nv) / (ms * 1e6) : 0.0;
+    }
+    const double tw = kvs_now_ms();
+    while (kvs_now_ms() - tw < 250.0) {
+        for (int r = 0; r < 4; r++) {
             gpuMemcpyAsync(st->ring_k[0], sk, nk, gpuMemcpyHostToDevice, st->s_h2d);
             gpuMemcpyAsync(st->ring_v[0], sv, nv, gpuMemcpyHostToDevice, st->s_h2d);
         }
         gpuStreamSynchronize(st->s_h2d);
-        const double ms = kvs_now_ms() - t0;
-        if (w) fprintf(stderr, "INFO: KV streaming: measured pinned host->VRAM copy rate: %.1f GB/s (%d x %.1f MiB in %.1f ms)\n",
-                       ms > 0 ? (double)reps * (nk + nv) / (ms * 1e6) : 0.0, reps, (nk + nv) / 1048576.0, ms);
     }
+    const int reps = 16;
+    const double t0 = kvs_now_ms();
+    for (int r = 0; r < reps; r++) {
+        gpuMemcpyAsync(st->ring_k[0], sk, nk, gpuMemcpyHostToDevice, st->s_h2d);
+        gpuMemcpyAsync(st->ring_v[0], sv, nv, gpuMemcpyHostToDevice, st->s_h2d);
+    }
+    gpuStreamSynchronize(st->s_h2d);
+    const double ms = kvs_now_ms() - t0;
+    fprintf(stderr, "INFO: KV streaming: measured pinned host->VRAM copy rate: %.1f GB/s on a warm link (%d x %.1f MiB in %.1f ms; first copy on the idle link: %.1f GB/s)\n",
+            ms > 0 ? (double)reps * (nk + nv) / (ms * 1e6) : 0.0, reps, (nk + nv) / 1048576.0, ms, cold);
     gpuGetLastError();
 }
 

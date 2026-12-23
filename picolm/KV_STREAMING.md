@@ -86,7 +86,8 @@ places later allocations (the prefill buffers) in system memory: decode looks fi
 first token. Check: Task Manager -> GPU -> "Shared GPU memory" rising during the run; or set NVIDIA Control Panel ->
 Manage 3D settings -> "CUDA - Sysmem Fallback Policy" = "Prefer No Sysmem Fallback" so oversubscription fails loudly.
 
-At startup the log shows `measured pinned host->VRAM copy rate: X GB/s`. That is the ceiling for decode once the context
+At startup the log shows `measured pinned host->VRAM copy rate: X GB/s on a warm link` (the link is kept busy for ~250 ms first; a
+PCIe link idles at a low speed and ramps up, so the "first copy on the idle link" figure is much lower and not meaningful). That is the ceiling for decode once the context
 outgrows the resident prefix (Gen4 x16 ~22-25, Gen3 x16 or Gen4 x8 ~11-13, Gen3 x8 or Gen4 x4 ~6-7). Cross-check with
 `nvidia-smi --query-gpu=pcie.link.gen.current,pcie.link.width.current --format=csv` while the GPU is busy.
 
@@ -119,3 +120,8 @@ Two measurements decide whether it pays on a given machine, both standalone:
   correctness check against a double reference. `g++ -O3 -march=native -std=c++14 -pthread tests/cpuattn_bench.cpp -o cpuattn_bench`,
   `./cpuattn_bench --check`, then `./cpuattn_bench --n 40000 --distinct 4 --threads 16`.
 * `tests/gpu_handoff_bench.cu` - the pure per-layer CPU<->GPU hand-off latency (`nvcc -O2 ...`; try the `spin` and `yield` modes).
+
+## Micro-benchmarks on Windows/MSVC (one command)
+`make msvc-bench-gpu` builds and runs both benchmarks with your detected SIMD tier, nvcc and MSVC setup (`tools/msvc_build.bat --bench --gpu`):
+the CPU cold-attention kernel (correctness check, then cost per decode token at 40k/100k cold tokens, at full and half thread count)
+and the CPU<->GPU hand-off latency. `make msvc-bench` = the CPU part only. Copy the whole printed block.

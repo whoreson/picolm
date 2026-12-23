@@ -9,7 +9,8 @@
  *
  * This file is the kernel + a correctness check + a throughput benchmark, so the idea can be judged on a real machine
  * before it is wired into the server:
- *     g++ -O3 -march=native -std=c++14 -pthread tests/cpuattn_bench.cpp -o cpuattn_bench
+ *     make msvc-bench-gpu            (Windows/MSVC: builds and runs everything; `make msvc-bench` = CPU part only)
+ *     g++ -O3 -march=native -std=c++14 -pthread tests/cpuattn_bench.cpp -o cpuattn_bench     (Linux/MinGW)
  *     ./cpuattn_bench --check                         correctness vs a double-precision reference
  *     ./cpuattn_bench --n 40000 --threads 16          decode-step cost at 40k cold tokens (Qwen3.6-27B shape)
  *     ./cpuattn_bench --n 100000 --distinct 4 --threads 16 --gpu-base-ms 73
@@ -37,7 +38,7 @@ struct Partial { float m, l; float acc[HD]; };                         /* one pe
 
 static inline float h2f(uint16_t h)
 {
-#ifdef __F16C__
+#if defined(__F16C__)
     return _cvtsh_ss(h);
 #else
     const uint32_t s = (uint32_t)(h & 0x8000) << 16; uint32_t e = (h >> 10) & 31, m = h & 1023, u;
@@ -48,7 +49,7 @@ static inline float h2f(uint16_t h)
 }
 static inline uint16_t f2h(float f)
 {
-#ifdef __F16C__
+#if defined(__F16C__)
     return _cvtss_sh(f, 0);
 #else
     uint32_t u; memcpy(&u, &f, 4); const uint32_t s = (u >> 16) & 0x8000; int e = (int)((u >> 23) & 255) - 112; uint32_t m = (u >> 13) & 1023;

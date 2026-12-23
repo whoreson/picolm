@@ -52,6 +52,7 @@ if /i "%ARG%"=="--fa3test" goto arg_fa3test
 if /i "%ARG%"=="--selftest" goto arg_selftest
 if /i "%ARG%"=="--print-tier" goto arg_print_tier
 if /i "%ARG%"=="--viz" goto arg_viz
+if /i "%ARG%"=="--bench" goto arg_bench
 echo WARN: ignoring unknown argument "%ARG%"
 shift
 goto parse_args
@@ -73,6 +74,12 @@ shift
 goto parse_args
 :arg_viz
 set "MSVC_VIZ=1"
+shift
+goto parse_args
+:arg_bench
+rem Build and run the KV-streaming micro-benchmarks (tests\cpuattn_bench.cpp; with --gpu also
+rem tests\gpu_handoff_bench.cu) instead of the model. See the :bench_* labels below.
+set "MSVC_BENCH=1"
 shift
 goto parse_args
 :args_done
@@ -324,6 +331,7 @@ rem top level (parse-time) or !VAR! where it was just assigned inside a loop --
 rem mixing the two inside a block is what made an earlier version print an empty
 rem nvcc path and then fail to extend INCLUDE, so cl.exe could not find
 rem cuda_profiler_api.h.
+if defined MSVC_BENCH if not defined MSVC_GPU goto bench_cpu
 if not defined MSVC_GPU goto cuda_done
 
 set "MSVC_CF=!MSVC_CF! /D PICOLM_GPU=1 /D PICOLM_CUDA=1"
@@ -374,6 +382,7 @@ set "NVCC_FLAGS=-O3 --fmad=false -std=c++14 %NVCC_EXTRA% %NVCC_SIMD_DEF% -DPICOL
 rem --selftest only inspects the environment; it must not compile the .cu files
 rem (that is the slow part of this target). Skip straight to the checks.
 if defined MSVC_SELFTEST goto cuda_done
+if defined MSVC_BENCH goto bench_gpu
 
 set "MSVC_CUOBJS="
 for %%f in (backend_gpu_kernels.cu) do call :cuda_one "%%f"
@@ -402,6 +411,52 @@ set "MSVC_GPU=1"
 set "MSVC_FA3TEST=1"
 shift
 goto parse_args
+
+:bench_gpu
+rem ---- --bench --gpu: CPU<->GPU hand-off latency --------------------------
+rem Same nvcc invocation as :cuda_one and --fa3test (the one known to work with
+rem this MSVC + CUDA combination). Falls through into :bench_cpu.
+echo [nvcc] tests\gpu_handoff_bench.cu
+"!NVCC!" !NVCC_FLAGS! "ghb_win.obj" "tests\gpu_handoff_bench.cu"
+if errorlevel 1 goto fail
+echo [link] gpu_handoff_bench.exe
+"!NVCC!" -gencode arch=compute_89,code=sm_89 -o gpu_handoff_bench.exe ghb_win.obj "!CUDA_ROOT!\lib\x64\cudart.lib"
+if errorlevel 1 goto fail
+del /q ghb_win.obj 2>nul
+copy /y "!CUDA_ROOT!\bin\cudart64_*.dll" . >nul 2>&1
+set "MSVC_BENCH_GPU=1"
+
+:bench_cpu
+rem ---- --bench: CPU cold-attention kernel (correctness, then cost per decode token)
+echo [cl] tests\cpuattn_bench.cpp  ^(%MSVC_SIMD%^)
+cl /nologo /O2 /EHsc /W3 /wd4068 /wd4244 /wd4267 /wd4996 /wd4018 /wd4146 %MSVC_ARCH% /Fe:cpuattn_bench.exe tests\cpuattn_bench.cpp
+if errorlevel 1 goto fail
+del /q cpuattn_bench.obj 2>nul
+set /a BENCH_T=%NUMBER_OF_PROCESSORS%
+set /a BENCH_H=%NUMBER_OF_PROCESSORS%/2
+echo.
+echo ===== 1/5 CPU attention kernel: correctness vs a double-precision reference =====
+cpuattn_bench.exe --check
+if errorlevel 1 goto fail
+echo.
+echo ===== 2/5 cold attention per decode token: 40000 cold tokens, !BENCH_T! threads =====
+cpuattn_bench.exe --n 40000 --distinct 4 --threads !BENCH_T!
+echo.
+echo ===== 3/5 same, !BENCH_H! threads  ^(does it scale, or is DRAM the wall?^) =====
+cpuattn_bench.exe --n 40000 --distinct 4 --threads !BENCH_H!
+echo.
+echo ===== 4/5 100000 cold tokens, !BENCH_T! threads =====
+cpuattn_bench.exe --n 100000 --distinct 4 --threads !BENCH_T!
+if not defined MSVC_BENCH_GPU goto bench_done
+echo.
+echo ===== 5/5 CPU^<-^>GPU hand-off latency per attention layer =====
+gpu_handoff_bench.exe
+gpu_handoff_bench.exe spin
+:bench_done
+echo.
+echo === bench done: copy everything above ===
+popd 2>nul
+exit /b 0
 
 :cuda_one
 echo [nvcc] %~1
