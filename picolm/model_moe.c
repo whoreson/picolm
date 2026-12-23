@@ -344,10 +344,11 @@ void moe_forward_routed(model_t *m, run_state_t *s, const float *x, const float 
  * tokens. The mm_id path dequantised every weight row to float and ran float
  * dots against Q8_0 inputs, ~6x the work per byte. */
 static int moe_kq_ok(gguf_type_t t) { return t == GGUF_TYPE_Q4_K || t == GGUF_TYPE_Q5_K || t == GGUF_TYPE_Q6_K; }
-static inline float moe_kq_dot(gguf_type_t t, const void *w, const block_q8_K *x, int n) {
-    return t == GGUF_TYPE_Q4_K ? vec_dot_q4_K_q8_K(w, x, n)
-         : t == GGUF_TYPE_Q5_K ? vec_dot_q5_K_q8_K(w, x, n)
-         :                       vec_dot_q6_K_q8_K(w, x, n);
+static inline void moe_kq_dot_ptrs(gguf_type_t t, const void *w, const block_q8_K *const *yp,
+                                   int nc, int n, float *res) {
+    if (t == GGUF_TYPE_Q4_K)      vec_dot_q4_K_q8_K_ptrs(w, yp, nc, n, res);
+    else if (t == GGUF_TYPE_Q5_K) vec_dot_q5_K_q8_K_ptrs(w, yp, nc, n, res);
+    else                          vec_dot_q6_K_q8_K_ptrs(w, yp, nc, n, res);
 }
 typedef struct {
     const void *gate, *up, *down;
@@ -364,17 +365,29 @@ static void moe_kq_gu_task(int e, void *v) {
     if (!cnt) return;
     const int *as = c->assign + (size_t)e * c->n_tokens;
     const size_t rbg = gguf_type_row_size(c->tg, c->dim), rbu = gguf_type_row_size(c->tu, c->dim);
-    const uint8_t *wg = (const uint8_t *)c->gate + (size_t)e * c->n_ff * rbg;
-    const uint8_t *wu = (const uint8_t *)c->up + (size_t)e * c->n_ff * rbu;
+    const uint8_t *wg_base = (const uint8_t *)c->gate + (size_t)e * c->n_ff * rbg;
+    const uint8_t *wu_base = (const uint8_t *)c->up + (size_t)e * c->n_ff * rbu;
     const int nbx = c->dim / 256;
-    for (int r = 0; r < c->n_ff; r++, wg += rbg, wu += rbu)
-        for (int a = 0; a < cnt; a++) {
-            const int t = as[a] >> 8, sl = as[a] & 0xff;
-            const block_q8_K *x = c->xk + (size_t)t * nbx;
-            const size_t o = ((size_t)t * c->n_used + sl) * c->n_ff + r;
-            c->g[o] = moe_kq_dot(c->tg, wg, x, c->dim);
-            c->u[o] = moe_kq_dot(c->tu, wu, x, c->dim);
+    for (int a0 = 0; a0 < cnt; a0 += 64) {
+        const int nc = (cnt - a0 < 64) ? (cnt - a0) : 64;
+        const block_q8_K *xp[64];
+        size_t obase[64];
+        for (int a = 0; a < nc; a++) {
+            const int t = as[a0 + a] >> 8, sl = as[a0 + a] & 0xff;
+            xp[a] = c->xk + (size_t)t * nbx;
+            obase[a] = ((size_t)t * c->n_used + sl) * c->n_ff;
         }
+        const uint8_t *wg = wg_base, *wu = wu_base;
+        float rg[64], ru[64];
+        for (int r = 0; r < c->n_ff; r++, wg += rbg, wu += rbu) {
+            moe_kq_dot_ptrs(c->tg, wg, xp, nc, c->dim, rg);
+            moe_kq_dot_ptrs(c->tu, wu, xp, nc, c->dim, ru);
+            for (int a = 0; a < nc; a++) {
+                c->g[obase[a] + r] = rg[a];
+                c->u[obase[a] + r] = ru[a];
+            }
+        }
+    }
 }
 
 static void moe_kq_dn_task(int e, void *v) {
@@ -383,14 +396,25 @@ static void moe_kq_dn_task(int e, void *v) {
     if (!cnt) return;
     const int *as = c->assign + (size_t)e * c->n_tokens;
     const size_t rbd = gguf_type_row_size(c->td, c->n_ff);
-    const uint8_t *wd = (const uint8_t *)c->down + (size_t)e * c->dim * rbd;
+    const uint8_t *wd_base = (const uint8_t *)c->down + (size_t)e * c->dim * rbd;
     const int nbh = c->n_ff / 256;
-    for (int r = 0; r < c->dim; r++, wd += rbd)
-        for (int a = 0; a < cnt; a++) {
-            const int t = as[a] >> 8, sl = as[a] & 0xff;
+    for (int a0 = 0; a0 < cnt; a0 += 64) {
+        const int nc = (cnt - a0 < 64) ? (cnt - a0) : 64;
+        const block_q8_K *hp[64];
+        size_t obase[64];
+        for (int a = 0; a < nc; a++) {
+            const int t = as[a0 + a] >> 8, sl = as[a0 + a] & 0xff;
             const size_t ts = (size_t)t * c->n_used + sl;
-            c->dn[ts * c->dim + r] = moe_kq_dot(c->td, wd, c->hk + ts * nbh, c->n_ff);
+            hp[a] = c->hk + ts * nbh;
+            obase[a] = ts * c->dim;
         }
+        const uint8_t *wd = wd_base;
+        float rd[64];
+        for (int r = 0; r < c->dim; r++, wd += rbd) {
+            moe_kq_dot_ptrs(c->td, wd, hp, nc, c->n_ff, rd);
+            for (int a = 0; a < nc; a++) c->dn[obase[a] + r] = rd[a];
+        }
+    }
 }
 
 

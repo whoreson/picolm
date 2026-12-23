@@ -3960,8 +3960,27 @@ int picolm_sgemm_d_q4k(int m, int n, int k_blocks_q4k,
 #if defined(__AVX2__) && defined(__F16C__)
     if (m < 1 || n < 1 || k_blocks_q4k < 1)
         return 0;
-    /* Decode-once R8 path (VNNI / AVX2) for big shapes; falls through to the 4-column tile kernel. */
+    /* Decode-once R8 path (VNNI / AVX2) for big shapes; decode-once multi-column
+     * dot when contiguous (avoids re-decoding each Q4_K block per column). */
     if (sgemm_q4_k_q8_k_fast(m, n, k_blocks_q4k, A, lda_q4k, B, ldb_q8k, C, (size_t)ldc, ith, nth)) return 1;
+    if (lda_q4k == k_blocks_q4k && ldb_q8k == k_blocks_q4k && nth >= 1 && ith >= 0 && ith < nth) {
+        const int gpt = (m + nth - 1) / nth;
+        const int r0 = ith * gpt;
+        const int r1 = (ith + 1) * gpt < m ? (ith + 1) * gpt : m;
+        const size_t ys = (size_t)k_blocks_q4k * sizeof(block_q8_K);
+        const size_t rb = (size_t)k_blocks_q4k * sizeof(block_q4_K);
+        const int k = k_blocks_q4k * QK_K;
+        float tmp[64];
+        for (int i = r0; i < r1; ++i) {
+            const char *wr = (const char *)A + (size_t)i * rb;
+            for (int c0 = 0; c0 < n; c0 += 64) {
+                const int nc = n - c0 < 64 ? n - c0 : 64;
+                vec_dot_q4_K_q8_K_cols(wr, (const char *)B + (size_t)c0 * ys, ys, nc, k, tmp);
+                for (int c = 0; c < nc; ++c) C[(size_t)(c0 + c) * (size_t)ldc + i] = tmp[c];
+            }
+        }
+        return 1;
+    }
     sgemm_q4k_q8k_d4(m, n, k_blocks_q4k, (const block_q4_K*)A, lda_q4k,
                      (const block_q8_K*)B, ldb_q8k, C, ldc, ith, nth);
     return 1;

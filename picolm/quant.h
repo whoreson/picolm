@@ -1811,6 +1811,8 @@ float vec_dot_q6_K_f32(const void *src, const float *x, int n);
 float vec_dot_q6_0_f32(const void *src, const float *x, int n);
 float vec_dot_q6_0_q8_0(const void *src_q6, const void *src_q8, int n);
 float vec_dot_q6_K_q8_K(const void *src_q6, const void *src_q8, int n);
+void vec_dot_q6_K_q8_K_ptrs(const void *src_q6, const block_q8_K *const *yp, int nc, int n, float *res);
+void vec_dot_q6_K_q8_K_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res);
 /* Q6_K_R4 GEMV: dot 4 interleaved weight rows (one block group) against one
  * Q8_K-quantized activation row. vx points at (n/256) block_q6_K_R4 blocks
  * (the start of a row group; group index = row_idx/4). vy points at (n/256)
@@ -1892,8 +1894,12 @@ float vec_dot_iq4_xs_q8_k(const void *src_iq4, const void *src_q8, int n);
 float vec_dot_iq4_xs_f32(const void *src_iq4, const float *x, int n);
 /* Q4_K * Q8_K dot product: Q4_K weights with pre-quantized Q8_K input */
 float vec_dot_q4_K_q8_K(const void *src_q4, const void *src_q8, int n);
+void vec_dot_q4_K_q8_K_ptrs(const void *src_q4, const block_q8_K *const *yp, int nc, int n, float *res);
+void vec_dot_q4_K_q8_K_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res);
 /* Q5_K * Q8_K dot product: Q5_K weights with pre-quantized Q8_K input */
 float vec_dot_q5_K_q8_K(const void *src_q5, const void *src_q8, int n);
+void vec_dot_q5_K_q8_K_ptrs(const void *src_q5, const block_q8_K *const *yp, int nc, int n, float *res);
+void vec_dot_q5_K_q8_K_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res);
 /* Q5_1 * Q8_0 dot product: Q5_1 weights with pre-quantized Q8_0 input */
 float vec_dot_q5_1_q8_0(const void *src_q5, const void *src_q8, int n);
 /* Q5_1 row to Q8_0 shadow: for weight-stationary batching */

@@ -2241,6 +2241,123 @@ float vec_dot_q6_K_q8_K(const void *src_q6, const void *src_q8, int n) {
 #endif
 }
 
+/* Decode-once multi-column Q6_K x Q8_K dot: unpacks each weight block once and
+ * dots against up to 4 activation columns (bit-identical to vec_dot_q6_K_q8_K). */
+#if defined(PICOLM_AVX2)
+#define Q6K_COL_DEF(NC)                                                                        \
+static void q6k_dotn_##NC(const block_q6_K *x, const block_q8_K *const *yp, int nb,            \
+                          float *res) {                                                        \
+    const __m256i m3   = _mm256_set1_epi8(3);                                                  \
+    const __m256i m12  = _mm256_set1_epi8(12);                                                 \
+    const __m256i m15  = _mm256_set1_epi8(15);                                                 \
+    const __m256i m48  = _mm256_set1_epi8(48);                                                 \
+    const __m256i m64  = _mm256_set1_epi8(-64);                                                \
+    __m256 acc[NC];                                                                            \
+    for (int c = 0; c < NC; ++c) acc[c] = _mm256_setzero_ps();                                 \
+    for (int i = 0; i < nb; ++i) {                                                             \
+        const float dw = fp16_to_fp32_lookup(x[i].d);                                          \
+        const uint8_t *ql = x[i].ql;                                                           \
+        const uint8_t *qh = x[i].qh;                                                           \
+        const __m128i scales = _mm_loadu_si128((const __m128i *)x[i].scales);                  \
+        const __m256i scales_16 = _mm256_cvtepi8_epi16(scales);                                \
+        __m256i sumi[NC];                                                                      \
+        for (int c = 0; c < NC; ++c) {                                                         \
+            const __m256i q8sums = _mm256_loadu_si256((const __m256i *)yp[c][i].bsums);        \
+            const __m256i q8sclsub = _mm256_slli_epi32(_mm256_madd_epi16(q8sums, scales_16), 5); \
+            sumi[c] = _mm256_sub_epi32(_mm256_setzero_si256(), q8sclsub);                      \
+        }                                                                                      \
+        int is = 0;                                                                            \
+        for (int j = 0; j < 2; ++j) {                                                          \
+            const __m256i q4bits1 = _mm256_loadu_si256((const __m256i *)ql); ql += 32;         \
+            const __m256i q4bits2 = _mm256_loadu_si256((const __m256i *)ql); ql += 32;         \
+            const __m256i q4bitsH = _mm256_loadu_si256((const __m256i *)qh); qh += 32;         \
+            const int off = j * 128;                                                           \
+            {                                                                                  \
+                const __m256i q4_0 = _mm256_or_si256(_mm256_and_si256(q4bits1, m15),           \
+                                     _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m3), 4));     \
+                const __m256i q4_1 = _mm256_or_si256(_mm256_and_si256(q4bits2, m15),           \
+                                     _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m12), 2));    \
+                const __m256i sc_0 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales,             \
+                                     _mm_loadu_si128((const __m128i *)(get_scale_shuffle_k6 + 16 * (is + 0))))); \
+                const __m256i sc_1 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales,             \
+                                     _mm_loadu_si128((const __m128i *)(get_scale_shuffle_k6 + 16 * (is + 1))))); \
+                for (int c = 0; c < NC; ++c) {                                                 \
+                    const int8_t *q8 = yp[c][i].qs + off;                                      \
+                    const __m256i p0 = _mm256_madd_epi16(sc_0, _mm256_maddubs_epi16(q4_0,      \
+                                       _mm256_loadu_si256((const __m256i *)(q8 +  0))));       \
+                    const __m256i p1 = _mm256_madd_epi16(sc_1, _mm256_maddubs_epi16(q4_1,      \
+                                       _mm256_loadu_si256((const __m256i *)(q8 + 32))));       \
+                    sumi[c] = _mm256_add_epi32(sumi[c], _mm256_add_epi32(p0, p1));             \
+                }                                                                              \
+            }                                                                                  \
+            {                                                                                  \
+                const __m256i q4_2 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), m15), \
+                                     _mm256_and_si256(q4bitsH, m48));                          \
+                const __m256i q4_3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), m15), \
+                                     _mm256_srli_epi16(_mm256_and_si256(q4bitsH, m64), 2));    \
+                const __m256i sc_2 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales,             \
+                                     _mm_loadu_si128((const __m128i *)(get_scale_shuffle_k6 + 16 * (is + 2))))); \
+                const __m256i sc_3 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales,             \
+                                     _mm_loadu_si128((const __m128i *)(get_scale_shuffle_k6 + 16 * (is + 3))))); \
+                for (int c = 0; c < NC; ++c) {                                                 \
+                    const int8_t *q8 = yp[c][i].qs + off;                                      \
+                    const __m256i p2 = _mm256_madd_epi16(sc_2, _mm256_maddubs_epi16(q4_2,      \
+                                       _mm256_loadu_si256((const __m256i *)(q8 + 64))));       \
+                    const __m256i p3 = _mm256_madd_epi16(sc_3, _mm256_maddubs_epi16(q4_3,      \
+                                       _mm256_loadu_si256((const __m256i *)(q8 + 96))));       \
+                    sumi[c] = _mm256_add_epi32(sumi[c], _mm256_add_epi32(p2, p3));             \
+                }                                                                              \
+            }                                                                                  \
+            is += 4;                                                                           \
+        }                                                                                      \
+        for (int c = 0; c < NC; ++c) {                                                         \
+            const float d = yp[c][i].d * dw;                                                   \
+            acc[c] = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(sumi[c]), acc[c]); \
+        }                                                                                      \
+    }                                                                                          \
+    for (int c = 0; c < NC; ++c) res[c] = hsum_avx(acc[c]);                                    \
+}
+Q6K_COL_DEF(1)
+Q6K_COL_DEF(2)
+Q6K_COL_DEF(3)
+Q6K_COL_DEF(4)
+#undef Q6K_COL_DEF
+#endif
+
+void vec_dot_q6_K_q8_K_ptrs(const void *src_q6, const block_q8_K *const *yp, int nc, int n, float *res) {
+#if defined(PICOLM_AVX2)
+    if (n % 256 == 0) {
+        const block_q6_K *x = (const block_q6_K *)src_q6;
+        const int nb = n / 256;
+        int c = 0;
+        while (c < nc) {
+            const int g = (nc - c >= 4) ? 4 : (nc - c);
+            switch (g) {
+            case 4: q6k_dotn_4(x, yp + c, nb, res + c); break;
+            case 3: q6k_dotn_3(x, yp + c, nb, res + c); break;
+            case 2: q6k_dotn_2(x, yp + c, nb, res + c); break;
+            default: q6k_dotn_1(x, yp + c, nb, res + c); break;
+            }
+            c += g;
+        }
+        return;
+    }
+#endif
+    for (int c = 0; c < nc; ++c) res[c] = vec_dot_q6_K_q8_K(src_q6, yp[c], n);
+}
+
+void vec_dot_q6_K_q8_K_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res) {
+    const char *yb = (const char *)vy;
+    int c = 0;
+    while (c < nc) {
+        const block_q8_K *ptrs[8];
+        const int g = (nc - c >= 8) ? 8 : (nc - c);
+        for (int j = 0; j < g; ++j) ptrs[j] = (const block_q8_K *)(yb + (size_t)(c + j) * ystride);
+        vec_dot_q6_K_q8_K_ptrs(vx, ptrs, g, n, res + c);
+        c += g;
+    }
+}
+
 /* ================================================================
  * vec_dot_q6_K_R4_q8_K: Q6_K_R4 (4-row interleaved) GEMV against Q8_K.
  *
@@ -3547,6 +3664,129 @@ static inline __m128i mul_add_epi8_sse(const __m128i x, const __m128i y) {
     return _mm_maddubs_epi16(ax, sy);
 }
 #endif
+
+/* Decode-once multi-column Q4_K x Q8_K dot: unpacks scales and nibbles once per
+ * 256-weight block and dots against up to 4 activation columns (bit-identical to
+ * vec_dot_q4_K_q8_K). */
+#if defined(PICOLM_AVX2)
+static const uint8_t kq45_scale_shuffle[256] = {
+     0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+     2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+     4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5,
+     6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7,
+     8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9,
+    10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,
+    12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,
+    14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15
+};
+
+#define Q4K_COL_DEF(NC)                                                                        \
+static void q4k_dotn_##NC(const block_q4_K *x, const block_q8_K *const *yp, int nb,            \
+                          float *res) {                                                        \
+    static const uint32_t kmask1 = 0x3f3f3f3f;                                                 \
+    static const uint32_t kmask2 = 0x0f0f0f0f;                                                 \
+    static const uint32_t kmask3 = 0x03030303;                                                 \
+    const __m256i m4 = _mm256_set1_epi8(0xF);                                                  \
+    __m256 acc[NC];                                                                            \
+    __m128 acc_m[NC];                                                                          \
+    for (int c = 0; c < NC; ++c) { acc[c] = _mm256_setzero_ps(); acc_m[c] = _mm_setzero_ps(); } \
+    for (int i = 0; i < nb; ++i) {                                                             \
+        const float dw = fp16_to_fp32_lookup(x[i].d);                                          \
+        const float dmin_w = fp16_to_fp32_lookup(x[i].dmin);                                   \
+        uint32_t utmp[4];                                                                      \
+        memcpy(utmp, x[i].scales, 12);                                                         \
+        utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);                \
+        { const uint32_t uaux = utmp[1] & kmask1;                                              \
+          utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);                     \
+          utmp[2] = uaux; }                                                                    \
+        utmp[0] &= kmask1;                                                                     \
+        const __m256i mins_and_scales = _mm256_cvtepu8_epi16(                                  \
+            _mm_set_epi32((int)utmp[3], (int)utmp[2], (int)utmp[1], (int)utmp[0]));            \
+        const __m128i mins128 = _mm256_extracti128_si256(mins_and_scales, 1);                  \
+        const __m128i sc128 = _mm256_castsi256_si128(mins_and_scales);                         \
+        const __m256i scales256 = _mm256_insertf128_si256(_mm256_castsi128_si256(sc128), sc128, 1); \
+        __m256i sumi[NC];                                                                      \
+        for (int c = 0; c < NC; ++c) {                                                         \
+            const __m256i q8sums = _mm256_loadu_si256((const __m256i *)yp[c][i].bsums);        \
+            const __m128i q8s = _mm_hadd_epi16(_mm256_castsi256_si128(q8sums),                 \
+                                               _mm256_extracti128_si256(q8sums, 1));           \
+            const __m128i prod = _mm_madd_epi16(mins128, q8s);                                 \
+            acc_m[c] = _mm_fmadd_ps(_mm_set1_ps(-yp[c][i].d * dmin_w),                         \
+                                    _mm_cvtepi32_ps(prod), acc_m[c]);                          \
+            sumi[c] = _mm256_setzero_si256();                                                  \
+        }                                                                                      \
+        const uint8_t *q4 = x[i].qs;                                                           \
+        for (int j = 0; j < 4; ++j) {                                                          \
+            const __m256i scale_l = _mm256_shuffle_epi8(scales256,                             \
+                _mm256_loadu_si256((const __m256i *)kq45_scale_shuffle + 2 * j));              \
+            const __m256i scale_h = _mm256_shuffle_epi8(scales256,                             \
+                _mm256_loadu_si256((const __m256i *)kq45_scale_shuffle + 2 * j + 1));          \
+            const __m256i q4bits = _mm256_loadu_si256((const __m256i *)q4); q4 += 32;          \
+            const __m256i q4l = _mm256_and_si256(q4bits, m4);                                  \
+            const __m256i q4h = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);            \
+            const int off = j * 64;                                                            \
+            for (int c = 0; c < NC; ++c) {                                                     \
+                const int8_t *q8 = yp[c][i].qs + off;                                          \
+                const __m256i p16l = _mm256_madd_epi16(scale_l, _mm256_maddubs_epi16(q4l,      \
+                                     _mm256_loadu_si256((const __m256i *)(q8 +  0))));         \
+                const __m256i p16h = _mm256_madd_epi16(scale_h, _mm256_maddubs_epi16(q4h,      \
+                                     _mm256_loadu_si256((const __m256i *)(q8 + 32))));         \
+                sumi[c] = _mm256_add_epi32(sumi[c], _mm256_add_epi32(p16l, p16h));             \
+            }                                                                                  \
+        }                                                                                      \
+        for (int c = 0; c < NC; ++c)                                                           \
+            acc[c] = _mm256_fmadd_ps(_mm256_set1_ps(yp[c][i].d * dw),                          \
+                                     _mm256_cvtepi32_ps(sumi[c]), acc[c]);                     \
+    }                                                                                          \
+    for (int c = 0; c < NC; ++c) {                                                             \
+        __m128 m = _mm_add_ps(acc_m[c], _mm_movehl_ps(acc_m[c], acc_m[c]));                    \
+        m = _mm_add_ss(m, _mm_movehdup_ps(m));                                                 \
+        __m128 r = _mm_add_ps(_mm256_extractf128_ps(acc[c], 1), _mm256_castps256_ps128(acc[c])); \
+        r = _mm_add_ps(r, _mm_movehl_ps(r, r));                                                \
+        r = _mm_add_ss(r, _mm_movehdup_ps(r));                                                 \
+        res[c] = _mm_cvtss_f32(r) + _mm_cvtss_f32(m);                                          \
+    }                                                                                          \
+}
+Q4K_COL_DEF(1)
+Q4K_COL_DEF(2)
+Q4K_COL_DEF(3)
+Q4K_COL_DEF(4)
+#undef Q4K_COL_DEF
+#endif
+
+void vec_dot_q4_K_q8_K_ptrs(const void *src_q4, const block_q8_K *const *yp, int nc, int n, float *res) {
+#if defined(PICOLM_AVX2)
+    if (n % 256 == 0) {
+        const block_q4_K *x = (const block_q4_K *)src_q4;
+        const int nb = n / 256;
+        int c = 0;
+        while (c < nc) {
+            const int g = (nc - c >= 4) ? 4 : (nc - c);
+            switch (g) {
+            case 4: q4k_dotn_4(x, yp + c, nb, res + c); break;
+            case 3: q4k_dotn_3(x, yp + c, nb, res + c); break;
+            case 2: q4k_dotn_2(x, yp + c, nb, res + c); break;
+            default: q4k_dotn_1(x, yp + c, nb, res + c); break;
+            }
+            c += g;
+        }
+        return;
+    }
+#endif
+    for (int c = 0; c < nc; ++c) res[c] = vec_dot_q4_K_q8_K(src_q4, yp[c], n);
+}
+
+void vec_dot_q4_K_q8_K_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res) {
+    const char *yb = (const char *)vy;
+    int c = 0;
+    while (c < nc) {
+        const block_q8_K *ptrs[8];
+        const int g = (nc - c >= 8) ? 8 : (nc - c);
+        for (int j = 0; j < g; ++j) ptrs[j] = (const block_q8_K *)(yb + (size_t)(c + j) * ystride);
+        vec_dot_q4_K_q8_K_ptrs(vx, ptrs, g, n, res + c);
+        c += g;
+    }
+}
 /* ================================================================
  * vec_dot_q5_K_q8_K: int8 MAC for Q5_K weights * Q8_K input
  * Adapted from llama.cpp's ggml_vec_dot_q5_K_q8_K (AVX2, AVX, scalar).
@@ -3872,6 +4112,120 @@ float vec_dot_q5_K_q8_K(const void *src_q5, const void *src_q8, int n) {
         return sumf;
     }
 #endif
+}
+
+/* Decode-once multi-column Q5_K x Q8_K dot: unpacks scales, low nibbles and
+ * high bits once per 256-weight block and dots against up to 4 activation
+ * columns (bit-identical to vec_dot_q5_K_q8_K). */
+#if defined(PICOLM_AVX2)
+#define Q5K_COL_DEF(NC)                                                                        \
+static void q5k_dotn_##NC(const block_q5_K *x, const block_q8_K *const *yp, int nb,            \
+                          float *res) {                                                        \
+    static const uint32_t kmask1 = 0x3f3f3f3f;                                                 \
+    static const uint32_t kmask2 = 0x0f0f0f0f;                                                 \
+    static const uint32_t kmask3 = 0x03030303;                                                 \
+    const __m256i m4 = _mm256_set1_epi8(0xF);                                                  \
+    const __m128i mzero = _mm_setzero_si128();                                                 \
+    const __m256i mone = _mm256_set1_epi8(1);                                                  \
+    __m256 acc[NC];                                                                            \
+    float summs[NC];                                                                           \
+    for (int c = 0; c < NC; ++c) { acc[c] = _mm256_setzero_ps(); summs[c] = 0.0f; }            \
+    for (int i = 0; i < nb; ++i) {                                                             \
+        const float dw = fp16_to_fp32_lookup(x[i].d);                                          \
+        const float dmin_w = fp16_to_fp32_lookup(x[i].dm);                                     \
+        uint32_t utmp[4];                                                                      \
+        memcpy(utmp, x[i].scales, 12);                                                         \
+        utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);                \
+        { const uint32_t uaux = utmp[1] & kmask1;                                              \
+          utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);                     \
+          utmp[2] = uaux; }                                                                    \
+        utmp[0] &= kmask1;                                                                     \
+        const __m256i mins_and_scales = _mm256_cvtepu8_epi16(                                  \
+            _mm_set_epi32((int)utmp[3], (int)utmp[2], (int)utmp[1], (int)utmp[0]));            \
+        const __m128i mins128 = _mm256_extracti128_si256(mins_and_scales, 1);                  \
+        const __m128i sc128 = _mm256_castsi256_si128(mins_and_scales);                         \
+        const __m256i scales = _mm256_insertf128_si256(_mm256_castsi128_si256(sc128), sc128, 1); \
+        __m256i sumi[NC];                                                                      \
+        for (int c = 0; c < NC; ++c) {                                                         \
+            const __m256i q8sums = _mm256_loadu_si256((const __m256i *)yp[c][i].bsums);        \
+            const __m128i q8s = _mm_hadd_epi16(_mm256_castsi256_si128(q8sums),                 \
+                                               _mm256_extracti128_si256(q8sums, 1));           \
+            const __m128i prod = _mm_madd_epi16(mins128, q8s);                                 \
+            const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(prod, mzero), mzero);           \
+            summs[c] += (-yp[c][i].d * dmin_w) * (float)_mm_extract_epi32(hsum, 0);            \
+            sumi[c] = _mm256_setzero_si256();                                                  \
+        }                                                                                      \
+        const uint8_t *q5 = x[i].qs;                                                           \
+        const __m256i hbits = _mm256_loadu_si256((const __m256i *)x[i].qh);                    \
+        __m256i hmask = mone;                                                                  \
+        int bit = 0;                                                                           \
+        for (int j = 0; j < 4; ++j) {                                                          \
+            const __m256i scale_0 = _mm256_shuffle_epi8(scales,                                \
+                _mm256_loadu_si256((const __m256i *)kq45_scale_shuffle + 2 * j + 0));          \
+            const __m256i scale_1 = _mm256_shuffle_epi8(scales,                                \
+                _mm256_loadu_si256((const __m256i *)kq45_scale_shuffle + 2 * j + 1));          \
+            const __m256i q5bits = _mm256_loadu_si256((const __m256i *)q5); q5 += 32;          \
+            const __m256i q5_0 = _mm256_add_epi8(_mm256_and_si256(q5bits, m4),                 \
+                _mm256_slli_epi16(_mm256_srli_epi16(_mm256_and_si256(hbits, hmask), bit++), 4)); \
+            hmask = _mm256_slli_epi16(hmask, 1);                                               \
+            const __m256i q5_1 = _mm256_add_epi8(_mm256_and_si256(_mm256_srli_epi16(q5bits, 4), m4), \
+                _mm256_slli_epi16(_mm256_srli_epi16(_mm256_and_si256(hbits, hmask), bit++), 4)); \
+            hmask = _mm256_slli_epi16(hmask, 1);                                               \
+            const int off = j * 64;                                                            \
+            for (int c = 0; c < NC; ++c) {                                                     \
+                const int8_t *q8 = yp[c][i].qs + off;                                          \
+                const __m256i p0 = _mm256_madd_epi16(scale_0, _mm256_maddubs_epi16(q5_0,       \
+                                   _mm256_loadu_si256((const __m256i *)(q8 +  0))));           \
+                const __m256i p1 = _mm256_madd_epi16(scale_1, _mm256_maddubs_epi16(q5_1,       \
+                                   _mm256_loadu_si256((const __m256i *)(q8 + 32))));           \
+                sumi[c] = _mm256_add_epi32(sumi[c], _mm256_add_epi32(p0, p1));                 \
+            }                                                                                  \
+        }                                                                                      \
+        for (int c = 0; c < NC; ++c)                                                           \
+            acc[c] = _mm256_fmadd_ps(_mm256_set1_ps(yp[c][i].d * dw),                          \
+                                     _mm256_cvtepi32_ps(sumi[c]), acc[c]);                     \
+    }                                                                                          \
+    for (int c = 0; c < NC; ++c) res[c] = hsum_avx(acc[c]) + summs[c];                         \
+}
+Q5K_COL_DEF(1)
+Q5K_COL_DEF(2)
+Q5K_COL_DEF(3)
+Q5K_COL_DEF(4)
+#undef Q5K_COL_DEF
+#endif
+
+void vec_dot_q5_K_q8_K_ptrs(const void *src_q5, const block_q8_K *const *yp, int nc, int n, float *res) {
+#if defined(PICOLM_AVX2)
+    if (n % 256 == 0) {
+        const block_q5_K *x = (const block_q5_K *)src_q5;
+        const int nb = n / 256;
+        int c = 0;
+        while (c < nc) {
+            const int g = (nc - c >= 4) ? 4 : (nc - c);
+            switch (g) {
+            case 4: q5k_dotn_4(x, yp + c, nb, res + c); break;
+            case 3: q5k_dotn_3(x, yp + c, nb, res + c); break;
+            case 2: q5k_dotn_2(x, yp + c, nb, res + c); break;
+            default: q5k_dotn_1(x, yp + c, nb, res + c); break;
+            }
+            c += g;
+        }
+        return;
+    }
+#endif
+    for (int c = 0; c < nc; ++c) res[c] = vec_dot_q5_K_q8_K(src_q5, yp[c], n);
+}
+
+void vec_dot_q5_K_q8_K_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res) {
+    const char *yb = (const char *)vy;
+    int c = 0;
+    while (c < nc) {
+        const block_q8_K *ptrs[8];
+        const int g = (nc - c >= 8) ? 8 : (nc - c);
+        for (int j = 0; j < g; ++j) ptrs[j] = (const block_q8_K *)(yb + (size_t)(c + j) * ystride);
+        vec_dot_q5_K_q8_K_ptrs(vx, ptrs, g, n, res + c);
+        c += g;
+    }
 }
 
 /* ================================================================

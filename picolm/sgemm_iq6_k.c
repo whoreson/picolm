@@ -2109,13 +2109,23 @@ int sgemm_iq1_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const voi
     return 1;
 }
 int sgemm_q6_k_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth) {
-    return kq_best("sgemm_q6_k_q8_k", sgemm_q6_k_q8_k_r8v, sgemm_q6_k_q8_k_r8t, vec_dot_q6_K_q8_K, sizeof(block_q6_K), nrows, ncols, k, vx, vy, out, bs, ith, nth, NULL);
+    return kq_best("sgemm_q6_k_q8_k", sgemm_q6_k_q8_k_r8v, sgemm_q6_k_q8_k_r8t, vec_dot_q6_K_q8_K, sizeof(block_q6_K), nrows, ncols, k, vx, vy, out, bs, ith, nth,
+#if defined(PICOLM_AVX2)
+                   vec_dot_q6_K_q8_K_cols);
+#else
+                   NULL);
+#endif
 }
 int sgemm_q3_k_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth) {
     return kq_best("sgemm_q3_k_q8_k", sgemm_q3_k_q8_k_r8v, sgemm_q3_k_q8_k_r8t, vec_dot_q3_K_q8_K, sizeof(block_q3_K), nrows, ncols, k, vx, vy, out, bs, ith, nth, NULL);
 }
 int sgemm_q5_k_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth) {
-    return kq_best("sgemm_q5_k_q8_k", sgemm_q5_k_q8_k_r8v, sgemm_q5_k_q8_k_r8t, vec_dot_q5_K_q8_K, sizeof(block_q5_K), nrows, ncols, k, vx, vy, out, bs, ith, nth, NULL);
+    return kq_best("sgemm_q5_k_q8_k", sgemm_q5_k_q8_k_r8v, sgemm_q5_k_q8_k_r8t, vec_dot_q5_K_q8_K, sizeof(block_q5_K), nrows, ncols, k, vx, vy, out, bs, ith, nth,
+#if defined(PICOLM_AVX2)
+                   vec_dot_q5_K_q8_K_cols);
+#else
+                   NULL);
+#endif
 }
 int sgemm_q2_k_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth) {
     return kq_best("sgemm_q2_k_q8_k", sgemm_q2_k_q8_k_r8v, sgemm_q2_k_q8_k_r8t, vec_dot_q2_K_q8_K, sizeof(block_q2_K), nrows, ncols, k, vx, vy, out, bs, ith, nth, NULL);
