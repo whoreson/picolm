@@ -3,6 +3,12 @@
 
 #include <math.h>
 
+/* C99 <math.h> does not guarantee INFINITY; define it portably for old toolchains.
+ * (1.0f/0.0f) produces +inf on any IEEE 754 platform without compiler builtins. */
+#ifndef INFINITY
+#define INFINITY (1.0f/0.0f)
+#endif
+
 /* fmaf() polyfill for platforms without C11 fused multiply-add (e.g. DJGPP) */
 #ifndef PICOLM_DOS
 /* Use native fmaf when available */

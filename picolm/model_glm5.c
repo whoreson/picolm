@@ -47,10 +47,6 @@ extern void *g_bench_user_data;
 #define GLM5_DSA_MAX_POOL 1024     /* max_seq / kpool */
 #define GLM5_DSA_MAX_SEL  4096     /* <= indexer.top_k */
 
-#ifndef INFINITY
-#define INFINITY (1.0f/0.0f)
-#endif
-
 
 /* Per-layer debugging: PICOLM_DBG_GLM5=1 prints one line per block with the
  * residual-stream RMS and the first few values of cur/post/comb, which is what

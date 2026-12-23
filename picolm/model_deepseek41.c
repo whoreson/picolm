@@ -49,11 +49,7 @@
 #endif
 
 /* Portable substitutes, matching the convention from c3d3d57 / model_qwen4.c:
- * old libm (Tru64 GCC 3.3, DOS, MSVC < 2013) has no isinf()/isfinite(), and
- * <math.h> is not required to define INFINITY. */
-#ifndef INFINITY
-#define INFINITY (1.0f/0.0f)
-#endif
+ * old libm (Tru64 GCC 3.3, DOS, MSVC < 2013) has no isinf()/isfinite(). */
 #ifndef NAN
 #define NAN (0.0f/0.0f)
 #endif
@@ -1259,7 +1255,7 @@ static void dsv41_engram_finish(const model_t *m, int il, const float *kv,
     for (int st = 0; st < S; st++) {
         float dv = dot[st];
         const float mag = sqrtf(fmaxf(fabsf(dv), 1e-6f));
-        const float sgn = signbit(dv) ? -1.0f : 1.0f;   /* sign(0) = +1, like copysign */
+        const float sgn = (dv < 0.0f) ? -1.0f : 1.0f;   /* zero maps to +1 */
         const float gt = 1.0f / (1.0f + expf(-(mag * sgn)));
         for (int d = 0; d < D; d++) x[(size_t)st * D + d] += val[d] * gt;
     }

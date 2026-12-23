@@ -37,10 +37,7 @@
 #include <limits.h>
 
 #ifndef NAN
-#define NAN 0.0f/0.0f
-#endif
-#ifndef INFINITY
-#define INFINITY (__builtin_inf())
+#define NAN (0.0f/0.0f)
 #endif
 #ifndef SIZE_MAX
 #define SIZE_MAX (~((size_t)0))

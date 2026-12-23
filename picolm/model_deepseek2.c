@@ -66,10 +66,6 @@ static int ds2_envflag(const char *name, int *slot)
 static int g_ds2_f_prof = -1, g_ds2_f_dbg2 = -1, g_ds2_f_noattn = -1,
            g_ds2_f_noffn = -1, g_ds2_f_xcheck = -1;
 
-#ifndef INFINITY
-#define INFINITY (1.0f/0.0f)
-#endif
-
 /* ------------------------------------------------------------------ */
 /* Load-time MLA preparation: wk_b / wv_b from the combined attn_kv_b  */
 /*                                                                     */
