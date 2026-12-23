@@ -1659,6 +1659,39 @@ picolm_gpu_rmsnorm_kernel(float *out, const float *x, const float *weight,
     }
 }
 
+/* Residual add fused into the next RMSNorm: x += r, then out = rmsnorm(x) *
+ * weight. Launched exactly like picolm_gpu_rmsnorm_kernel (one block, same
+ * thread count), so every thread sums the same elements in the same order:
+ * bit-identical to picolm_gpu_residual_add_kernel followed by it, one launch
+ * instead of two. out may alias r (the barrier separates the reads of r from
+ * the writes of out); it must not alias x. */
+__global__ void
+picolm_gpu_add_rmsnorm_kernel(float *out, float *x, const float *r, const float *weight,
+                              int dim, float eps) {
+    float sum_sq = 0.0f;
+    for (int i = gpuThreadIdx_x; i < dim; i += gpuBlockDim_x) {
+        const float v = x[i] + r[i];
+        x[i] = v;
+        sum_sq += v * v;
+    }
+    for (int m = 16; m > 0; m >>= 1) sum_sq += gpuShflXorSync(0xFFFFFFFFu, sum_sq, m);
+    __shared__ float ssum[32];
+    const int lane = gpuThreadIdx_x & 31, warp = gpuThreadIdx_x >> 5;
+    if (lane == 0) ssum[warp] = sum_sq;
+    gpuSyncthreads();
+    if (warp == 0) {
+        sum_sq = lane < (int)(gpuBlockDim_x >> 5) ? ssum[lane] : 0.0f;
+        for (int m = 16; m > 0; m >>= 1) sum_sq += gpuShflXorSync(0xFFFFFFFFu, sum_sq, m);
+        if (lane == 0) ssum[0] = sum_sq;
+    }
+    gpuSyncthreads();
+    float rms = sqrtf(ssum[0] / dim + eps);
+    float inv_rms = 1.0f / rms;
+    for (int d = gpuThreadIdx_x; d < dim; d += gpuBlockDim_x) {
+        out[d] = x[d] * inv_rms * weight[d];
+    }
+}
+
 /* Batched rmsnorm: one block per row (S rows), same reduction per block.
  * weight is shared across all rows. Mirrors how matmul_dev batches over S. */
 __global__ void
@@ -2025,6 +2058,18 @@ picolm_gpu_rmsnorm_dev(float *out, const float *x, const float *weight,
         out, x, weight, dim, eps);
     if (!gpu_ok(gpuGetLastError(), "rmsnorm dev kernel")) return 0;
     return 1;
+}
+
+/* x += r; out = rmsnorm(x) * weight, device-native, one launch (decode). */
+extern "C" int
+picolm_gpu_add_rmsnorm_dev(float *out, float *x, const float *r, const float *weight,
+                           int dim, float eps, int device) {
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx) || out == x) return 0;
+    int n_threads = min((dim + 31) / 32 * 32, 1024);
+    picolm_gpu_add_rmsnorm_kernel<<<1, n_threads, 0, ctx->stream>>>(
+        out, x, r, weight, dim, eps);
+    return gpu_ok(gpuGetLastError(), "add_rmsnorm dev kernel");
 }
 
 /* Host-side rmsnorm: takes host pointers, does H2D/D2H/sync.

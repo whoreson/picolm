@@ -3127,7 +3127,7 @@ static int gpu_pipeline_moe_ffn(model_t *m, const layer_weights_t *lw,
 static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer_weights_t *gl,
                           float *out_dev, const float *in_dev, int dev) {
     const model_config_t *c = &m->config;
-    const int D = c->n_embd, NE = c->n_expert, SFF = c->n_ff_shexp;
+    const int D = c->n_embd, NE = c->n_expert;
     static int on = -1;
     if (on < 0) { const char *e = getenv("PICOLM_GPU_MOE_DECODE"); on = !(e && atoi(e) == 0); }
     /* VRAM-resident experts are run by the fused device decode
@@ -3182,8 +3182,7 @@ static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer
             if (!picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_gate, gate, in_dev, 1, dev, 0, 0) ||
                 !picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_up, up, in_dev, 1, dev, 0, 0)) return 0;
         }
-        if (picolm_gpu_silu_mul_dev(gate, up, SFF, dev) &&
-            picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_down, out_dev, gate, 1, dev, 0, 0) &&
+        if (picolm_gpu_matmul_dev_swiglu((picolm_gpu_tensor_t *)gl->shexp_down, out_dev, gate, up, 1, dev) &&
             picolm_gpu_moe_decode_iq_dev(dev, gl->exp_gate, gl->exp_up, gl->exp_down, (const float *)gl->moe_bias,
                                          c->glm5_moe_scale > 0.0f ? c->glm5_moe_scale : 1.0f, c->glm5_moe_norm,
                                          d_lg, in_dev, out_dev, NE, c->n_expert_used, D, c->n_ff_exp))
@@ -3204,8 +3203,7 @@ static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer
             if (!picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_gate, gate, in_dev, 1, dev, 0, 0) ||
                 !picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_up, up, in_dev, 1, dev, 0, 0)) return 0;
         }
-        return picolm_gpu_silu_mul_dev(gate, up, SFF, dev) &&
-               picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_down, out_dev, gate, 1, dev, 0, 0) &&
+        return picolm_gpu_matmul_dev_swiglu((picolm_gpu_tensor_t *)gl->shexp_down, out_dev, gate, up, 1, dev) &&
                picolm_gpu_moe_decode_dev(dev, gl->exp_gate, gl->exp_up, gl->exp_down, gl->shexp_gate_inp,
                                          NULL, NULL, NULL, d_lg, in_dev, out_dev,
                                          NE, c->n_expert_used, D, c->n_ff_exp);
@@ -3219,8 +3217,7 @@ static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer
         if (!picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_gate, gate, in_dev, 1, dev, 0, 0) ||
             !picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_up, up, in_dev, 1, dev, 0, 0)) return 0;
     }
-    if (!picolm_gpu_silu_mul_dev(gate, up, SFF, dev) ||
-        !picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_down, out_dev, gate, 1, dev, 0, 0)) return 0;
+    if (!picolm_gpu_matmul_dev_swiglu((picolm_gpu_tensor_t *)gl->shexp_down, out_dev, gate, up, 1, dev)) return 0;
     /* routed experts and the shared gate on the host meanwhile */
     tensor_set_gpu_tensor(NULL, 0);
     /* glm4moe, experts page-locked in RAM: PICOLM_MOE_SPLIT (default 3) of the
@@ -3263,7 +3260,8 @@ static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer
 
 static int
 ssm_forward_gpu(model_t *m, run_state_t *s, float *x, float *residual,
-                layer_weights_t *lw, int il, int pos, void *gpu_lw, int device) {
+                layer_weights_t *lw, int il, int pos, void *gpu_lw, int device,
+                int *res_pending /* NULL, or the decode loop's deferred pipe_x += pipe_xb */) {
     (void)x; (void)residual; (void)s;
     gpu_layer_weights_t *gl = (gpu_layer_weights_t *)gpu_lw;
     model_config_t *c = &m->config;
@@ -3312,8 +3310,13 @@ ssm_forward_gpu(model_t *m, run_state_t *s, float *x, float *residual,
     const int *head_map_dev = do_remap ? (const int *)gw->ssm_head_map_dev : NULL;
     if (do_remap && !head_map_dev) return 0;
 
-    /* 1. RMSNorm: pipe_xb = rmsnorm(pipe_x, attn_norm) */
-    if (!picolm_gpu_rmsnorm_dev(pipe_xb, pipe_x,
+    /* 1. RMSNorm: pipe_xb = rmsnorm(pipe_x, attn_norm), with the previous
+     * layer's residual add (pipe_x += pipe_xb) folded in when it is pending */
+    if (res_pending && *res_pending) {
+        if (!picolm_gpu_add_rmsnorm_dev(pipe_xb, pipe_x, pipe_xb,
+                (float *)gw->attn_norm_dev[il], dim, eps, device)) return 0;
+        *res_pending = 0;
+    } else if (!picolm_gpu_rmsnorm_dev(pipe_xb, pipe_x,
             (float *)gw->attn_norm_dev[il], dim, eps, device)) {
         return 0; }
 
@@ -3553,8 +3556,10 @@ ssm_forward_gpu(model_t *m, run_state_t *s, float *x, float *residual,
          * Instead, compare the ssm_out matmul input (ssm_final_output) manually. */
     }
 
-    /* 15. Residual add: pipe_x += pipe_xb */
-    if (!picolm_gpu_residual_add(pipe_x, pipe_x, pipe_xb, 1, dim, dim, device)) {
+    /* 15. Residual add: pipe_x += pipe_xb -- left to the caller's next norm
+     * when it defers residual adds */
+    if (res_pending) *res_pending = 1;
+    else if (!picolm_gpu_residual_add(pipe_x, pipe_x, pipe_xb, 1, dim, dim, device)) {
         fprintf(stderr, "FATAL: GPU SSM residual add failed for layer %d, pos %d.\n", il, pos);
         abort();
     }
@@ -5860,6 +5865,14 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
 
     int this_attn_ordinal = 0;
 
+    /* Residual adds are deferred: J, P and the GPU SSM block set res_pending
+     * instead of launching pipe_x += pipe_xb, and the next RMSNorm does the add
+     * in the same launch (picolm_gpu_add_rmsnorm_dev, bit-identical). Anything
+     * else that reads pipe_x first flushes it with RES_FLUSH(). */
+    int res_pending = 0;
+#define RES_FLUSH() do { if (res_pending) { \
+        picolm_gpu_residual_add(pipe_x, pipe_x, pipe_xb, 1, dim, dim, gpu_dev); res_pending = 0; } } while (0)
+
     /* Timing for --benchmark. Same reasoning as the prefill path: every layer
      * enqueues work on one stream and nothing completes until the single
      * end-of-pass sync, so a per-layer wall clock would measure launch cost,
@@ -5901,6 +5914,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
         if (!c->has_ssm || lw->is_attn_layer) {
             /* A. RMSNorm/LayerNorm: pipe_xb = norm(pipe_x, attn_norm_w[l]) */
             if (gw->attn_norm_bias_dev[l]) {
+                RES_FLUSH();
                 picolm_gpu_layernorm_dev(pipe_xb, pipe_x,
                     (float *)gw->attn_norm_dev[l], (float *)gw->attn_norm_bias_dev[l],
                     dim, c->rms_norm_eps, gpu_dev);
@@ -5913,6 +5927,11 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                     fprintf(stderr, "[LNDBG] GPU decode l=%d LN_out[0:8]={%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f}\n",
                             l, dmp[0],dmp[1],dmp[2],dmp[3],dmp[4],dmp[5],dmp[6],dmp[7]);
                 }
+            } else if (res_pending) {   /* the previous layer's residual add, fused */
+                picolm_gpu_add_rmsnorm_dev(pipe_xb, pipe_x, pipe_xb,
+                    (float *)gw->attn_norm_dev[l],
+                    dim, c->rms_norm_eps, gpu_dev);
+                res_pending = 0;
             } else {
                 picolm_gpu_rmsnorm_dev(pipe_xb, pipe_x,
                     (float *)gw->attn_norm_dev[l],
@@ -6221,8 +6240,8 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                         l, dmp[0],dmp[1],dmp[2],dmp[3],dmp[4],dmp[5],dmp[6],dmp[7]);
             }
 
-            /* J. Residual add: pipe_x += pipe_xb */
-            picolm_gpu_residual_add(pipe_x, pipe_x, pipe_xb, 1, dim, q_pipeline_dim, gpu_dev);
+            /* J. Residual add: pipe_x += pipe_xb, deferred into the next norm */
+            res_pending = 1;
 
             /* DEBUG: per-layer residual stream after the layer's attention block.
              * PICOLM_DBG_LAYER=<pos> selects the position (the old code hardcoded
@@ -6241,6 +6260,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                     dbg_n = en ? atoi(en) : 3;
                 }
                 if (dbg_pos >= 0 && pos == dbg_pos && l < dbg_n) {
+                    RES_FLUSH();
                     picolm_gpu_sync(gpu_dev);
                     float dmp[8];
                     picolm_gpu_memcpy(dmp, pipe_x, 32, -1, gpu_dev);
@@ -6252,7 +6272,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
         } else {
             /* SSM/hybrid layer: try GPU-native path first, fallback to CPU hybrid */
             if (!ssm_forward_gpu(m, s, s->x, s->xb2, lw, l, pos,
-                                  &m->gpu.layers[l], gpu_dev)) {
+                                  &m->gpu.layers[l], gpu_dev, &res_pending)) {
                 static int w2 = 0;
                 if (!w2) { fprintf(stderr, "WARN: SSM decode GPU->CPU fallback\n"); w2 = 1; }
                 /* Fallback to CPU hybrid.
@@ -6273,6 +6293,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                       picolm_gpu_memcpy(s->ssm_conv_state[l], gw->ssm_conv_state_dev[l], (c->ssm_d_conv-1)*cd*sizeof(float), -1, gpu_dev);
                   }
                 }
+                RES_FLUSH();
                 picolm_gpu_memcpy(s->x, pipe_x, (size_t)dim * sizeof(float), -1, gpu_dev);
 
                 float *ssm_residual = s->xb2;
@@ -6302,9 +6323,15 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
         if (!did_cpu_ssm) {
             /* K. FFN: pipe_ffn_norm = rmsnorm/layernorm(pipe_x, post_attn_norm_w[l]) */
             if (gw->post_attn_norm_bias_dev[l]) {
+                RES_FLUSH();
                 picolm_gpu_layernorm_dev(pipe_ffn_norm, pipe_x,
                     (float *)gw->post_attn_norm_dev[l], (float *)gw->post_attn_norm_bias_dev[l],
                     dim, c->rms_norm_eps, gpu_dev);
+            } else if (res_pending) {   /* J's (or the SSM block's) residual add, fused */
+                picolm_gpu_add_rmsnorm_dev(pipe_ffn_norm, pipe_x, pipe_xb,
+                    (float *)gw->post_attn_norm_dev[l],
+                    dim, c->rms_norm_eps, gpu_dev);
+                res_pending = 0;
             } else {
                 picolm_gpu_rmsnorm_dev(pipe_ffn_norm, pipe_x,
                     (float *)gw->post_attn_norm_dev[l],
@@ -6321,6 +6348,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
             }
 
             int moe_l = c->has_moe && lw->ffn_gate_exps;
+            int swiglu_down = 0;   /* SiLU-mul left for the down projection's quantiser */
             if (moe_l) {
                 if (!gpu_moe_decode(m, lw, gl, pipe_xb, pipe_ffn_norm, gpu_dev) &&
                     !gpu_pipeline_moe_ffn(m, lw, pipe_xb, pipe_ffn_norm, 1, 0, gpu_dev)) {
@@ -6342,7 +6370,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                 if (c->is_gpt2 || c->is_gemma3n) {
                     picolm_gpu_gelu_mul_dev(pipe_gate, pipe_up, n_ffn, gpu_dev);
                 } else {
-                    picolm_gpu_silu_mul_dev(pipe_gate, pipe_up, n_ffn, gpu_dev);
+                    swiglu_down = 1;
                 }
             } else {
                 /* GPT-2 style: gate = GELU(ffn_up @ norm + bias), no separate gate */
@@ -6365,7 +6393,9 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
             }
 
             /* O. Down: pipe_xb = ffn_down @ pipe_gate */
-            if (!moe_l) picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->ffn_down,
+            if (swiglu_down) picolm_gpu_matmul_dev_swiglu((picolm_gpu_tensor_t *)gl->ffn_down,
+                                   pipe_xb, pipe_gate, pipe_up, 1, gpu_dev);
+            else if (!moe_l) picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->ffn_down,
                                    pipe_xb, pipe_gate, 1, gpu_dev, q_pipeline_dim, 0);
             /* GPT-2 FFN down bias (decode) */
             if (gw->ffn_down_bias_dev[l]) {
@@ -6382,8 +6412,8 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                         l, dmp[0],dmp[1],dmp[2],dmp[3],dmp[4],dmp[5],dmp[6],dmp[7]);
             }
 
-            /* P. Residual add: pipe_x += pipe_xb */
-            picolm_gpu_residual_add(pipe_x, pipe_x, pipe_xb, 1, dim, q_pipeline_dim, gpu_dev);
+            /* P. Residual add: pipe_x += pipe_xb, deferred into the next norm */
+            res_pending = 1;
         } /* end if (!did_cpu_ssm) */
 
 #ifdef PICOLM_VIZ
@@ -6403,6 +6433,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
          * A prefill with --viz is therefore slower than one without; if that
          * ever matters, add a viewer-count check to viz_active(). */
         if (viz_active()) {
+            RES_FLUSH();
             float *viz_row = picolm_gpu_staging_host(gpu_dev, (size_t)dim * sizeof(float));
             picolm_gpu_sync(gpu_dev);
             if (viz_row && picolm_gpu_memcpy(viz_row, pipe_x, (size_t)dim * sizeof(float), -1, gpu_dev))
@@ -6434,6 +6465,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
          * backend stays stuck "in batch", so the next token's
          * batch_begin() is a no-op); on CUDA/HIP it is the stream sync that
          * orders the kernels before the default-stream D2H below. */
+        RES_FLUSH();
         picolm_gpu_batch_end(gpu_dev);
         picolm_gpu_memcpy(s->x, pipe_x, (size_t)dim * sizeof(float), -1, gpu_dev);
         /* --benchmark-live: the GPU layers' lines, same even-share split of the
@@ -6468,14 +6500,21 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
      * data race (the decode logits came out scaled by ~1.5 on llvmpipe while the
      * per-layer, out-of-place norms were fine). pipe_xb is free here. */
     if (gw->output_norm_bias_dev && c->is_gpt2) {
+        RES_FLUSH();
         picolm_gpu_layernorm_dev(pipe_xb, pipe_x,
             (float *)gw->output_norm_dev, (float *)gw->output_norm_bias_dev,
             dim, c->rms_norm_eps, gpu_dev);
+    } else if (res_pending) {   /* the last layer's residual add, fused */
+        picolm_gpu_add_rmsnorm_dev(pipe_xb, pipe_x, pipe_xb,
+                                   (float *)gw->output_norm_dev,
+                                   dim, c->rms_norm_eps, gpu_dev);
+        res_pending = 0;
     } else {
         picolm_gpu_rmsnorm_dev(pipe_xb, pipe_x,
                                 (float *)gw->output_norm_dev,
                                 dim, c->rms_norm_eps, gpu_dev);
     }
+#undef RES_FLUSH
 
     /* End batched recording for layer dispatches + RMSNorm */
     picolm_gpu_batch_end(gpu_dev);

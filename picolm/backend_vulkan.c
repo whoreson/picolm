@@ -4559,3 +4559,18 @@ void picolm_gpu_prof_end(int slot) { (void)slot; }
 
 // Called from model_load() under PICOLM_TQ_SELFTEST only (TQ KV is CUDA/HIP).
 int picolm_gpu_tq_selftest(int device) { (void)device; return 0; }
+
+/* Unfused forms of the CUDA decode fusions: same results, separate dispatches. */
+int picolm_gpu_add_rmsnorm_dev(float *out, float *x, const float *r, const float *weight,
+                               int dim, float eps, int device) {
+    if (out == x) return 0;
+    return picolm_gpu_residual_add(x, x, r, 1, dim, dim, device) &&
+           picolm_gpu_rmsnorm_dev(out, x, weight, dim, eps, device);
+}
+
+int picolm_gpu_matmul_dev_swiglu(picolm_gpu_tensor_t *t, float *y_dev, float *gate_dev, const float *up_dev,
+                                 int S, int device) {
+    if (!t) return 0;
+    return picolm_gpu_silu_mul_dev(gate_dev, up_dev, (size_t)S * t->I, device) &&
+           picolm_gpu_matmul_dev(t, y_dev, gate_dev, S, device, 0, 0);
+}

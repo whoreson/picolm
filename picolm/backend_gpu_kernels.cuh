@@ -127,6 +127,29 @@ __global__ void picolm_iq6_K_gemv(float *y, const int8_t *xq, const float *xd, c
 __global__ void picolm_iq6_K_gemv_moe(float *y, const int8_t *xq, const float *xd, const void *weights, int I, int O, int row_bytes, const void *const *wtab, int x_shared);
 /* Q4_K / Q5_K / Q6_K (which 4/5/6) x Q8_K GEMV for decode, one warp per row
  * (or 2/4 per row, chosen from the shape). Returns 0 for any other which. */
+int picolm_h16_supported(int qtype);
+int picolm_h16_block(int qtype);
+int picolm_iq_gemv_moe_launch(int qt, gpuStream_t stream, float *y, const float *x, const void *const *wtab,
+                              int I, int O, int row_bytes, int S, int x_shared);
+int picolm_iq_gemv_launch(int qt, gpuStream_t stream, float *y, const float *x, const void *w, int I, int O, int row_bytes);
+int picolm_moe_topk_sig_launch(gpuStream_t stream, const float *logits, const float *bias, int NE, int K, float scale,
+                               int norm, int *ids, float *w, float *sg, const uint8_t *bg, const uint8_t *bu,
+                               const uint8_t *bd, size_t gs, size_t ds, const void **tab_gu, const void **tab_d);
+int picolm_dequant_f16_launch(gpuStream_t stream, __half *dst, const void *weights, int qtype, int I, int O, int row_bytes);
+int picolm_h16_gemm_launch(gpuStream_t stream, float *y, const __half *W, const __half *X, const float *xscale,
+                           int S, int I, int O, int ys);
+int picolm_f32_to_f16_launch(gpuStream_t stream, __half *dst, float *xscale, const float *x, int S, int I, int x_stride);
+int picolm_kquant_gemv_moe_launch(int which, gpuStream_t stream, float *y, const int8_t *xq, const float *xd,
+                                  const void *const *wtab, int I, int O, int row_bytes, int K, int x_shared);
+template <int NV>
+__global__ void picolm_moe_topk_kernel(const float *logits, int NE, int K, const float *x, const float *gi, int D,
+                       int *ids, float *w, float *sg,
+                       const uint8_t *bg, const uint8_t *bu, const uint8_t *bd, size_t gs, size_t ds,
+                       const void *shg, const void *shu, const void *shd, const void **tab_gu, const void **tab_d,
+                       float *xd, int8_t *xq, int16_t *xbs);
+__global__ void picolm_f32_gemv_block(float *y, const float *x, const float *w, int I, int O, const int *row_map);
+__global__ void picolm_moe_combine_kernel(float *out, const float *dn, const float *w, const float *sg, int K, int D,
+                                          int sh_in_dn);
 int picolm_kquant_gemv_w_launch(int which, gpuStream_t stream, float *y,
                                 const int8_t *xq, const float *xd, const void *weights,
                                 int I, int O, int row_bytes);
@@ -283,6 +306,13 @@ __global__ void picolm_bf16_f32_matmul_tiled(float *y, const float *x, const uin
  * Element-wise: gate[i] = gate[i] / (1 + exp(-gate[i])) * up[i] */
 
 __global__ void picolm_silu_mul(float *gate, const float *up, size_t n);
+
+/* gate = silu(gate) * up and its Q8_K / Q8_0 quantisation in one launch,
+ * bit-identical to picolm_silu_mul + picolm_quantize_q8_K / _q8_0.
+ * Grids as the plain quantisers: (I/256, S) x 256 and (I/32, S) x 32. */
+__global__ void picolm_silu_mul_quantize_q8_K(float *d_out, int8_t *qs_out, int16_t *bsums_out,
+                                              float *gate, const float *up, int I, int S);
+__global__ void picolm_silu_mul_quantize_q8_0(int8_t *qs_out, float *d_out, float *gate, const float *up, int I, int S);
 
 /* ================================================================
  * Phase 1: GPU-resident KV cache + attention kernels
