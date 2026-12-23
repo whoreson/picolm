@@ -28,6 +28,7 @@
  */
 #include "model.h"
 #include "tensor.h"
+#include "tools/q4probe/qprobe.h"
 #include "quant.h"
 #include "model_internal.h"
 #include "model_gemma4.h"
@@ -174,12 +175,16 @@ int gemma4_parse_meta(model_t *m) {
     if (g->n_rot_swa <= 0) g->n_rot_swa = g->hd_swa;
     if (g->n_kv_len == 1) for (int l = 1; l < g->n_layer; l++) g->n_kv_l[l] = g->n_kv_l[0];
     if (g->n_ff_len == 1) for (int l = 1; l < g->n_layer; l++) g->n_ff_l[l] = g->n_ff_l[0];
-    if (g->n_kv_shared || g->n_embd_per_layer) {
-        fprintf(stderr, "gemma4: shared-KV layers (%d) and per-layer embeddings (%d) are not supported yet\n",
-                g->n_kv_shared, g->n_embd_per_layer);
+    if (g->bad_shape) { fprintf(stderr, "gemma4: key and value head sizes differ\n"); return -1; }
+    if (g->n_kv_shared && (g->n_kv_shared < 2 || g->n_kv_shared >= g->n_layer)) {
+        fprintf(stderr, "gemma4: shared-KV layer count %d out of range\n", g->n_kv_shared);
         return -1;
     }
-    if (g->bad_shape) { fprintf(stderr, "gemma4: key and value head sizes differ\n"); return -1; }
+    if (g->n_embd_per_layer > 0 && g->n_embd_per_layer * g->n_layer > 1 << 20) {
+        fprintf(stderr, "gemma4: per-layer embedding dim %d x %d layers is out of range\n",
+                g->n_embd_per_layer, g->n_layer);
+        return -1;
+    }
 
     /* Generic config, for the code outside this file (CLI, sampler, PPL). */
     int max_kv = 0, max_ff = 0;
@@ -271,6 +276,16 @@ static int g4_read_tensors(model_t *m) {
         if (nl == 17 && memcmp(nm, "rope_freqs.weight", 17) == 0) {
             g->rope_freqs = (const float *)p; g->n_rope_freqs = (int)ti[i].dims[0]; continue;
         }
+        if (nl == 27 && memcmp(nm, "per_layer_token_embd.weight", 27) == 0) {
+            g->ple_tok.p = p; g->ple_tok.t = t; continue;
+        }
+        if (nl == 27 && memcmp(nm, "per_layer_model_proj.weight", 27) == 0) {
+            g->ple_proj.p = p; g->ple_proj.t = t; continue;
+        }
+        if (nl == 26 && memcmp(nm, "per_layer_proj_norm.weight", 26) == 0) {
+            if (t != GGUF_TYPE_F32) goto badnorm;
+            g->ple_proj_norm = (const float *)p; continue;
+        }
         const char *s;
         int l = g4_layer_of(nm, nl, &s);
         if (l < 0 || l >= g->n_layer) continue;
@@ -287,6 +302,8 @@ static int g4_read_tensors(model_t *m) {
         N("post_ffw_norm.weight", post_ffw_norm) N("pre_ffw_norm_2.weight", pre_norm_2)
         N("post_ffw_norm_1.weight", post_norm_1) N("post_ffw_norm_2.weight", post_norm_2)
         N("ffn_gate_inp.scale", router_scale) N("ffn_down_exps.scale", down_exps_scale)
+        W("inp_gate.weight", ple_gate) W("proj.weight", ple_proj)
+        N("post_norm.weight", ple_post_norm)
         if (sfx_is(s, ne, "layer_output_scale.weight")) {
             if (t != GGUF_TYPE_F32) goto badnorm;
             L->out_scale = *(const float *)p; L->has_out_scale = 1; continue;
@@ -304,10 +321,16 @@ badnorm:
     if (!g->out.p) g->out = g->tok;   /* tied output */
     for (int l = 0; l < g->n_layer; l++) {
         g4_layer_t *L = &g->L[l];
-        if (!L->wq.p || !L->wk.p || !L->wo.p || !L->attn_norm || !L->q_norm || !L->k_norm ||
+        if (!L->wq.p || !L->wo.p || !L->attn_norm || !L->q_norm ||
             !L->post_attn_norm || !L->ffn_norm || !L->post_ffw_norm ||
             !L->ffn_gate.p || !L->ffn_up.p || !L->ffn_down.p) {
             fprintf(stderr, "gemma4: layer %d is missing a required tensor\n", l);
+            return -1;
+        }
+        /* KV-sharing layers don't need their own k/v (the reference marks them
+         * optional; E4B ships duplicates that are never read) */
+        if (L->kv_src < 0 && (!L->wk.p || !L->k_norm)) {
+            fprintf(stderr, "gemma4: layer %d is missing attn_k/attn_k_norm\n", l);
             return -1;
         }
         L->moe = L->router.p != NULL;
@@ -317,6 +340,17 @@ badnorm:
             return -1;
         }
         if (!L->has_out_scale) L->out_scale = 1.0f;
+        L->has_ple = (g->n_embd_per_layer > 0);
+        if (L->has_ple && (!L->ple_gate.p || !L->ple_proj.p || !L->ple_post_norm)) {
+            fprintf(stderr, "gemma4: layer %d is missing per-layer embedding tensors\n", l);
+            return -1;
+        }
+    }
+    if (g->n_embd_per_layer > 0) {
+        if (!g->ple_tok.p || !g->ple_proj.p || !g->ple_proj_norm) {
+            fprintf(stderr, "gemma4: per-layer embedding metadata but the global tensors are missing\n");
+            return -1;
+        }
     }
     return 0;
 }
@@ -401,12 +435,27 @@ int gemma4_load(model_t *m) {
         int slots = (g->n_pos + 31) & ~31;
         if (L->swa && g->n_swa > 0 && g->n_swa + g->ua < slots) slots = g->n_swa + g->ua;
         L->slots = slots;
+        /* KV-sharing layers read an earlier same-SWA-class layer's cache
+         * (llama.cpp: kv_source = start - (swa ? 2 : 1); a backward scan
+         * finds the same source for the 5+1 pattern). */
+        L->kv_src = -1;
+        static int kvshare_env = -1;
+        if (kvshare_env < 0) { const char *e = getenv("PICOLM_G4_KVSHARE"); kvshare_env = e ? atoi(e) : 1; }
+        if (g->n_kv_shared > 0 && kvshare_env && l >= g->n_layer - g->n_kv_shared) {
+            for (int j = l - 1; j >= 0; j--)
+                if (g->L[j].swa == L->swa) { L->kv_src = j; break; }
+            if (L->kv_src < 0) {
+                fprintf(stderr, "gemma4: layer %d has no same-class KV source\n", l);
+                return -1;
+            }
+        }
     }
     g->max_q = max_q; g->max_kv = max_kv; g->max_ff = max_ff;
 
-    /* KV cache, F16, per layer [slots][nkv*hd] */
+    /* KV cache, F16, per layer [slots][nkv*hd]; shared layers reuse the source */
     size_t kv_bytes = 0;
-    for (int l = 0; l < g->n_layer; l++) kv_bytes += (size_t)g->L[l].slots * g->L[l].nkv * g->L[l].hd * 2 * 2;
+    for (int l = 0; l < g->n_layer; l++)
+        if (g->L[l].kv_src < 0) kv_bytes += (size_t)g->L[l].slots * g->L[l].nkv * g->L[l].hd * 2 * 2;
     g->kv_bytes = kv_bytes;
 
     /* RoPE tables */
@@ -442,6 +491,11 @@ int gemma4_cpu_kv_alloc(model_t *m) {
     if (g->cpu_kv_ready) return 0;
     for (int l = 0; l < g->n_layer; l++) {
         g4_layer_t *L = &g->L[l];
+        if (L->kv_src >= 0) {   /* shared KV: alias the source layer's cache */
+            g4_layer_t *S = &g->L[L->kv_src];
+            L->kc = S->kc; L->vc = S->vc;
+            continue;
+        }
         size_t n = (size_t)L->slots * L->nkv * L->hd;
         L->kc = (uint16_t *)g4_alloc(n * 2);
         L->vc = (uint16_t *)g4_alloc(n * 2);
@@ -476,6 +530,20 @@ int gemma4_cpu_kv_alloc(model_t *m) {
         fprintf(stderr, "gemma4: OOM allocating scratch\n");
         return -1;
     }
+    if (g->n_embd_per_layer > 0) {
+        /* PLE: the projection of the whole batch (one matmul [D -> n_layer*P]),
+         * then per-(token, layer) slices of P floats */
+        size_t P = (size_t)g->n_embd_per_layer, nl = (size_t)g->n_layer;
+        g->ple   = (float *)g4_alloc(ub * nl * P * 4);
+        g->ple_x = (float *)g4_alloc(ub * P * 4);
+        g->ple_g = (float *)g4_alloc(ub * P * 4);
+        g->ple_p = (float *)g4_alloc(ub * D * 4);
+        g->ple_row = (float *)g4_alloc(nl * P * 4);
+        if (!g->ple || !g->ple_x || !g->ple_g || !g->ple_p || !g->ple_row) {
+            fprintf(stderr, "gemma4: OOM allocating the per-layer embedding scratch\n");
+            return -1;
+        }
+    }
     g->cpu_kv_ready = 1;
     return 0;
 }
@@ -486,11 +554,13 @@ void gemma4_free(model_t *m) {
 #ifdef PICOLM_GPU
     gemma4_gpu_free(m);
 #endif
-    for (int l = 0; l < g->n_layer; l++) { g4_free(g->L[l].kc); g4_free(g->L[l].vc); }
+    for (int l = 0; l < g->n_layer; l++)
+        if (g->L[l].kv_src < 0) { g4_free(g->L[l].kc); g4_free(g->L[l].vc); }
     free(g->rc_swa); free(g->rs_swa); free(g->rc_full); free(g->rs_full);
     g4_free(g->x); g4_free(g->xn); g4_free(g->ao); g4_free(g->mo); g4_free(g->xn2); g4_free(g->q); g4_free(g->att);
     g4_free(g->k); g4_free(g->v); g4_free(g->ga); g4_free(g->up);
     g4_free(g->rl); g4_free(g->sel); g4_free(g->selw); g4_free(g->ein); g4_free(g->eout); g4_free(g->etok); g4_free(g->ew);
+    g4_free(g->ple); g4_free(g->ple_x); g4_free(g->ple_g); g4_free(g->ple_p);
     g4_free(m->state.logits); m->state.logits = NULL;
     free(g);
     m->gemma4 = NULL;
@@ -650,17 +720,19 @@ static void g4_qkv_task(int t, void *vp) {
         g4_rms(q + h * hd, q + h * hd, L->q_norm, hd, eps);
         g4_rope_neox(q + h * hd, L->n_rot, cs, sn);
     }
-    float *k = g->k + (size_t)t * nkv * hd;
-    float *v = g->v + (size_t)t * nkv * hd;
-    if (!L->wv.p) memcpy(v, k, (size_t)nkv * hd * sizeof(float));
-    size_t slot = (size_t)(p % L->slots), row = (size_t)nkv * hd;
-    for (int h = 0; h < nkv; h++) {
-        g4_rms(k + h * hd, k + h * hd, L->k_norm, hd, eps);
-        g4_rope_neox(k + h * hd, L->n_rot, cs, sn);
-        g4_rms(v + h * hd, v + h * hd, NULL, hd, eps);
+    if (L->kv_src < 0) {   /* KV-sharing layers: only Q is computed here */
+        float *k = g->k + (size_t)t * nkv * hd;
+        float *v = g->v + (size_t)t * nkv * hd;
+        if (!L->wv.p) memcpy(v, k, (size_t)nkv * hd * sizeof(float));
+        size_t slot = (size_t)(p % L->slots), row = (size_t)nkv * hd;
+        for (int h = 0; h < nkv; h++) {
+            g4_rms(k + h * hd, k + h * hd, L->k_norm, hd, eps);
+            g4_rope_neox(k + h * hd, L->n_rot, cs, sn);
+            g4_rms(v + h * hd, v + h * hd, NULL, hd, eps);
+        }
+        g4_store_f16(L->kc + slot * row, k, (int)row);
+        g4_store_f16(L->vc + slot * row, v, (int)row);
     }
-    g4_store_f16(L->kc + slot * row, k, (int)row);
-    g4_store_f16(L->vc + slot * row, v, (int)row);
 }
 
 /* ---- generic row ops ---- */
@@ -769,6 +841,44 @@ static void g4_embed(gemma4_t *g, const int *tok, int n) {
     }
 }
 
+/* Per-layer embeddings (Gemma 4 E4B): one [P*n_layer] row per token in
+ * per_layer_token_embd; the hidden state is projected to [n_layer][P] and a
+ * per-(token, layer) slice gates every layer's residual stream.
+ * Reference: project_per_layer_inputs() - the projection rms uses eps*n_embd
+ * (the 1/sqrt(n_embd) projection scale folded in) and the proj_norm weight
+ * carries the 1/sqrt(2) per-layer-input scale.
+ * g->ple holds [token][layer][P]; the token embedding row is dequantized one
+ * layer-slice at a time into g->ple_row (non-interleaved row addressing, like
+ * g4_embed). */
+static void g4_ple_project(gemma4_t *g, const int *tok, int n) {
+    int D = g->n_embd, P = g->n_embd_per_layer, nl = g->n_layer;
+    float is2 = 1.0f / sqrtf(2.0f);
+    float proj_eps = g->eps * (float)D;
+    /* tok_embd_scale = sqrt(P)/sqrt(2), folded into the embedding branch */
+    float emb_scale = sqrtf((float)P) * is2;
+    size_t rb_all = gguf_type_row_size(g->ple_tok.t, P * nl);
+    size_t rb_one = gguf_type_row_size(g->ple_tok.t, P);
+    /* one matmul for the whole batch: [n][D] -> [n][nl*P].
+     The output stays t-major ([token][layer][P]) and the norm+add below runs
+     IN PLACE on the same buffer: the rms/add for (l,t) only touches the
+     chunk it also reads. The old [layer][token][P] re-layout aliased the
+     not-yet-read projection rows for every t>0 in a batch (write (l*n+t)*P
+     vs read t*nl*P + l*P coincide only when n==1), corrupting every PLE
+     slice beyond the first token of the ubatch. */
+    g4_mm(g->ple, g->x, n, &g->ple_proj, D, nl * P);
+    for (int t = 0; t < n; t++) {
+        const uint8_t *emb = (const uint8_t *)g->ple_tok.p + (size_t)tok[t] * rb_all;
+        float *row = g->ple + (size_t)t * nl * P;
+        for (int l = 0; l < nl; l++) {
+            float *dst = row + (size_t)l * P;   /* [token][layer][P] */
+            g4_rms(dst, dst, NULL, P, proj_eps);
+            for (int i = 0; i < P; i++) dst[i] = dst[i] * g->ple_proj_norm[i] * is2;
+            dequantize_row(emb + (size_t)l * rb_one, g->ple_row, P, g->ple_tok.t);
+            for (int i = 0; i < P; i++) dst[i] += g->ple_row[i] * emb_scale;
+        }
+    }
+}
+
 static void g4_logits(gemma4_t *g, const float *xrow, float *logits) {
     int D = g->n_embd;
     g4_rms(g->xn, xrow, g->out_norm, D, g->eps);
@@ -781,34 +891,102 @@ static void g4_logits(gemma4_t *g, const float *xrow, float *logits) {
 
 static int g4_dbg = -2;   /* PICOLM_G4_DBG=<pos>: per-layer state of that position */
 
+/* Per-layer embedding block (E4B): gate the layer's PLE slice with
+ * gelu(inp_gate @ x), project back to D, weightless-rms + post_norm, add.
+ * Runs after the FFN residual, before layer_output_scale. */
+static void g4_ple_layer(gemma4_t *g, g4_layer_t *L, int l, int n, int p0) {
+    int D = g->n_embd, P = g->n_embd_per_layer;
+    /* gate = gelu(inp_gate @ x) * ple[l] */
+    g4_mm(g->ple_g, g->x, n, &L->ple_gate, D, P);
+    {   /* qprobe: gate pre-gelu + the PLE slice (reference has no matching taps,
+         * but the dumps let a Python recomputation localise the op) */
+        int qp_pos = qprobe_target_pos();
+        int qp_tok = (qp_pos >= p0 && qp_pos < p0 + n) ? qp_pos - p0 : -1;
+        if (qp_tok >= 0 && l == 0) {
+            char nm[64];
+            snprintf(nm, sizeof nm, "ple_gate_pre-0");
+            qprobe_named(nm, g->ple_g + (size_t)qp_tok * P, P, qp_pos);
+            snprintf(nm, sizeof nm, "ple_slice-0");
+            qprobe_named(nm, g->ple + ((size_t)qp_tok * g->n_layer + l) * P, P, qp_pos);
+            snprintf(nm, sizeof nm, "ple_proj_row-0");
+            qprobe_named(nm, g->ple + (size_t)qp_tok * g->n_layer * P, P, qp_pos);
+        }
+    }
+    int nl = g->n_layer;
+    for (int t = 0; t < n; t++) {
+        float *gt = g->ple_g + (size_t)t * P;
+        const float *pe = g->ple + ((size_t)t * nl + l) * P;
+        for (int i = 0; i < P; i++) gt[i] = g4_gelu(gt[i]) * pe[i];
+    }
+    g4_mm(g->ple_p, g->ple_g, n, &L->ple_proj, P, D);
+    g4_rms_rows(g->ple_p, g->ple_p, L->ple_post_norm, n, D, g->eps);
+    {   /* qprobe taps for the PLE block (reference names: pe_in / per_layer_embd_out) */
+        int qp_pos = qprobe_target_pos();
+        int qp_tok = (qp_pos >= p0 && qp_pos < p0 + n) ? qp_pos - p0 : -1;
+        if (qp_tok >= 0) {
+            char nm[64];
+            snprintf(nm, sizeof nm, "pe_in-%d", l);
+            qprobe_named(nm, g->x + (size_t)qp_tok * D, D, qp_pos);
+            snprintf(nm, sizeof nm, "per_layer_embd_out-%d", l);
+            qprobe_named(nm, g->ple_p + (size_t)qp_tok * D, D, qp_pos);
+        }
+    }
+    for (size_t i = 0; i < (size_t)n * D; i++) g->x[i] += g->ple_p[i];
+}
+
 /* Run n (<= ub) tokens at positions p0..p0+n-1 through every layer. */
 static void g4_run(model_t *m, const int *tok, int n, int p0, int want_logits) {
     gemma4_t *g = m->gemma4;
     int D = g->n_embd, H = g->n_head;
     if (g4_dbg == -2) { const char *e = getenv("PICOLM_G4_DBG"); g4_dbg = e ? atoi(e) : -1; }
-#ifdef PICOLM_GPU
+    /* qprobe (tools/q4probe): capture the LAST row only; the reference exposes
+     * per-layer residual inputs (t_layer_inp) and the final logits for one pos. */
+    int qp_pos = qprobe_target_pos();
+    int qp_tok = (qp_pos >= p0 && qp_pos < p0 + n) ? qp_pos - p0 : -1;
+    char qp_nm[64];
+    if (qp_tok >= 0) {
+        qprobe_begin("gemma4", "?", getenv("PICOLM_QPROBE_PROMPT"), g->vocab, qp_pos);
+        qprobe_named("inp_scaled", g->x + (size_t)qp_tok * D, D, qp_pos);
+    }
+    #ifdef PICOLM_GPU
     tensor_set_gpu_tensor(NULL, 0);
 #endif
     tensor_set_repacked(NULL);
     g4_embed(g, tok, n);
+    static int ple_off = -1;
+    if (ple_off < 0) { const char *e = getenv("PICOLM_G4_PLE"); ple_off = e && atoi(e) == 0; }
+    if (g->n_embd_per_layer > 0 && !ple_off) g4_ple_project(g, tok, n);
     for (int l = 0; l < g->n_layer; l++) {
         g4_layer_t *L = &g->L[l];
         int hd = L->hd, kvd = L->nkv * hd;
+        if (qp_tok >= 0) qprobe_layer(l, "in", g->x + (size_t)qp_tok * D, D, qp_pos);
         g4_rms_rows(g->xn, g->x, L->attn_norm, n, D, g->eps);
+        if (qp_tok >= 0) { snprintf(qp_nm, sizeof qp_nm, "attn_norm-%d", l);
+            qprobe_named(qp_nm, g->xn + (size_t)qp_tok * D, D, qp_pos); }
         g4_mm(g->q, g->xn, n, &L->wq, D, H * hd);
-        g4_mm(g->k, g->xn, n, &L->wk, D, kvd);
-        if (L->wv.p) g4_mm(g->v, g->xn, n, &L->wv, D, kvd);
+        if (L->kv_src < 0) {   /* KV-sharing layers only project Q */
+            g4_mm(g->k, g->xn, n, &L->wk, D, kvd);
+            if (L->wv.p) g4_mm(g->v, g->xn, n, &L->wv, D, kvd);
+        }
         g4_qkv_ctx_t qc = { g, L, p0 };
         if (n == 1) g4_qkv_task(0, &qc); else tensor_parallel_for(n, g4_qkv_task, &qc);
+        if (qp_tok >= 0) { snprintf(qp_nm, sizeof qp_nm, "Qcur_pos-%d", l);
+            qprobe_named(qp_nm, g->q + (size_t)qp_tok * H * hd, H * hd, qp_pos);
+            snprintf(qp_nm, sizeof qp_nm, "Kcur_pos-%d", l);
+            qprobe_named(qp_nm, g->k + (size_t)qp_tok * kvd, kvd, qp_pos); }
         g4_attn_ctx_t ac = { g, L, n, p0 };
         tensor_parallel_for_strided(n * H, g4_attn_task, &ac);
         g4_mm(g->ao, g->att, n, &L->wo, H * hd, D);
+        if (qp_tok >= 0) { snprintf(qp_nm, sizeof qp_nm, "attn_out-%d", l);
+            qprobe_named(qp_nm, g->ao + (size_t)qp_tok * D, D, qp_pos); }
         g4_rms_rows(g->ao, g->ao, L->post_attn_norm, n, D, g->eps);
         for (size_t i = 0; i < (size_t)n * D; i++) g->x[i] += g->ao[i];   /* x = attn_out */
 
         /* FFN (dense, or the shared MLP of an MoE layer) */
         int F = L->n_ff;
         g4_rms_rows(g->xn, g->x, L->ffn_norm, n, D, g->eps);
+        if (qp_tok >= 0) { snprintf(qp_nm, sizeof qp_nm, "ffn_norm-%d", l);
+            qprobe_named(qp_nm, g->xn + (size_t)qp_tok * D, D, qp_pos); }
         g4_mm(g->ga, g->xn, n, &L->ffn_gate, D, F);
         g4_mm(g->up, g->xn, n, &L->ffn_up, D, F);
         {
@@ -816,6 +994,8 @@ static void g4_run(model_t *m, const int *tok, int n, int p0, int want_logits) {
             if (n == 1) g4_gelu_task(0, &a); else tensor_parallel_for(n, g4_gelu_task, &a);
         }
         g4_mm(g->ao, g->ga, n, &L->ffn_down, F, D);
+        if (qp_tok >= 0) { snprintf(qp_nm, sizeof qp_nm, "ffn_out-%d", l);
+            qprobe_named(qp_nm, g->ao + (size_t)qp_tok * D, D, qp_pos); }
         if (L->moe) {
             g4_rms_rows(g->ao, g->ao, L->post_norm_1, n, D, g->eps);
             g4_moe_cpu(g, L, n);
@@ -823,8 +1003,14 @@ static void g4_run(model_t *m, const int *tok, int n, int p0, int want_logits) {
             for (size_t i = 0; i < (size_t)n * D; i++) g->ao[i] += g->mo[i];
         }
         g4_rms_rows(g->ao, g->ao, L->post_ffw_norm, n, D, g->eps);
+        if (qp_tok >= 0) { snprintf(qp_nm, sizeof qp_nm, "ffn_post_norm-%d", l);
+            qprobe_named(qp_nm, g->ao + (size_t)qp_tok * D, D, qp_pos); }
         float os = L->out_scale;
-        for (size_t i = 0; i < (size_t)n * D; i++) g->x[i] = (g->x[i] + g->ao[i]) * os;
+        for (size_t i = 0; i < (size_t)n * D; i++) g->x[i] = g->x[i] + g->ao[i];
+        if (g->n_embd_per_layer > 0 && !ple_off) g4_ple_layer(g, L, l, n, p0);
+        for (size_t i = 0; i < (size_t)n * D; i++) g->x[i] *= os;
+        if (qp_tok >= 0) { snprintf(qp_nm, sizeof qp_nm, "l_out-%d", l);
+            qprobe_named(qp_nm, g->x + (size_t)qp_tok * D, D, qp_pos); }
         {
             static FILE *lf = NULL; static int li = 0;
             if (!li) { const char *e = getenv("PICOLM_G4_LDUMP"); li = 1; if (e) lf = fopen(e, "wb"); }
@@ -838,6 +1024,13 @@ static void g4_run(model_t *m, const int *tok, int n, int p0, int want_logits) {
         }
     }
     if (want_logits) g4_logits(g, g->x + (size_t)(n - 1) * D, m->state.logits);
+    if (qp_tok >= 0) {
+        /* final normed hidden state, mirroring the reference's t_embd/"final" */
+        g4_rms(g->xn, g->x + (size_t)qp_tok * D, g->out_norm, D, g->eps);
+        qprobe_final(g->xn, D, qp_pos);
+        qprobe_logits(m->state.logits, g->vocab, qp_pos);
+        qprobe_end();
+    }
     /* PICOLM_G4_DUMP_ALL=<file>: append the logits of every prefill row (f32) */
     {
         static FILE *fa = NULL; static int fa_init = 0;
@@ -954,6 +1147,10 @@ void gemma4_gpu_free(model_t *m) {
 
 int gemma4_gpu_init(model_t *m) {
     gemma4_t *g = m->gemma4;
+    if (g->n_embd_per_layer > 0) {
+        fprintf(stderr, "gemma4: per-layer embeddings run on the CPU only\n");
+        return -1;
+    }
     if (picolm_gpu_device_count() <= 0) {
         const char *dev_env = getenv("PICOLM_GPU_DEVICE");
         int device = dev_env ? atoi(dev_env) : 0;
@@ -969,18 +1166,21 @@ int gemma4_gpu_init(model_t *m) {
     for (int l = 0; l < g->n_layer && ok; l++) {
         g4_layer_t *L = &g->L[l]; g4g_layer_t *GL = &G->L[l];
         int qd = H * L->hd, kvd = L->nkv * L->hd;
-        ok = ok && g4g_up_w(G, &GL->wq, &L->wq, D, qd) && g4g_up_w(G, &GL->wk, &L->wk, D, kvd)
-                && g4g_up_w(G, &GL->wv, &L->wv, D, kvd) && g4g_up_w(G, &GL->wo, &L->wo, qd, D)
+        int kv_own = L->kv_src < 0;   /* KV-sharing layers only project Q */
+        ok = ok && g4g_up_w(G, &GL->wq, &L->wq, D, qd) && g4g_up_w(G, &GL->wo, &L->wo, qd, D)
                 && g4g_up_w(G, &GL->gate, &L->ffn_gate, D, L->n_ff) && g4g_up_w(G, &GL->up, &L->ffn_up, D, L->n_ff)
                 && g4g_up_w(G, &GL->down, &L->ffn_down, L->n_ff, D);
+        if (ok && kv_own)
+            ok = g4g_up_w(G, &GL->wk, &L->wk, D, kvd) && g4g_up_w(G, &GL->wv, &L->wv, D, kvd);
         if (!ok) break;
         GL->attn_norm = g4g_up_f32(G, L->attn_norm, D);
         GL->q_norm = g4g_up_f32(G, L->q_norm, L->hd);
-        GL->k_norm = g4g_up_f32(G, L->k_norm, L->hd);
+        GL->k_norm = kv_own ? g4g_up_f32(G, L->k_norm, L->hd) : NULL;
         GL->post_attn_norm = g4g_up_f32(G, L->post_attn_norm, D);
         GL->ffn_norm = g4g_up_f32(G, L->ffn_norm, D);
         GL->post_ffw_norm = g4g_up_f32(G, L->post_ffw_norm, D);
-        ok = GL->attn_norm && GL->q_norm && GL->k_norm && GL->post_attn_norm && GL->ffn_norm && GL->post_ffw_norm;
+        ok = GL->attn_norm && GL->q_norm && GL->post_attn_norm && GL->ffn_norm && GL->post_ffw_norm &&
+             (GL->k_norm || !kv_own);
         if (ok && L->moe) {
             int E = g->n_expert, F = g->n_ff_exp;
             if (!L->gate_up_exps.p || L->gate_up_exps.t != GGUF_TYPE_Q8_0 || L->down_exps.t != GGUF_TYPE_Q8_0 ||
@@ -1018,9 +1218,10 @@ int gemma4_gpu_init(model_t *m) {
         G->rc_swa = g4g_up_f32(G, g->rc_swa, hs);   G->rs_swa = g4g_up_f32(G, g->rs_swa, hs);
         ok = G->out_norm && G->rc_full && G->rs_full && G->rc_swa && G->rs_swa;
     }
-    /* KV cache */
+    /* KV cache; KV-sharing layers alias the source layer's device buffers */
     for (int l = 0; l < g->n_layer && ok; l++) {
         g4_layer_t *L = &g->L[l];
+        if (L->kv_src >= 0) { G->L[l].kc = G->L[L->kv_src].kc; G->L[l].vc = G->L[L->kv_src].vc; continue; }
         size_t n = (size_t)L->slots * L->nkv * L->hd * 2;
         G->L[l].kc = g4g_alloc(G, n); G->L[l].vc = g4g_alloc(G, n);
         ok = G->L[l].kc && G->L[l].vc &&
@@ -1183,14 +1384,17 @@ static int g4_run_gpu(model_t *m, const int *tok, int S, int p0, int want_logits
         const int hd = Lc->hd, F = Lc->n_ff;
         if (!fuse) G4CK(g4gpu_rmsnorm_rows(G->xn, G->x, L->attn_norm, S, D, eps, 0, 0, dev));
         int qkv_done = 0;
-        if (S == 1 && fuse) {
+        int kv_own = Lc->kv_src < 0;
+        if (S == 1 && fuse && kv_own) {
             if (L->wv) qkv_done = picolm_gpu_matmul_dev_qkv(L->wq, L->wk, L->wv, G->q, G->k, G->v, G->xn, 1, dev, 0, 0, 0);
             else qkv_done = picolm_gpu_matmul_dev_gu(L->wq, L->wk, G->q, G->k, G->xn, 1, dev, 0, 0);
         }
         if (!qkv_done) {
             G4CK(picolm_gpu_matmul_dev(L->wq, G->q, G->xn, S, dev, 0, 0));
-            G4CK(picolm_gpu_matmul_dev(L->wk, G->k, G->xn, S, dev, 0, 0));
-            if (L->wv) G4CK(picolm_gpu_matmul_dev(L->wv, G->v, G->xn, S, dev, 0, 0));
+            if (kv_own) {
+                G4CK(picolm_gpu_matmul_dev(L->wk, G->k, G->xn, S, dev, 0, 0));
+                if (L->wv) G4CK(picolm_gpu_matmul_dev(L->wv, G->v, G->xn, S, dev, 0, 0));
+            }
         }
         int nswa = Lc->swa ? g->n_swa : 0;
         /* norms + RoPE + KV store, then attention, in chunks of ua rows: the
@@ -1198,9 +1402,10 @@ static int g4_run_gpu(model_t *m, const int *tok, int S, int p0, int want_logits
         for (int c = 0; c < S; c += g->ua) {
             int Sc = S - c; if (Sc > g->ua) Sc = g->ua;
             size_t qo = (size_t)c * H * hd, ko = (size_t)c * Lc->nkv * hd;
-            G4CK(g4gpu_qkv(G->q + qo, (uint16_t *)G->qh + qo, G->k + ko, L->wv ? G->v + ko : NULL, L->kc, L->vc,
-                           L->q_norm, L->k_norm, Lc->swa ? G->rc_swa : G->rc_full, Lc->swa ? G->rs_swa : G->rs_full,
-                           Sc, p0 + c, H, Lc->nkv, hd, Lc->n_rot, Lc->slots, eps, dev));
+            G4CK(g4gpu_qkv(G->q + qo, (uint16_t *)G->qh + qo, G->k + ko, kv_own ? (L->wv ? G->v + ko : NULL) : NULL,
+                           L->kc, L->vc, L->q_norm, kv_own ? L->k_norm : NULL,
+                           Lc->swa ? G->rc_swa : G->rc_full, Lc->swa ? G->rs_swa : G->rs_full,
+                           Sc, p0 + c, H, Lc->nkv, hd, Lc->n_rot, Lc->slots, eps, dev, kv_own));
             if (S == 1) break;
             static int attn_mode = -1;
             if (attn_mode < 0) { const char *e = getenv("PICOLM_G4_ATTN"); attn_mode = e ? atoi(e) : 1; }

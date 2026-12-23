@@ -29,7 +29,7 @@ DIR=$(cd "$(dirname "$0")" && pwd)
 REF_BIN="$DIR/qprobe_ref"
 CMP="$DIR/qprobe_cmp.py"
 
-MODEL=""; PROMPT=""; CTX=512; LAYERS=1
+MODEL=""; PROMPT=""; CTX=512; LAYERS=1; BOS=""; TAPS=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -37,6 +37,8 @@ while [ $# -gt 0 ]; do
         -p) PROMPT=$2; shift 2 ;;
         -c) CTX=$2; shift 2 ;;
         -L) LAYERS=1; shift ;;
+        -b) BOS=-b; shift ;;
+        -T) TAPS=$2; shift 2 ;;
         -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
         *) echo "unknown arg: $1" >&2; exit 2 ;;
     esac
@@ -79,7 +81,7 @@ PIC_OUT=${TMPDIR:-/tmp}/qprobe_pico.$$.qprobe
 trap 'rm -f "$REF_OUT" "$PIC_OUT"' EXIT
 
 echo "== reference (llama.cpp)" >&2
-"$REF_BIN" "$MODEL" -p "$PROMPT" -o "$REF_OUT" $( [ "$LAYERS" = 1 ] && echo -L ) 2>&1 \
+"$REF_BIN" "$MODEL" -p "$PROMPT" $BOS -o "$REF_OUT" $( [ "$LAYERS" = 1 ] && echo -L ) $( [ -n "$TAPS" ] && echo "-T $TAPS" ) 2>&1 \
     | sed 's/^/   /' >&2
 
 # Capture position.
@@ -106,7 +108,7 @@ if [ ! -s "$PIC_OUT" ]; then
 fi
 
 echo "== compare" >&2
-python3 "$CMP" "$REF_OUT" "$PIC_OUT" "$@"
+python3 "$CMP" "$REF_OUT" "$PIC_OUT"
 rc=$?
 
 if [ $rc -ne 0 ]; then

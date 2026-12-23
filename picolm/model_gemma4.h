@@ -14,7 +14,13 @@ typedef struct {
     /* MoE */
     g4w_t router, gate_exps, up_exps, gate_up_exps, down_exps;
     const float *router_scale, *down_exps_scale, *pre_norm_2, *post_norm_1, *post_norm_2;
-    /* CPU KV cache, F16 [slots][nkv*hd] (sliding-window layers: a ring) */
+    /* per-layer embeddings (E4B): gate [D,P], proj [P,D], post_norm [D] */
+    g4w_t ple_gate, ple_proj;
+    const float *ple_post_norm;
+    int has_ple;
+    /* CPU KV cache, F16 [slots][nkv*hd] (sliding-window layers: a ring).
+     * KV-sharing layers (E4B) point at the source layer's buffers (kv_src >= 0). */
+    int kv_src;
     uint16_t *kc, *vc;
 } g4_layer_t;
 
@@ -29,6 +35,8 @@ typedef struct gemma4_s {
     /* tensors */
     g4w_t tok, out;
     const float *out_norm, *rope_freqs; int n_rope_freqs;
+    /* per-layer embeddings (global tensors) */
+    g4w_t ple_tok, ple_proj; const float *ple_proj_norm;
     g4_layer_t L[MAX_LAYERS];
     /* runtime */
     int n_pos, vocab, ub, ua, max_q, max_kv, max_ff;   /* ub: CPU batch; ua: attention chunk (ring headroom) */
@@ -37,6 +45,8 @@ typedef struct gemma4_s {
     int cpu_kv_ready;
     float *x, *xn, *ao, *mo, *xn2, *q, *att, *k, *v, *ga, *up;
     float *rl, *selw, *ein, *eout, *ew; int *sel, *etok;
+    /* per-layer-embedding scratch: [n_layer][ub][P] slices + projections */
+    float *ple, *ple_x, *ple_g, *ple_p, *ple_row;
     /* GPU state (backend_gpu_gemma4.cu), NULL when not on the GPU */
     void *gpu;
 } gemma4_t;
@@ -61,7 +71,8 @@ int g4gpu_gelu_mul_merged(float *h, const float *gu, int S, int F, int device);
 int g4gpu_softcap(float *x, int n, float cap, int device);
 int g4gpu_qkv(float *q, void *qh, const float *k, const float *v, void *kc, void *vc,
               const float *qn, const float *kn, const float *cos_t, const float *sin_t,
-              int S, int p0, int H, int nkv, int HD, int n_rot, int slots, float eps, int device);
+              int S, int p0, int H, int nkv, int HD, int n_rot, int slots, float eps, int device,
+              int with_kv);
 int g4gpu_attn_prefill(float *out, const void *qh, const void *kc, const void *vc,
                        int S, int p0, int H, int nkv, int HD, int slots, int n_swa, int device);
 int g4gpu_attn_gemm(float *out, const void *qh, const void *kc, const void *vc, int Sc, int p0, int H, int nkv,

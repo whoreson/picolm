@@ -150,7 +150,7 @@ static bool qprobe_tap_cb(struct ggml_tensor * t, bool ask, void *ud) {
 int main(int argc, char **argv)
 {
     const char *model_path = NULL, *prompt = NULL, *out = NULL;
-    int n_gen = 0, n_threads = 4, want_layers = 0, raw = 0;
+    int n_gen = 0, n_threads = 4, want_layers = 0, raw = 0, add_bos = 0;
     int i;
 
     for (i = 1; i < argc; i++) {
@@ -159,6 +159,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-o") && i + 1 < argc) out    = argv[++i];
         else if (!strcmp(argv[i], "-t") && i + 1 < argc) n_threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-L")) want_layers = 1;
+        else if (!strcmp(argv[i], "-b")) add_bos = 1;
         else if (!strcmp(argv[i], "-T") && i + 1 < argc) {
             char *spec = argv[++i];
             for (char *tok = strtok(spec, ","); tok && g_ntaps < 32; tok = strtok(NULL, ",")) {
@@ -173,7 +174,10 @@ int main(int argc, char **argv)
         fprintf(stderr,
             "usage: %s model.gguf -p PROMPT [-n N] [-o out] [-L] [-r] [-t N]\n"
             "  -L  dump per-layer inputs (localises port bugs)\n"
-            "  -r  raw prompt, no chat template\n", argv[0]);
+            "  -r  raw prompt, no chat template\n"
+            "  -b  add BOS (models whose tokenizer prepends one; keeps the\n"
+            "      prompt string identical to the PicoLM side, which always\n"
+            "      adds BOS when tok_add_bos is set)\n", argv[0]);
         return 2;
     }
 
@@ -204,11 +208,11 @@ int main(int argc, char **argv)
     int n;
     if (raw) {
         n = llama_tokenize(llama_model_get_vocab(model), prompt,
-                           (int)strlen(prompt), ids, 4096, /*add_special=*/false,
+                           (int)strlen(prompt), ids, 4096, /*add_special=*/add_bos,
                            /*parse_special=*/true);
     } else {
         n = llama_tokenize(llama_model_get_vocab(model), prompt,
-                           (int)strlen(prompt), ids, 4096, false, true);
+                           (int)strlen(prompt), ids, 4096, add_bos, true);
     }
     if (n < 0) { fprintf(stderr, "qprobe_ref: tokenize failed (%d)\n", n); return 2; }
 

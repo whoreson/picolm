@@ -181,7 +181,8 @@ __global__ void g4k_softcap(float *x, int n, float cap) {
 __global__ void g4k_qkv(float *q, __half *qh, const float *k, const float *v,
                         __half *kc, __half *vc, const float *qn, const float *kn,
                         const float *cos_t, const float *sin_t,
-                        int p0, int H, int nkv, int HD, int n_rot, int slots, float eps) {
+                        int p0, int H, int nkv, int HD, int n_rot, int slots, float eps,
+                        int with_kv) {
     extern __shared__ float sm[];
     __shared__ float red[32];
     const int t = blockIdx.x, j = blockIdx.y, p = p0 + t;
@@ -206,6 +207,7 @@ __global__ void g4k_qkv(float *q, __half *qh, const float *k, const float *v,
         return;
     }
     const int h = j - H;
+    if (!with_kv) return;   /* KV-sharing layers: only Q is projected here */
     const float *kr = k + ((size_t)t * nkv + h) * HD;
     const float *vr = v ? v + ((size_t)t * nkv + h) * HD : kr;
     size_t row = (size_t)((p % slots) * nkv + h) * HD;
@@ -966,11 +968,12 @@ int g4gpu_softcap(float *x, int n, float cap, int device) {
 
 int g4gpu_qkv(float *q, void *qh, const float *k, const float *v, void *kc, void *vc,
               const float *qn, const float *kn, const float *cos_t, const float *sin_t,
-              int S, int p0, int H, int nkv, int HD, int n_rot, int slots, float eps, int device) {
+              int S, int p0, int H, int nkv, int HD, int n_rot, int slots, float eps, int device,
+              int with_kv) {
     gpu_device_ctx_t *ctx = g4_ctx(device); if (!ctx) return 0;
-    dim3 grid((unsigned)S, (unsigned)(H + nkv));
+    dim3 grid((unsigned)S, (unsigned)(with_kv ? H + nkv : H));
     g4k_qkv<<<grid, 128, (size_t)HD * sizeof(float), ctx->stream>>>(q, (__half *)qh, k, v, (__half *)kc, (__half *)vc,
-        qn, kn, cos_t, sin_t, p0, H, nkv, HD, n_rot, slots, eps);
+        qn, kn, cos_t, sin_t, p0, H, nkv, HD, n_rot, slots, eps, with_kv);
     return gpu_ok(gpuGetLastError(), "g4 qkv");
 }
 

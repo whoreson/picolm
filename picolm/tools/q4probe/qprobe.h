@@ -176,6 +176,7 @@ void qprobe_set_last_pos(int pos);
 void qprobe_prompt_tokens(const int *ids, int n);
 void qprobe_begin(const char*, const char*, const char*, int, int);
 void qprobe_layer(int, const char*, const float*, int, int);
+void qprobe_named(const char *name, const float *v, int n, int pos);
 void qprobe_final(const float*, int, int);
 void qprobe_logits(const float*, int, int);
 void qprobe_end(void);
