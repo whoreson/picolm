@@ -2013,16 +2013,12 @@ static int h16_prefill_wanted_t(const gpu_device_ctx_t *ctx, int S, int qt) {
     return iq_grid && S >= 2 && !min_set && h16_prefill_wanted(ctx, 1 << 30);
 }
 
-/* With cuBLAS the fp16 GEMM beats the int8 IMMA kernels the fused Q8_0 QKV and
- * gate+up calls use, so on Volta prefill those calls decline and the callers run
- * the projections one by one through picolm_gpu_matmul_dev. */
+/* On Volta prefill the fp16 GEMM (picolm_h16_gemm_volta_t or cuBLAS) beats the
+ * int8 IMMA/HMMA kernels the fused Q8_0 QKV and gate+up calls use, so those
+ * calls decline and the callers run the projections one by one through
+ * picolm_gpu_matmul_dev. */
 static int q8_fused_declines(const gpu_device_ctx_t *ctx, int S, int I) {
-#ifdef PICOLM_CUBLAS
     return h16_prefill_wanted(ctx, S) && I % 256 == 0;
-#else
-    (void)ctx; (void)S; (void)I;
-    return 0;
-#endif
 }
 
 extern "C" void picolm_gpu_launch_tmr_report(void) {

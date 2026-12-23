@@ -3309,112 +3309,274 @@ iq3s_group(const uint8_t *b, int p, int lo, int l, const uint32_t *grid, int *va
  * decode every weight once per 128-token tile and convert the activations once per
  * 64-row tile, inside the GEMM: ~25 TFLOPS on a V100. Here the weights are decoded to
  * fp16 once per call (picolm_dequant_f16_launch), the activations converted once
- * (picolm_f32_to_f16_rows), and picolm_h16_gemm_volta multiplies them: 128 x 128 tile,
- * 8 warps of 64 x 32, K steps of 32 double-buffered through registers, mma.m8n8k4
- * with f32 accumulation (fragment layout as picolm_gpu_attention_prefill_hmma_kernel).
+ * (picolm_f32_to_f16_rows), and picolm_h16_gemm_volta_t multiplies them:
+ * 128 x 128 (4 warps of 64 x 64, 2 blocks/SM) or 256 x 128 (8 warps of 64 x 64,
+ * 1 block/SM), K steps of 32 double-buffered through registers, XOR-swizzled
+ * 128-bit shared loads/stores, 2D CTA swizzle for L2 reuse, coalesced float4
+ * smem epilogue, and mma.m8n8k4 with f32 accumulation.
  * fp16 activations (11-bit mantissa) are finer than Q8_K's int8 per 256 values. */
-#define H16_BM 128
-#define H16_BN 128
 #define H16_BK 32
-#define H16_LD (H16_BK + 4)    /* 36 halves = 18 words per row */
 __device__ static inline void h16_mma(float *c, uint2 a, uint2 b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIP__)
-    asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+    asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
         "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
         : "r"(a.x), "r"(a.y), "r"(b.x), "r"(b.y));
+#else
+    (void)c; (void)a; (void)b;
 #endif
 }
 
-__global__ void __launch_bounds__(256)
-picolm_h16_gemm_volta(float *y, const __half *W, const __half *X, const float *xscale, int S, int I, int O, int ys) {
-    __shared__ __align__(16) __half As[2][H16_BM][H16_LD];
-    __shared__ __align__(16) __half Bs[2][H16_BN][H16_LD];
+template <typename T>
+__device__ static inline T h16_ldg(const T *p) {
+#ifndef __HIP__
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+/* XOR swizzle for 32-half (4 x uint4) rows: eliminates bank conflicts on both
+ * 128-bit shared stores and Volta mma.m8n8k4 128-bit shared loads. */
+__device__ static inline int h16_swiz4(int r, int c) {
+    return c ^ (((r >> 1) & 1) | ((r >> 2) & 2));
+}
+
+template <int BM, int NWARPS>
+__global__ void __launch_bounds__(NWARPS * 32, BM == 128 ? 2 : 1)
+picolm_h16_gemm_volta_t(float *y, const __half * __restrict__ W, const __half * __restrict__ X,
+                        const float * __restrict__ xscale, int S, int I, int O, int ys) {
+    __shared__ __align__(16) union {
+        struct {
+            uint4 As[2][BM][4];
+            uint4 Bs[2][128][4];
+        } ab;
+        float ep[32][BM + 4];
+    } sm;
     const int tid = (int)gpuThreadIdx_x, lane = tid & 31, warp = tid >> 5;
-    const int wm = warp & 1, wn = warp >> 1;           /* 2 x 4 warps: 64 rows x 32 tokens each */
-    const int o0 = (int)gpuBlockIdx_x * H16_BM, s0 = (int)gpuBlockIdx_y * H16_BN;
-    const int lr = tid >> 2, lc = (tid & 3) * 8;       /* loader: rows lr, lr + 64; 8 halves */
+    const int wm = warp & (BM == 128 ? 1 : 3);
+    const int wn = warp >> (BM == 128 ? 1 : 2);         /* 2x2 or 4x2 warps: 64 rows x 64 tokens each */
+
+    /* 2D CTA swizzle: 8-tile M stripes rasterized along N for L2 reuse */
+    const int gm = (int)gpuGridDim_x, gn = (int)gpuGridDim_y;
+    const int bid = (int)gpuBlockIdx_y * gm + (int)gpuBlockIdx_x;
+    const int grp = 8;
+    const int gsz = grp * gn;
+    const int gid = bid / gsz;
+    const int bm0 = gid * grp;
+    const int gm_cur = (gm - bm0) < grp ? (gm - bm0) : grp;
+    const int rem = bid - gid * gsz;
+    const int o0 = (bm0 + (rem % gm_cur)) * BM;
+    const int s0 = (rem / gm_cur) * 128;
+
+    const int lr = tid >> 2, lc_c = tid & 3, lc = lc_c * 8;
     const int qp = (lane >> 2) & 3;
     const int r = (lane & 3) + 4 * (lane >> 4);
-    const int arow = 8 * (qp & 1) + r;
-    int drow[2], dcol[4];
-    for (int u = 0; u < 2; u++) drow[u] = 8 * (qp & 1) + (lane & 1) + 2 * u + 4 * (lane >> 4);
-    for (int u = 0; u < 4; u++) dcol[u] = 8 * (qp >> 1) + (u & 1) + 2 * ((lane >> 1) & 1) + 4 * (u >> 1);
-    uint4 ra[2], rb[2];
+    const int arow = wm * 64 + 8 * (qp & 1) + r;
+    const int brow = wn * 64 + 8 * (qp >> 1) + r;
+    /* h16_swiz4 only depends on bits 1 and 3 of row, so +16*i and +step*h keep the same swizzle */
+    const int sc0 = h16_swiz4(lr, lc_c);
+
+    const int step = NWARPS * 8;                        /* 32 for 4 warps, 64 for 8 warps */
+    const size_t stride = (size_t)step * I;
+    const __half *pW = W + (size_t)(o0 + lr) * I + lc;
+    const __half *pX = X + (size_t)(s0 + lr) * I + lc;
+    const int vW0 = o0 + lr < O, vW1 = o0 + lr + step < O;
+    const int vW2 = o0 + lr + 2 * step < O, vW3 = o0 + lr + 3 * step < O;
+    const int vX0 = s0 + lr < S, vX1 = s0 + lr + step < S;
+    const int vX2 = (BM == 128) && (s0 + lr + 2 * step < S);
+    const int vX3 = (BM == 128) && (s0 + lr + 3 * step < S);
     const uint4 z4 = make_uint4(0, 0, 0, 0);
-#define H16_GLOAD(k0) do { for (int h_ = 0; h_ < 2; h_++) { const int rr_ = lr + 64 * h_; \
-        ra[h_] = o0 + rr_ < O ? *(const uint4 *)(W + (size_t)(o0 + rr_) * I + (k0) + lc) : z4; \
-        rb[h_] = s0 + rr_ < S ? *(const uint4 *)(X + (size_t)(s0 + rr_) * I + (k0) + lc) : z4; } } while (0)
-#define H16_SSTORE(bf) do { for (int h_ = 0; h_ < 2; h_++) { const int rr_ = lr + 64 * h_; \
-        *(uint2 *)&As[bf][rr_][lc] = make_uint2(ra[h_].x, ra[h_].y); *(uint2 *)&As[bf][rr_][lc + 4] = make_uint2(ra[h_].z, ra[h_].w); \
-        *(uint2 *)&Bs[bf][rr_][lc] = make_uint2(rb[h_].x, rb[h_].y); *(uint2 *)&Bs[bf][rr_][lc + 4] = make_uint2(rb[h_].z, rb[h_].w); } } while (0)
-    float acc[4][2][8];
+
+    uint4 ra0 = vW0 ? h16_ldg((const uint4 *)(pW))              : z4;
+    uint4 ra1 = vW1 ? h16_ldg((const uint4 *)(pW + stride))     : z4;
+    uint4 ra2 = vW2 ? h16_ldg((const uint4 *)(pW + 2 * stride)) : z4;
+    uint4 ra3 = vW3 ? h16_ldg((const uint4 *)(pW + 3 * stride)) : z4;
+    uint4 rb0 = vX0 ? h16_ldg((const uint4 *)(pX))              : z4;
+    uint4 rb1 = vX1 ? h16_ldg((const uint4 *)(pX + stride))     : z4;
+    uint4 rb2 = (BM == 128 && vX2) ? h16_ldg((const uint4 *)(pX + 2 * stride)) : z4;
+    uint4 rb3 = (BM == 128 && vX3) ? h16_ldg((const uint4 *)(pX + 3 * stride)) : z4;
+    sm.ab.As[0][lr][sc0] = ra0;
+    sm.ab.As[0][lr + step][sc0] = ra1;
+    sm.ab.As[0][lr + 2 * step][sc0] = ra2;
+    sm.ab.As[0][lr + 3 * step][sc0] = ra3;
+    sm.ab.Bs[0][lr][sc0] = rb0;
+    sm.ab.Bs[0][lr + step][sc0] = rb1;
+    if (BM == 128) {
+        sm.ab.Bs[0][lr + 2 * step][sc0] = rb2;
+        sm.ab.Bs[0][lr + 3 * step][sc0] = rb3;
+    }
+    gpuSyncthreads();
+
+    float acc[4][4][8];
 #pragma unroll
     for (int i = 0; i < 4; i++)
 #pragma unroll
-        for (int n = 0; n < 2; n++)
+        for (int n = 0; n < 4; n++)
 #pragma unroll
             for (int j = 0; j < 8; j++) acc[i][n][j] = 0.0f;
-    const int nk = I / H16_BK;
-    H16_GLOAD(0);
-    H16_SSTORE(0);
-    gpuSyncthreads();
+
+    const int nk = I >> 5;
     for (int kt = 0; kt < nk; kt++) {
         const int bf = kt & 1;
-        if (kt + 1 < nk) H16_GLOAD((kt + 1) * H16_BK);
+        const int has_next = kt + 1 < nk;
+        if (has_next) { pW += 32; pX += 32; }
 #pragma unroll
-        for (int k = 0; k < H16_BK; k += 4) {
-            uint2 a[4], b[2];
+        for (int c = 0; c < 4; c++) {
+            uint4 a[4], b[4];
+            const int ca = h16_swiz4(arow, c), cb = h16_swiz4(brow, c);
 #pragma unroll
-            for (int i = 0; i < 4; i++) a[i] = *(const uint2 *)&As[bf][wm * 64 + 16 * i + arow][k];
+            for (int i = 0; i < 4; i++) a[i] = sm.ab.As[bf][arow + 16 * i][ca];
 #pragma unroll
-            for (int n = 0; n < 2; n++) b[n] = *(const uint2 *)&Bs[bf][wn * 32 + 16 * n + 8 * (qp >> 1) + r][k];
+            for (int n = 0; n < 4; n++) b[n] = sm.ab.Bs[bf][brow + 16 * n][cb];
+            if (has_next) {
+                if (c == 0) {
+                    ra0 = vW0 ? h16_ldg((const uint4 *)(pW)) : z4;
+                    rb0 = vX0 ? h16_ldg((const uint4 *)(pX)) : z4;
+                }
+                if (c == 1) {
+                    ra1 = vW1 ? h16_ldg((const uint4 *)(pW + stride)) : z4;
+                    rb1 = vX1 ? h16_ldg((const uint4 *)(pX + stride)) : z4;
+                }
+                if (c == 2) {
+                    ra2 = vW2 ? h16_ldg((const uint4 *)(pW + 2 * stride)) : z4;
+                    if (BM == 128) rb2 = vX2 ? h16_ldg((const uint4 *)(pX + 2 * stride)) : z4;
+                }
+                if (c == 3) {
+                    ra3 = vW3 ? h16_ldg((const uint4 *)(pW + 3 * stride)) : z4;
+                    if (BM == 128) rb3 = vX3 ? h16_ldg((const uint4 *)(pX + 3 * stride)) : z4;
+                }
+            }
 #pragma unroll
             for (int i = 0; i < 4; i++)
 #pragma unroll
-                for (int n = 0; n < 2; n++) h16_mma(acc[i][n], a[i], b[n]);
+                for (int n = 0; n < 4; n++) {
+                    const int nn = (i & 1) ? (3 - n) : n;
+                    h16_mma(acc[i][nn], make_uint2(a[i].x, a[i].y), make_uint2(b[nn].x, b[nn].y));
+                }
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+#pragma unroll
+                for (int n = 0; n < 4; n++) {
+                    const int nn = (i & 1) ? (3 - n) : n;
+                    h16_mma(acc[i][nn], make_uint2(a[i].z, a[i].w), make_uint2(b[nn].z, b[nn].w));
+                }
         }
-        if (kt + 1 < nk) H16_SSTORE(bf ^ 1);
+        if (has_next) {
+            sm.ab.As[bf ^ 1][lr][sc0] = ra0;
+            sm.ab.As[bf ^ 1][lr + step][sc0] = ra1;
+            sm.ab.As[bf ^ 1][lr + 2 * step][sc0] = ra2;
+            sm.ab.As[bf ^ 1][lr + 3 * step][sc0] = ra3;
+            sm.ab.Bs[bf ^ 1][lr][sc0] = rb0;
+            sm.ab.Bs[bf ^ 1][lr + step][sc0] = rb1;
+            if (BM == 128) {
+                sm.ab.Bs[bf ^ 1][lr + 2 * step][sc0] = rb2;
+                sm.ab.Bs[bf ^ 1][lr + 3 * step][sc0] = rb3;
+            }
+        }
         gpuSyncthreads();
     }
-#undef H16_GLOAD
-#undef H16_SSTORE
+
+    /* Coalesced float4 smem epilogue: 4 passes of 32 S-rows x BM O-cols */
+    int drow[2], dcol[4];
+    for (int u = 0; u < 2; u++) drow[u] = 8 * (qp & 1) + (lane & 1) + 2 * u + 4 * (lane >> 4);
+    for (int u = 0; u < 4; u++) dcol[u] = 8 * (qp >> 1) + (u & 1) + 2 * ((lane >> 1) & 1) + 4 * (u >> 1);
+    const int ep_col4 = tid & (BM == 128 ? 31 : 63);
+    const int ep_row0 = tid >> (BM == 128 ? 5 : 6);
+    const int vec_ok = (o0 + BM <= O) && ((ys & 3) == 0) && (((uintptr_t)y & 15) == 0);
 #pragma unroll
-    for (int i = 0; i < 4; i++)
+    for (int n = 0; n < 4; n++) {
+        if (n > 0) gpuSyncthreads();
 #pragma unroll
-        for (int n = 0; n < 2; n++)
+        for (int i = 0; i < 4; i++)
 #pragma unroll
             for (int j = 0; j < 8; j++) {
-                const int o = o0 + wm * 64 + 16 * i + drow[(j >> 1) & 1];
-                const int s = s0 + wn * 32 + 16 * n + dcol[(j & 1) | ((j >> 2) << 1)];
-                if (o < O && s < S) y[(size_t)s * ys + o] = acc[i][n][j] * xscale[s];
+                const int ol = wm * 64 + 16 * i + drow[(j >> 1) & 1];
+                const int sl = wn * 16 + dcol[(j & 1) | ((j >> 2) << 1)];
+                sm.ep[sl][ol] = acc[i][n][j];
             }
+        gpuSyncthreads();
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const int sl = ep_row0 + 4 * k;
+            const int s = s0 + (sl < 16 ? (16 * n + sl) : (64 + 16 * n + (sl - 16)));
+            if (s < S) {
+                const float sc = xscale[s];
+                float4 v = *(const float4 *)&sm.ep[sl][ep_col4 * 4];
+                v.x *= sc; v.y *= sc; v.z *= sc; v.w *= sc;
+                const int o = o0 + ep_col4 * 4;
+                if (vec_ok) {
+                    *(float4 *)(y + (size_t)s * ys + o) = v;
+                } else {
+                    if (o + 0 < O) y[(size_t)s * ys + o + 0] = v.x;
+                    if (o + 1 < O) y[(size_t)s * ys + o + 1] = v.y;
+                    if (o + 2 < O) y[(size_t)s * ys + o + 2] = v.z;
+                    if (o + 3 < O) y[(size_t)s * ys + o + 3] = v.w;
+                }
+            }
+        }
+    }
 }
 
 /* X [S][I] fp16 (packed) from f32 rows x_stride floats apart (<= 0: I), one block
- * per row. A row whose largest |x| is over 16384 is divided by a power of two
- * first (exact), xscale[s] holds the factor the GEMM multiplies back: activations
- * past fp16's 65504 occur (SwiGLU outputs into a down projection, massive
- * activations) and became inf. */
+ * per row. Optimistic single pass converts directly assuming scale 1.0 (true for
+ * almost all rows); only if max |x| > 16384 (and finite) does it re-read with a
+ * power-of-two downscale, storing the factor in xscale[s] for the GEMM. */
 __global__ void __launch_bounds__(256)
-picolm_f32_to_f16_rows(__half *dst, float *xscale, const float *x, int S, int I, int x_stride) {
+picolm_f32_to_f16_rows(__half * __restrict__ dst, float * __restrict__ xscale,
+                       const float * __restrict__ x, int S, int I, int x_stride) {
     __shared__ float red[8];
     const int s = (int)gpuBlockIdx_x, tid = (int)gpuThreadIdx_x;
     if (s >= S) return;
     const float *xr = x + (size_t)s * (x_stride > 0 ? x_stride : I);
+    __half *dr = dst + (size_t)s * I;
+    const int vec8 = (((uintptr_t)xr & 15) == 0) && (((uintptr_t)dr & 15) == 0) && ((I & 7) == 0);
     float m = 0.0f;
-    for (int i = tid; i < I; i += 256) m = fmaxf(m, fabsf(xr[i]));
+    if (vec8) {
+        const float4 *x4 = (const float4 *)xr;
+        uint4 *d4 = (uint4 *)dr;
+        const int n8 = I >> 3;
+        for (int i = tid; i < n8; i += 256) {
+            float4 a = h16_ldg(x4 + 2 * i);
+            float4 b = h16_ldg(x4 + 2 * i + 1);
+            float ma = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
+            float mb = fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w)));
+            m = fmaxf(m, fmaxf(ma, mb));
+            __half2 h0 = __floats2half2_rn(a.x, a.y), h1 = __floats2half2_rn(a.z, a.w);
+            __half2 h2 = __floats2half2_rn(b.x, b.y), h3 = __floats2half2_rn(b.z, b.w);
+            d4[i] = make_uint4(*(uint32_t *)&h0, *(uint32_t *)&h1, *(uint32_t *)&h2, *(uint32_t *)&h3);
+        }
+    } else {
+        for (int i = tid; i < I; i += 256) {
+            float v = xr[i];
+            m = fmaxf(m, fabsf(v));
+            dr[i] = __float2half(v);
+        }
+    }
     for (int k = 16; k > 0; k >>= 1) m = fmaxf(m, gpuShflXorSync(0xFFFFFFFFu, m, k));
     if ((tid & 31) == 0) red[tid >> 5] = m;
     gpuSyncthreads();
     m = red[0];
     for (int k = 1; k < 8; k++) m = fmaxf(m, red[k]);
     float sc = 1.0f;
-    if (m > 16384.0f) sc = exp2f(ceilf(log2f(m / 16384.0f)));   /* power of two: exact */
-    if (!isfinite(m)) sc = 1.0f;
-    const float inv = 1.0f / sc;
-    __half *dr = dst + (size_t)s * I;
-    for (int i = tid; i < I; i += 256) dr[i] = __float2half(xr[i] * inv);
+    if (m > 16384.0f && isfinite(m)) {
+        sc = exp2f(ceilf(log2f(m / 16384.0f)));                 /* power of two: exact */
+        const float inv = 1.0f / sc;
+        if (vec8) {
+            const float4 *x4 = (const float4 *)xr;
+            uint4 *d4 = (uint4 *)dr;
+            const int n8 = I >> 3;
+            for (int i = tid; i < n8; i += 256) {
+                float4 a = h16_ldg(x4 + 2 * i);
+                float4 b = h16_ldg(x4 + 2 * i + 1);
+                __half2 h0 = __floats2half2_rn(a.x * inv, a.y * inv), h1 = __floats2half2_rn(a.z * inv, a.w * inv);
+                __half2 h2 = __floats2half2_rn(b.x * inv, b.y * inv), h3 = __floats2half2_rn(b.z * inv, b.w * inv);
+                d4[i] = make_uint4(*(uint32_t *)&h0, *(uint32_t *)&h1, *(uint32_t *)&h2, *(uint32_t *)&h3);
+            }
+        } else {
+            for (int i = tid; i < I; i += 256) dr[i] = __float2half(xr[i] * inv);
+        }
+    }
     if (tid == 0) xscale[s] = sc;
 }
 
@@ -3526,6 +3688,102 @@ picolm_dequant_f16_iq(__half *dst, const void *weights, int I, int O, int row_by
     }
 }
 
+/* Coalesced dequant-to-fp16 fast paths for Q8_0 / Q4_K / Q5_K / Q6_K:
+ * multiple threads cooperate per quant block so every warp writes 256 contiguous
+ * bytes (STG.64) instead of strided 64-byte per-thread stores. Bit-identical to
+ * picolm_dequant_f16 / quant.c's dequantize_row. */
+__global__ void __launch_bounds__(256)
+picolm_dequant_f16_q8(__half * __restrict__ dst, const void * __restrict__ weights, int I, int O, int row_bytes) {
+    const int nb_row = I >> 5;
+    const int sub = (int)gpuThreadIdx_x & 7;
+    const int b0 = (int)gpuThreadIdx_x >> 3;
+    for (int row = (int)gpuBlockIdx_x; row < O; row += (int)gpuGridDim_x) {
+        const uint8_t *wr = (const uint8_t *)weights + (size_t)row * row_bytes;
+        __half *dr = dst + (size_t)row * I;
+        for (int c = b0; c < nb_row; c += 32) {
+            const uint8_t *b = wr + (size_t)c * 34;
+            const float d = gpu_fp16_to_fp32(h16_ldg((const uint16_t *)b));
+            const uint16_t w0 = h16_ldg((const uint16_t *)(b + 2 + 4 * sub));
+            const uint16_t w1 = h16_ldg((const uint16_t *)(b + 4 + 4 * sub));
+            __half2 h0 = __floats2half2_rn(d * (float)(int8_t)(w0 & 0xFF), d * (float)(int8_t)(w0 >> 8));
+            __half2 h1 = __floats2half2_rn(d * (float)(int8_t)(w1 & 0xFF), d * (float)(int8_t)(w1 >> 8));
+            *(uint2 *)(dr + (size_t)c * 32 + 4 * sub) = make_uint2(*(uint32_t *)&h0, *(uint32_t *)&h1);
+        }
+    }
+}
+
+template <bool Q5>
+__global__ void __launch_bounds__(256)
+picolm_dequant_f16_q45k(__half * __restrict__ dst, const void * __restrict__ weights, int I, int O, int row_bytes) {
+    const int nsb_row = I >> 8;
+    const size_t n_sb = (size_t)O * nsb_row;
+    const int lane = (int)gpuThreadIdx_x & 31;
+    const int j0 = lane >> 3, sub = lane & 7;
+    const size_t total_warps = ((size_t)gpuGridDim_x * gpuBlockDim_x) >> 5;
+    for (size_t w = ((size_t)gpuBlockIdx_x * gpuBlockDim_x + gpuThreadIdx_x) >> 5; w < n_sb; w += total_warps) {
+        const int row = (int)(w / nsb_row), sb = (int)(w % nsb_row);
+        const uint8_t *b = (const uint8_t *)weights + (size_t)row * row_bytes + (size_t)sb * (Q5 ? 176 : 144);
+        const float d  = gpu_fp16_to_fp32(h16_ldg((const uint16_t *)b));
+        const float dm = gpu_fp16_to_fp32(h16_ldg((const uint16_t *)(b + 2)));
+        const uint32_t qh4 = Q5 ? h16_ldg((const uint32_t *)(b + 16 + 4 * sub)) : 0u;
+        __half *out_sb = dst + (size_t)row * I + (size_t)sb * 256;
+#pragma unroll
+        for (int p = 0; p < 2; p++) {
+            const int j = j0 + 4 * p;
+            int sc, mn;
+            h16_scale_min_k4(j, b + 4, &sc, &mn);
+            const float d1 = d * (float)sc, m1 = dm * (float)mn;
+            const uint32_t qs4 = h16_ldg((const uint32_t *)(b + (Q5 ? 48 : 16) + 32 * (j >> 1) + 4 * sub));
+            float v[4];
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const uint8_t qb = (uint8_t)(qs4 >> (8 * e));
+                int q = (j & 1) ? (qb >> 4) : (qb & 0xF);
+                if (Q5 && ((((qh4 >> (8 * e)) & 0xFF) >> j) & 1)) q += 16;
+                v[e] = d1 * (float)q - m1;
+            }
+            __half2 h0 = __floats2half2_rn(v[0], v[1]);
+            __half2 h1 = __floats2half2_rn(v[2], v[3]);
+            *(uint2 *)(out_sb + 32 * j + 4 * sub) = make_uint2(*(uint32_t *)&h0, *(uint32_t *)&h1);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+picolm_dequant_f16_q6k(__half * __restrict__ dst, const void * __restrict__ weights, int I, int O, int row_bytes) {
+    const int nsb_row = I >> 8;
+    const size_t n_sb = (size_t)O * nsb_row;
+    const int lane = (int)gpuThreadIdx_x & 31;
+    const int k = lane >> 3, sub = lane & 7;
+    const size_t total_warps = ((size_t)gpuGridDim_x * gpuBlockDim_x) >> 5;
+    for (size_t w = ((size_t)gpuBlockIdx_x * gpuBlockDim_x + gpuThreadIdx_x) >> 5; w < n_sb; w += total_warps) {
+        const int row = (int)(w / nsb_row), sb = (int)(w % nsb_row);
+        const uint8_t *b = (const uint8_t *)weights + (size_t)row * row_bytes + (size_t)sb * 210;
+        const float d = gpu_fp16_to_fp32(h16_ldg((const uint16_t *)(b + 208)));
+        const int8_t *scs = (const int8_t *)(b + 192);
+        __half *out_sb = dst + (size_t)row * I + (size_t)sb * 256;
+#pragma unroll
+        for (int ch = 0; ch < 2; ch++) {
+            const uint8_t *ql = b + 64 * ch + (k & 1) * 32 + 4 * sub;
+            const uint8_t *qh = b + 128 + 32 * ch + 4 * sub;
+            const uint32_t ql4 = (uint32_t)h16_ldg((const uint16_t *)ql) | ((uint32_t)h16_ldg((const uint16_t *)(ql + 2)) << 16);
+            const uint32_t qh4 = (uint32_t)h16_ldg((const uint16_t *)qh) | ((uint32_t)h16_ldg((const uint16_t *)(qh + 2)) << 16);
+            const float sc = (float)scs[8 * ch + (sub >> 2) + 2 * k];
+            float v[4];
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const uint8_t qlb = (uint8_t)(ql4 >> (8 * e));
+                const uint8_t qhb = (uint8_t)(qh4 >> (8 * e));
+                const int q = (int)(((k >> 1) ? (qlb >> 4) : (qlb & 0xF)) | (((qhb >> (2 * k)) & 3) << 4)) - 32;
+                v[e] = d * sc * (float)q;
+            }
+            __half2 h0 = __floats2half2_rn(v[0], v[1]);
+            __half2 h1 = __floats2half2_rn(v[2], v[3]);
+            *(uint2 *)(out_sb + 128 * ch + 32 * k + 4 * sub) = make_uint2(*(uint32_t *)&h0, *(uint32_t *)&h1);
+        }
+    }
+}
+
 int picolm_h16_supported(int qtype) {
     return qtype == 8 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 21 ||
            qtype == 16 || qtype == 17 || qtype == 18 || qtype == 20 || qtype == 22;
@@ -3534,7 +3792,26 @@ int picolm_h16_supported(int qtype) {
 int picolm_h16_block(int qtype) { return (qtype == 8 || qtype == 20) ? 32 : 256; }
 
 int picolm_dequant_f16_launch(gpuStream_t stream, __half *dst, const void *weights, int qtype, int I, int O, int row_bytes) {
-    if (!picolm_h16_supported(qtype) || I % picolm_h16_block(qtype)) return 0;
+    if (!picolm_h16_supported(qtype) || I <= 0 || O <= 0 || I % picolm_h16_block(qtype)) return 0;
+    const int dst8 = ((uintptr_t)dst & 7) == 0;
+    if (dst8 && qtype == 8 && (((uintptr_t)weights & 1) == 0) && ((row_bytes & 1) == 0)) {
+        unsigned nb = (unsigned)O; if (nb > 4096) nb = 4096;
+        picolm_dequant_f16_q8<<<nb, 256, 0, stream>>>(dst, weights, I, O, row_bytes);
+        return 1;
+    }
+    if (dst8 && (qtype == 12 || qtype == 13) && (((uintptr_t)weights & 3) == 0) && ((row_bytes & 3) == 0)) {
+        const size_t n_sb = (size_t)O * (I >> 8);
+        unsigned nb = (unsigned)((n_sb + 7) / 8); if (nb > 4096) nb = 4096;
+        if (qtype == 12) picolm_dequant_f16_q45k<false><<<nb, 256, 0, stream>>>(dst, weights, I, O, row_bytes);
+        else             picolm_dequant_f16_q45k<true><<<nb, 256, 0, stream>>>(dst, weights, I, O, row_bytes);
+        return 1;
+    }
+    if (dst8 && qtype == 14 && (((uintptr_t)weights & 1) == 0) && ((row_bytes & 1) == 0)) {
+        const size_t n_sb = (size_t)O * (I >> 8);
+        unsigned nb = (unsigned)((n_sb + 7) / 8); if (nb > 4096) nb = 4096;
+        picolm_dequant_f16_q6k<<<nb, 256, 0, stream>>>(dst, weights, I, O, row_bytes);
+        return 1;
+    }
     const size_t n = (size_t)O * (I / 32);
     unsigned nb = (unsigned)((n + 255) / 256); if (nb > 4096) nb = 4096;
     switch (qtype) {
@@ -3581,12 +3858,30 @@ static int h16_cublas_gemm(gpuStream_t stream, float *y, const __half *W, const 
 
 int picolm_h16_gemm_launch(gpuStream_t stream, float *y, const __half *W, const __half *X, const float *xscale,
                            int S, int I, int O, int ys) {
-    if (I % H16_BK) return 0;
+    if (I <= 0 || S <= 0 || O <= 0 || I % H16_BK) return 0;
+    const int y_ld = ys > 0 ? ys : O;
 #ifdef PICOLM_CUBLAS
-    if (h16_cublas_gemm(stream, y, W, X, xscale, S, I, O, ys > 0 ? ys : O)) return 1;
+    if (h16_cublas_gemm(stream, y, W, X, xscale, S, I, O, y_ld)) return 1;
 #endif
-    dim3 grid((unsigned)((O + H16_BM - 1) / H16_BM), (unsigned)((S + H16_BN - 1) / H16_BN));
-    picolm_h16_gemm_volta<<<grid, 256, 0, stream>>>(y, W, X, xscale, S, I, O, ys > 0 ? ys : O);
+#ifndef __HIP__
+    static int carve_set[PICOLM_GPU_MAX_DEVICES];
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < PICOLM_GPU_MAX_DEVICES && !carve_set[dev]) {
+        carve_set[dev] = 1;
+        (void)cudaFuncSetAttribute((const void *)picolm_h16_gemm_volta_t<128, 4>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        (void)cudaFuncSetAttribute((const void *)picolm_h16_gemm_volta_t<256, 8>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    }
+#endif
+    const size_t n256 = (size_t)((O + 255) / 256) * (size_t)((S + 127) / 128);
+    if (n256 >= 80) {
+        dim3 grid((unsigned)((O + 255) / 256), (unsigned)((S + 127) / 128));
+        picolm_h16_gemm_volta_t<256, 8><<<grid, 256, 0, stream>>>(y, W, X, xscale, S, I, O, y_ld);
+    } else {
+        dim3 grid((unsigned)((O + 127) / 128), (unsigned)((S + 127) / 128));
+        picolm_h16_gemm_volta_t<128, 4><<<grid, 128, 0, stream>>>(y, W, X, xscale, S, I, O, y_ld);
+    }
     return 1;
 }
 
