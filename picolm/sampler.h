@@ -33,6 +33,11 @@
 #define PICOLM_DEF_MIN_P         0.05f
 #define PICOLM_DEF_REPEAT_PENALTY 1.00f  /* 1.0 = disabled (llama.cpp default) */
 #define PICOLM_DEF_REPEAT_LAST_N 64
+/* DRY ("Don't Repeat Yourself"), llama.cpp defaults: multiplier 0 = off. */
+#define PICOLM_DEF_DRY_MULTIPLIER 0.0f
+#define PICOLM_DEF_DRY_BASE       1.75f
+#define PICOLM_DEF_DRY_ALLOWED    2
+#define PICOLM_DEF_DRY_LAST_N     (-1)   /* -1 = whole context */
 
 typedef struct {
     float    temperature;      /* <= 0 = greedy                                */
@@ -49,12 +54,23 @@ typedef struct {
      * they belong, and the loop already computes `count`. */
     float    repeat_penalty;   /* 1.0 = disabled                               */
     int      repeat_last_n;    /* 0 = disabled                                 */
+    /* DRY, as llama.cpp's sampler (applied after the repeat penalty, before
+     * softmax). A candidate token that would extend a sequence already seen
+     * in the context by n >= dry_allowed_length tokens loses
+     * dry_multiplier * dry_base^(n - dry_allowed_length) from its logit.
+     * Sequence breakers come from sampler_set_dry_breakers(). */
+    float    dry_multiplier;   /* 0 = disabled                                 */
+    float    dry_base;         /* must be > 1                                  */
+    int      dry_allowed_length;
+    int      dry_penalty_last_n; /* -1 = whole context, 0 = disabled           */
 } sampling_params_t;
 
 /* Defaults, usable as an initialiser: sampling_params_t p = SAMPLING_DEFAULTS; */
 #define SAMPLING_DEFAULTS {                                   \
     PICOLM_DEF_TEMPERATURE, PICOLM_DEF_TOP_P, PICOLM_DEF_TOP_K, \
-    PICOLM_DEF_MIN_P, PICOLM_DEF_REPEAT_PENALTY, PICOLM_DEF_REPEAT_LAST_N }
+    PICOLM_DEF_MIN_P, PICOLM_DEF_REPEAT_PENALTY, PICOLM_DEF_REPEAT_LAST_N, \
+    PICOLM_DEF_DRY_MULTIPLIER, PICOLM_DEF_DRY_BASE, PICOLM_DEF_DRY_ALLOWED, \
+    PICOLM_DEF_DRY_LAST_N }
 
 typedef struct {
     sampling_params_t params;
@@ -68,6 +84,15 @@ typedef struct {
     int              *history;     /* owned, capacity HIST_CAP */
     int               n_history;   /* valid entries (<= HIST_CAP) */
     int               history_head;/* next write index */
+    /* DRY: the whole token context (prompt + generated, uncapped), a
+     * per-vocab breaker mask (not owned), and per-call scratch. Only used
+     * when params.dry_multiplier > 0. */
+    int              *dry_ctx;
+    int               n_dry_ctx, cap_dry_ctx;
+    const unsigned char *dry_breaker; /* [vocab] 1 = token text holds a breaker */
+    int              *dry_z;       /* Z-array scratch, cap_dry_ctx */
+    int              *dry_max;     /* [vocab] longest repeat per next token */
+    int               dry_vocab;
 } sampler_t;
 
 /* How many tokens the sampler can remember. repeat_last_n is clamped to this. */
@@ -102,6 +127,11 @@ void sampler_init_legacy(sampler_t *s, float temperature, float top_p, int top_k
  * appended automatically by sampler_sample(). Calling this again restarts the
  * history, which is what a new request wants. */
 void sampler_set_history(sampler_t *s, const int *tokens, int n_tokens);
+
+/* DRY sequence breakers: mask[i] != 0 when token i's text contains a breaker
+ * string (llama.cpp's single-token breakers; a breaker split across tokens
+ * is not detected). The mask must outlive the sampler. NULL = no breakers. */
+void sampler_set_dry_breakers(sampler_t *s, const unsigned char *mask);
 
 /* Free the history. Safe on a zeroed/never-initialised sampler. */
 void sampler_free(sampler_t *s);

@@ -3573,6 +3573,81 @@ static void server_gbnf_free(server_gbnf_t *sg) {
     memset(sg, 0, sizeof(*sg));
 }
 
+/* ---- DRY request fields (llama.cpp names) ---- */
+
+/* llama.cpp's default sequence breakers. */
+static const char *const dry_default_breakers[] = { "\n", ":", "\"", "*" };
+
+/* One cached breaker mask: requests from one client repeat the same list, and
+ * building it walks the whole vocabulary. Server requests run one at a time. */
+static unsigned char *dry_mask_cache;
+static char          *dry_mask_key;
+
+static void parse_dry_params(const cJSON *req, sampling_params_t *sp) {
+    const cJSON *it;
+    if ((it = cJSON_GetObjectItem(req, "dry_multiplier")) && cJSON_IsNumber(it))
+        sp->dry_multiplier = (float)cJSON_GetNumberValue(it);
+    if ((it = cJSON_GetObjectItem(req, "dry_base")) && cJSON_IsNumber(it))
+        sp->dry_base = (float)cJSON_GetNumberValue(it);
+    if ((it = cJSON_GetObjectItem(req, "dry_allowed_length")) && cJSON_IsNumber(it))
+        sp->dry_allowed_length = (int)cJSON_GetNumberValue(it);
+    if ((it = cJSON_GetObjectItem(req, "dry_penalty_last_n")) && cJSON_IsNumber(it))
+        sp->dry_penalty_last_n = (int)cJSON_GetNumberValue(it);
+}
+
+/* Breaker mask for this request's dry_sequence_breakers (array of strings,
+ * or absent for the defaults): mask[t] = 1 when token t's text contains one
+ * of them. NULL when DRY is off for this request. */
+static const unsigned char *dry_breaker_mask(const cJSON *req, const sampling_params_t *sp) {
+    if (!(sp->dry_multiplier > 0.0f)) return NULL;
+    const char *list[64];
+    int n = 0;
+    const cJSON *arr = cJSON_GetObjectItem(req, "dry_sequence_breakers");
+    if (arr && cJSON_IsArray(arr)) {
+        const cJSON *e;
+        cJSON_ArrayForEach(e, arr)
+            if (cJSON_IsString(e) && e->valuestring[0] && n < 64) list[n++] = e->valuestring;
+    } else {
+        for (int i = 0; i < 4; i++) list[n++] = dry_default_breakers[i];
+    }
+    size_t klen = 1;
+    for (int i = 0; i < n; i++) klen += strlen(list[i]) + 1;
+    char *key = (char *)malloc(klen);
+    if (!key) return NULL;
+    key[0] = '\0';
+    for (int i = 0; i < n; i++) { strcat(key, list[i]); strcat(key, "\x1f"); }
+    if (dry_mask_cache && dry_mask_key && strcmp(key, dry_mask_key) == 0) {
+        free(key);
+        return dry_mask_cache;
+    }
+    /* Sized for the logits (the sampler indexes it by any sampled id), and
+     * decoded the way the GBNF vocabulary is: GPT-2 BPE models have no
+     * srv.tokenizer.vocab. */
+    int nv = srv.model.config.vocab_size;
+    if (srv.tokenizer.vocab_size > nv) nv = srv.tokenizer.vocab_size;
+    unsigned char *mask = (unsigned char *)calloc((size_t)nv, 1);
+    if (!mask) { free(key); return NULL; }
+    char dbuf[512];
+    for (int t = 0; t < nv; t++) {
+        dbuf[0] = '\0';
+        if (srv.use_qwen_tok) {
+            if (t < srv.qwen_enc.vocab_size)
+                qwen_tokenize_decode2(&srv.qwen_enc, t, dbuf, (int)sizeof(dbuf), 0);
+        } else if (srv.tokenizer.vocab && t < srv.tokenizer.vocab_size) {
+            const char *d = tokenizer_decode(&srv.tokenizer, -1, t);
+            if (d) snprintf(dbuf, sizeof(dbuf), "%s", d);
+        }
+        if (!dbuf[0]) continue;
+        for (int i = 0; i < n; i++)
+            if (strstr(dbuf, list[i])) { mask[t] = 1; break; }
+    }
+    free(dry_mask_cache);
+    free(dry_mask_key);
+    dry_mask_cache = mask;
+    dry_mask_key = key;
+    return mask;
+}
+
 /* ---- Endpoint: POST /v1/completions and /v1/chat/completions ---- */
 
 static void handle_completion(SOCKET sock, const char *request_body, int is_chat) {
@@ -3676,7 +3751,9 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
     if ((item = cJSON_GetObjectItem(req, "min_p"))) sparams.min_p = (float)cJSON_GetNumberValue(item);
     if ((item = cJSON_GetObjectItem(req, "repeat_penalty"))) sparams.repeat_penalty = (float)cJSON_GetNumberValue(item);
     if ((item = cJSON_GetObjectItem(req, "repeat_last_n"))) sparams.repeat_last_n = (int)cJSON_GetNumberValue(item);
+    parse_dry_params(req, &sparams);
     sampling_params_check(&sparams);
+    const unsigned char *dry_mask = dry_breaker_mask(req, &sparams);
     if ((item = cJSON_GetObjectItem(req, "seed"))) seed = (uint64_t)cJSON_GetNumberValue(item);
     if ((item = cJSON_GetObjectItem(req, "stream")) && cJSON_IsTrue(item)) do_stream = 1;
     if ((item = cJSON_GetObjectItem(req, "timings_per_token")) && cJSON_IsTrue(item)) timings_per_token = 1;
@@ -3862,6 +3939,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
 
         sampler_t sampler;
         sampler_init(&sampler, &sparams, seed);
+        sampler_set_dry_breakers(&sampler, dry_mask);
         sampler_set_history(&sampler, ptokens, n_prompt);
 
         double t_start = get_time_ms();
@@ -3895,6 +3973,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
             stop_matcher_free(&sm);
             server_gbnf_free(&sg);
             free(chat_prompt); free(raw_prompt_copy); free(model_name); free(ptokens);
+            sampler_free(&sampler);
             return;
         }
 
@@ -4133,6 +4212,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
                 total_generation_tokens, t_gen_ms,
                 total_generation_tokens > 0 ? total_generation_tokens / (t_gen_ms / 1000.0) : 0);
 
+        sampler_free(&sampler);
     } else {
         /* Non-streaming */
         fprintf(stderr, "[server] %.1fms: sending HTTP headers (non-streaming, n=%d)\n", get_time_ms() - t0, n_choices);
@@ -4149,6 +4229,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
         for (int c = 0; c < n_choices; c++) {
             sampler_t sampler;
             sampler_init(&sampler, &sparams, seed + (uint64_t)c);
+            sampler_set_dry_breakers(&sampler, dry_mask);
             sampler_set_history(&sampler, ptokens, n_prompt);
 
             int gen_count = 0;
@@ -4183,6 +4264,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
                 free(chat_prompt); free(raw_prompt_copy); free(model_name); free(ptokens);
                 stop_matcher_free(&sm);
                 server_gbnf_free(&sg);
+                sampler_free(&sampler);
                 return;
             }
 
@@ -4277,6 +4359,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
                 cJSON_AddStringToObject(choice, "stopping_word", sw_word ? sw_word : "");
             }
             cJSON_AddItemToArray(choices, choice);
+            sampler_free(&sampler);
         }
 
         cJSON_AddItemToObject(root, "choices", choices);
@@ -4438,7 +4521,9 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
         sparams.repeat_penalty = (float)cJSON_GetNumberValue(item);
     if ((item = cJSON_GetObjectItem(req, "repeat_last_n")))
         sparams.repeat_last_n = (int)cJSON_GetNumberValue(item);
+    parse_dry_params(req, &sparams);
     sampling_params_check(&sparams);
+    const unsigned char *dry_mask = dry_breaker_mask(req, &sparams);
     if ((item = cJSON_GetObjectItem(req, "seed"))) {
         seed = (int)cJSON_GetNumberValue(item);
     }
@@ -4626,6 +4711,7 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
 
     sampler_t sampler;
     sampler_init(&sampler, &sparams, (uint64_t)seed);
+    sampler_set_dry_breakers(&sampler, dry_mask);
     sampler_set_history(&sampler, ptokens, n_prompt);
 
     /* Build generation_settings JSON */
@@ -4637,6 +4723,10 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
     cJSON_AddNumberToObject(gen_settings, "min_p", (double)sparams.min_p);
     cJSON_AddNumberToObject(gen_settings, "repeat_penalty", (double)sparams.repeat_penalty);
     cJSON_AddNumberToObject(gen_settings, "repeat_last_n", sparams.repeat_last_n);
+    cJSON_AddNumberToObject(gen_settings, "dry_multiplier", (double)sparams.dry_multiplier);
+    cJSON_AddNumberToObject(gen_settings, "dry_base", (double)sparams.dry_base);
+    cJSON_AddNumberToObject(gen_settings, "dry_allowed_length", sparams.dry_allowed_length);
+    cJSON_AddNumberToObject(gen_settings, "dry_penalty_last_n", sparams.dry_penalty_last_n);
     cJSON_AddNumberToObject(gen_settings, "seed", seed);
 
     double t_start = get_time_ms();
@@ -4712,6 +4802,7 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
             free(model_name); free((void *)(uintptr_t)prompt); free(ptokens);
             stop_matcher_free(&sm);
             server_gbnf_free(&sg_llama);
+            sampler_free(&sampler);
             return;
         }
 
@@ -4942,6 +5033,7 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
             free(model_name); free((void *)(uintptr_t)prompt); free(token_prompt); free(ptokens);
             stop_matcher_free(&sm);
             server_gbnf_free(&sg_llama);
+            sampler_free(&sampler);
             return;
         }
 
@@ -5101,6 +5193,7 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
     server_gbnf_free(&sg_llama);
     free(llama_grammar_str);
     free(llama_grammar_root);
+    sampler_free(&sampler);
 
     /* Deactivate benchmark callback */
     g_sbench_active = 0;

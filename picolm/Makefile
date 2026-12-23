@@ -19,6 +19,7 @@ help:
 	@echo "    make msvc-gpu       + CUDA backend (nvcc/toolkit autodetected)"
 	@echo "    make msvc-viz       + embedded VNC viewer (like 'make viz')"
 	@echo "    make msvc-gpu-viz   + CUDA and VNC together"
+	@echo "    make msvc-bench-gpu KV-streaming micro-benchmarks (CPU attention + CPU<->GPU hand-off); msvc-bench = CPU only"
 	@echo "    make msvc-selftest  Check the toolchain/SIMD/CUDA environment only"
 	@echo "    make msvc-selftest-gpu"
 	@echo "    make msvc-clean     Forget the cached CPU probe"
@@ -579,6 +580,11 @@ test-attn-hmma-gpu: tests/test_attn_hmma_gpu.cu backend_gpu_kernels-cuda.o
 # Randomised check of the GPU KV host-mirror watermark (backend_kv_watermark.h), the exact logic the
 # backend runs: prefill / decode / rewind / decode-replay / bulk upload / clear / overflow, host == device
 # after every sync. `./test_kv_watermark --old` runs the previous model-level logic and must FAIL.
+.PHONY: test-sampler-dry
+test-sampler-dry: tests/test_sampler_dry.c sampler.c sampler.h
+	$(CC) -O2 -Wall -o tests/test_sampler_dry tests/test_sampler_dry.c sampler.c -lm
+	./tests/test_sampler_dry
+
 .PHONY: test-kv-stream
 # KV streaming planner/spans/fence schedule (backend_kv_stream.h), pure C, no GPU. `./test_kv_stream --mutate`
 # drops the ring-slot FREE fence and must be DETECTED (exit 1), proving the test sees the race it guards.
@@ -1542,7 +1548,7 @@ MSVC_SIMD := $(SIMD)
 endif
 MSVC_SIMD ?= native
 
-.PHONY: msvc msvc-gpu msvc-viz msvc-gpu-viz msvc-selftest msvc-selftest-gpu msvc-clean
+.PHONY: msvc msvc-gpu msvc-viz msvc-gpu-viz msvc-bench msvc-bench-gpu msvc-selftest msvc-selftest-gpu msvc-clean
 
 # GNU make defines MAKE_VERSION at startup; nmake never gets this far anyway.
 ifeq ($(MAKE_VERSION),)
@@ -1596,6 +1602,14 @@ msvc-viz:
 
 msvc-gpu-viz:
 	@MSYS2_ARG_CONV_EXCL="*" "$(MSVC_CMD)" /c call $(MSVC_BAT) --simd:$(MSVC_SIMD) --gpu --viz
+
+# KV-streaming micro-benchmarks: builds and RUNS tests/cpuattn_bench.cpp (CPU attention over the cold KV: correctness +
+# cost per decode token) and, with -gpu, tests/gpu_handoff_bench.cu (CPU<->GPU hand-off latency). Prints a result block.
+msvc-bench:
+	@MSYS2_ARG_CONV_EXCL="*" "$(MSVC_CMD)" /c call $(MSVC_BAT) --simd:$(MSVC_SIMD) --bench
+
+msvc-bench-gpu:
+	@MSYS2_ARG_CONV_EXCL="*" "$(MSVC_CMD)" /c call $(MSVC_BAT) --simd:$(MSVC_SIMD) --bench --gpu
 endif
 
 # Verify the environment the MSVC build assumes, without compiling anything.
