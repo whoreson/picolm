@@ -602,13 +602,18 @@ static int map_tensors_hieronymus(st_state_t *st, model_t *m) {
     if (L_phys <= 0) { fprintf(stderr, "ERROR: hieronymus: no blocks found\n"); return -1; }
 
     /* Build the pass->block mapping: [0..LE-1] + (LT-1) repeats of [LS..LE-1]
-     * + [LE..L_phys-1]. */
-    int pass_block[cfg->n_layers];
+     * + [LE..L_phys-1].  Fixed-size (MSVC has no VLAs) and bounded by MAX_LAYERS. */
+    if (cfg->n_layers > MAX_LAYERS) {
+        fprintf(stderr, "ERROR: hieronymus: %d passes exceeds MAX_LAYERS (%d)\n",
+                cfg->n_layers, MAX_LAYERS);
+        return -1;
+    }
+    int pass_block[MAX_LAYERS];
     int pi = 0;
-    for (int l = 0; l < LE; l++) pass_block[pi++] = l;
+    for (int l = 0; l < LE && pi < MAX_LAYERS; l++) pass_block[pi++] = l;
     for (int r = 0; r < LT - 1; r++)
-        for (int l = LS; l < LE; l++) pass_block[pi++] = l;
-    for (int l = LE; l < L_phys; l++) pass_block[pi++] = l;
+        for (int l = LS; l < LE && pi < MAX_LAYERS; l++) pass_block[pi++] = l;
+    for (int l = LE; l < L_phys && pi < MAX_LAYERS; l++) pass_block[pi++] = l;
     if (pi != cfg->n_layers) {
         fprintf(stderr, "ERROR: hieronymus pass count mismatch (%d vs %d)\n",
                 pi, cfg->n_layers);

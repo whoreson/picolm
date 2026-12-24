@@ -1199,7 +1199,7 @@ int qwen_tokenize_should_use(const model_t *m) {
     return m->config.is_qwen || m->config.is_gpt2 || m->config.is_tekken ||
            m->config.is_gptneox || m->config.is_glm4_tok || m->config.is_spark25 ||
            m->config.is_granite || m->config.is_deepseek2 || m->config.is_deepseek41 ||
-           m->config.is_ergo || m->config.is_kimi_k2 || m->from_safetensors;
+           m->config.is_ergo || m->config.is_kimi_k2 || m->config.is_hieronymus || m->from_safetensors;
 }
 
 /* Initialize the Qwen tokenizer from model data */

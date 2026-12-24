@@ -112,7 +112,7 @@ static int key_has_suffix(gguf_str_t s, const char *suffix) {
  * full_attention_interval) are matched separately on the raw key.
  * Returns a pointer to a static buffer when rewriting, else original. */
 static char arch_keybuf[256];
-static gguf_str_t arch_normalize_key(gguf_str_t key, int is_glm5, int is_sensenova, int is_qwen4, int is_deepseek41, int is_glm4moe) {
+static gguf_str_t arch_normalize_key(gguf_str_t key, int is_glm5, int is_sensenova, int is_qwen4, int is_deepseek41, int is_glm4moe, int is_hieronymus) {
     if (is_glm5 && key.len >= 10 && memcmp(key.str, "glm5-next.", 10) == 0) {
         size_t rest = key.len - 9; /* "glm5-next." -> "glm5next." loses 1 char */
         if (rest < sizeof(arch_keybuf) - 1) {
@@ -199,6 +199,35 @@ static gguf_str_t arch_normalize_key(gguf_str_t key, int is_glm5, int is_senseno
         else if (strncmp(suffix, "vocab_size", 10) == 0) is_generic = 1;
         else if (strncmp(suffix, "tokenizer", 9) == 0) is_generic = 1;
 
+        if (is_generic) {
+            size_t rest = key.len - 11;
+            if (rest < sizeof(arch_keybuf) - 6) {
+                memcpy(arch_keybuf, "llama.", 6);
+                memcpy(arch_keybuf + 6, suffix, rest);
+                arch_keybuf[6 + rest] = 0;
+                gguf_str_t out; out.str = arch_keybuf; out.len = 6 + rest;
+                return out;
+            }
+        }
+    }
+    /* Hieronymus-2.4M: "hieronymus." generic keys -> "llama." so the standard
+     * matchers handle them. Hieronymus-specific keys (loop_*, eng_*, relu2)
+     * pass through unchanged and are matched by is_hieronymus matchers. */
+    if (is_hieronymus && key.len >= 12 && memcmp(key.str, "hieronymus.", 11) == 0) {
+        const char *suffix = key.str + 11;
+        int is_generic = 0;
+        if (strncmp(suffix, "block_count", 11) == 0) is_generic = 1;
+        else if (strncmp(suffix, "context_length", 14) == 0) is_generic = 1;
+        else if (strncmp(suffix, "embedding_length", 16) == 0 && key.len == 11 + 16) is_generic = 1;
+        else if (strncmp(suffix, "feed_forward_length", 19) == 0) is_generic = 1;
+        else if (strncmp(suffix, "attention.head_count", 20) == 0) is_generic = 1;
+        else if (strncmp(suffix, "attention.head_count_kv", 23) == 0) is_generic = 1;
+        else if (strncmp(suffix, "attention.key_length", 20) == 0) is_generic = 1;
+        else if (strncmp(suffix, "attention.value_length", 22) == 0) is_generic = 1;
+        else if (strncmp(suffix, "attention.layer_norm_rms_epsilon", 30) == 0) is_generic = 1;
+        else if (strncmp(suffix, "rope.freq_base", 14) == 0) is_generic = 1;
+        else if (strncmp(suffix, "rope.dimension_count", 20) == 0) is_generic = 1;
+        else if (strncmp(suffix, "vocab_size", 10) == 0) is_generic = 1;
         if (is_generic) {
             size_t rest = key.len - 11;
             if (rest < sizeof(arch_keybuf) - 6) {
@@ -1495,7 +1524,7 @@ int parse_gguf(model_t *m, int max_seq_len) {
         /* Canonicalise "glm5-next." prefix to "glm5next." so the str_eq
          * chains below only need one spelling. No-op for other arches and
          * for the already-canonical "glm5next." spelling. */
-        key = arch_normalize_key(key, cfg->is_glm5, cfg->is_sensenova_loop, cfg->is_qwen4, cfg->is_deepseek41, cfg->is_glm4moe);
+        key = arch_normalize_key(key, cfg->is_glm5, cfg->is_sensenova_loop, cfg->is_qwen4, cfg->is_deepseek41, cfg->is_glm4moe, cfg->is_hieronymus);
 
         if (str_eq(key, "general.architecture")) {
             int dummy;
@@ -1604,6 +1633,14 @@ int parse_gguf(model_t *m, int max_seq_len) {
                 if (arch.len == 10 && memcmp(arch.str, "deepseek41", 10) == 0) {
                     cfg->is_deepseek41 = 1;
                     cfg->has_moe = 1;
+                }
+                /* Check for Hieronymus-2.4M: "hieronymus" (looped Win-3.1
+                 * transformer; own forward in model_hieronymus.c). The loop is
+                 * expanded to passes, so block_count == number of passes, and
+                 * each pass has its own KV cache slot. */
+                if (arch.len == 10 && memcmp(arch.str, "hieronymus", 10) == 0) {
+                    cfg->is_hieronymus = 1;
+                    cfg->rope_type = 0;    /* llama pairwise */
                 }
             } else {
                 skip_meta_value(&r, vtype, &dummy);
@@ -2134,6 +2171,36 @@ int parse_gguf(model_t *m, int max_seq_len) {
             || str_eq(key, "gemma3n.vocab_size") || str_eq(key, "gpt2.vocab_size") || str_eq(key, "gptneox.vocab_size")
             || str_eq(key, "glm5next.vocab_size") || str_eq(key, "spark2_5.vocab_size") || str_eq(key, "mistral3.vocab_size") || str_eq(key, "granite.vocab_size")) {
             int dummy; cfg->vocab_size = (int)skip_meta_value(&r, vtype, &dummy);
+        }
+        /* ---- Hieronymus-2.4M: loop + engram metadata (arch-specific keys) ---- */
+        else if (cfg->is_hieronymus && str_eq(key, "hieronymus.relu2")) {
+            int dummy; cfg->hiero_relu2 = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.loop_start")) {
+            int dummy; cfg->hiero_loop_start = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.loop_end")) {
+            int dummy; cfg->hiero_loop_end = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.loop_times")) {
+            int dummy; cfg->hiero_loop_times = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.loop_passes")) {
+            /* array of pass indices where the loop blend gate applies */
+            if (vtype == GGUF_META_ARRAY) {
+                uint32_t arr_type = read_u32(&r);
+                uint64_t arr_len  = read_u64(&r);
+                hieronymus_weights_t *hw = &m->weights.hiero;
+                for (uint64_t j = 0; j < arr_len && j < 8; j++) {
+                    uint64_t v;
+                    if (arr_type == GGUF_META_UINT32) { v = read_u32(&r); }
+                    else { int dummy; skip_meta_value(&r, arr_type, &dummy); v = 0; }
+                    hw->loop_pass[j] = (int)v;
+                    if ((int)arr_len > hw->n_loop) hw->n_loop = (int)arr_len;
+                }
+            } else { int dummy; skip_meta_value(&r, vtype, &dummy); }
+        } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.eng_vlayer")) {
+            int dummy; m->weights.hiero.eng_vlayer = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.eng_buckets")) {
+            int dummy; m->weights.hiero.eng_buckets = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.eng_dim")) {
+            int dummy; m->weights.hiero.eng_dim = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "tokenizer.ggml.bos_token_id")) {
             int dummy; m->tok_bos_id = (uint32_t)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "tokenizer.ggml.model")) {
@@ -3068,6 +3135,20 @@ int parse_gguf(model_t *m, int max_seq_len) {
             w->output = ptr; w->type_output = qtype;
         } else if (str_eq(tinfos[i].name, "position_embd.weight")) {
             w->position_embd = ptr; w->type_position_embd = qtype;
+        } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.loop_gate")) {
+            /* [n_loop] blend gates for the loop-repeat passes */
+            const float *g = (const float *)ptr;
+            hieronymus_weights_t *hw = &w->hiero;
+            for (int j = 0; j < hw->n_loop && j < 8; j++) hw->loop_gate[j] = g[j];
+        } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.eng_table")) {
+            w->hiero.eng_table = ptr; w->hiero.type_eng_table = qtype;
+            w->hiero.eng_post_loop = 1;   /* 2/3/4-gram post_loop hash variant */
+        } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.eng_proj")) {
+            w->hiero.eng_proj = ptr; w->hiero.type_eng_proj = qtype;
+        } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.eng_gate_scale")) {
+            w->hiero.eng_gate_scale = ((const float *)ptr)[0];
+        } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.eng_gate_bias")) {
+            w->hiero.eng_gate_bias = ((const float *)ptr)[0];
         } else {
             int layer = -1;
             char suffix[64] = {0};

@@ -2463,6 +2463,15 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                 fprintf(stderr, "ERROR: Spark-X2.5 model is missing required tensors\n");
                 return -1;
             }
+        } else if (m->config.is_hieronymus) {
+            /* Hieronymus-2.4M: split QKV, ReLU^2 FFN (gate + down, no up/gate2).
+             * n_layers here is the pass count; every pass has its own KV. */
+            if (!lw->attn_q || !lw->attn_k || !lw->attn_v || !lw->attn_output ||
+                !lw->attn_norm || !lw->post_attn_norm ||
+                !lw->ffn_gate || !lw->ffn_down) {
+                fprintf(stderr, "ERROR: hieronymus: a pass is missing tensors\n");
+                return -1;
+            }
         } else {
             /* Standard transformer: check attention tensors */
             if (!lw->attn_q || !lw->attn_k || !lw->attn_v || !lw->attn_output ||

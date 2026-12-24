@@ -2686,7 +2686,7 @@ int main(int argc, char **argv) {
            the text as-is; no add_bos_token key in the GGUF) */
         if (model.tok_add_bos && tokenizer.bos_id != 11 && !model.config.is_gpt2
             && !model.config.is_granite && !model.config.is_deepseek2
-            && !model.config.is_ergo) {
+            && !model.config.is_ergo && !model.config.is_hieronymus) {
             int qlen = prompt_len >= 0 ? prompt_len : (int)strlen(prompt);
             n_prompt = qwen_tokenize_encode_n(&qwen_enc, prompt, qlen, prompt_tokens + 1, max_prompt_tokens - 1);
             prompt_tokens[0] = (int)tokenizer.bos_id;
