@@ -170,6 +170,35 @@ static int merge_rank(const qwen_merge_t *merges, int *mrg_tab,
 /* ---- Pretokenizer ---- */
 static int pretok_next_common(const char *s, int n, int glm4_digits);
 
+/* Hieronymus-2.4M pretokenizer (mirrors hieronymus.py::_pretokenize). The text
+ * is pure printable ASCII after the _clean() step, so this is byte-oriented:
+ *   1. " " + lowercase ascii letter  -> " " + the full ascii-alpha run
+ *   2. ' + ascii letter            -> ' + the full ascii-alpha run
+ *   3. ascii letter (any case)       -> the full ascii-alpha run
+ *   4. anything else                 -> a single byte */
+static int pretok_next_hiero(const char *s, int n) {
+    if (n <= 0) return 0;
+    unsigned char c = (unsigned char)s[0];
+#define HASC_ISALPHA(b) (((b) >= 'a' && (b) <= 'z') || ((b) >= 'A' && (b) <= 'Z'))
+    if (c == ' ' && n >= 2 && s[1] >= 'a' && s[1] <= 'z') {
+        int j = 2;
+        while (j < n && HASC_ISALPHA((unsigned char)s[j])) j++;
+        return j;
+    }
+    if (c == '\'' && n >= 2 && HASC_ISALPHA((unsigned char)s[1])) {
+        int j = 2;
+        while (j < n && HASC_ISALPHA((unsigned char)s[j])) j++;
+        return j;
+    }
+    if (HASC_ISALPHA(c)) {
+        int j = 1;
+        while (j < n && HASC_ISALPHA((unsigned char)s[j])) j++;
+        return j;
+    }
+    return 1;
+}
+#undef HASC_ISALPHA
+
 static int pretok_next(const char *s, int n) {
     return pretok_next_common(s, n, 0);
 }
@@ -1044,6 +1073,36 @@ static int pretok_next_tekken(const char *s, int n) {
 
 /* ---- BPE encode one pretoken ---- */
 static int bpe_piece(qwen_enc_t *enc, const char *s, int n, int *out, int cap) {
+    /* Hieronymus: the vocab is plain ASCII (printable + a single \n), so run
+     * the BPE on the raw bytes directly -- no g_fwd byte remap (which would
+     * UTF-8-encode the newline and break the single-byte "\n" entry). */
+    if (enc->hiero_bpe && n > 0 && cap > 0) {
+        char buf[2048];
+        int st[512], ln[512], ns = 0, w = 0;
+        for (int i = 0; i < n && ns < 512; i++) { st[ns] = w; buf[w++] = s[i]; ln[ns] = w - st[ns]; ns++; }
+        for (;;) {
+            int best = -1, bi = -1;
+            for (int i = 0; i + 1 < ns; i++) {
+                int r = merge_rank(enc->merges, enc->mrg_tab, buf + st[i], ln[i], buf + st[i + 1], ln[i + 1]);
+                if (r >= 0 && (best < 0 || r < best)) { best = r; bi = i; }
+            }
+            if (bi < 0) break;
+            ln[bi] += ln[bi + 1];
+            memmove(&st[bi + 1], &st[bi + 2], (ns - bi - 2) * sizeof(int));
+            memmove(&ln[bi + 1], &ln[bi + 2], (ns - bi - 2) * sizeof(int));
+            ns--;
+        }
+        int m2 = 0;
+        for (int i = 0; i < ns && m2 < cap; i++) {
+            int id = tok_lookup(enc->vocab, enc->vocab_len, enc->tok_tab, enc->vocab_size, buf + st[i], ln[i]);
+            if (id >= 0) out[m2++] = id;
+            else for (int j = 0; j < ln[i] && m2 < cap; j++) {
+                int id2 = tok_lookup(enc->vocab, enc->vocab_len, enc->tok_tab, enc->vocab_size, buf + st[i] + j, 1);
+                if (id2 >= 0) out[m2++] = id2;
+            }
+        }
+        return m2;
+    }
     /* Vocab-only mode (no merges, e.g. Kimi K2): direct lookup on the raw
      * UTF-8 piece. The vocab stores UTF-8 bytes as-is, so we must NOT run
      * them through the g_fwd BPE byte-mapping which corrupts multi-byte
@@ -1157,6 +1216,7 @@ int qwen_tokenize_init(qwen_enc_t *enc, const model_t *m) {
                      : m->config.is_kimi_k2 ? QWEN_PRETOK_KIMI_K2
                      : QWEN_PRETOK_DEFAULT;
     enc->ignore_merges = m->config.tok_ignore_merges;
+    enc->hiero_bpe = m->config.is_hieronymus ? 1 : 0;
     /* granite-docling (and all families): type-3+4 tokens are whole tokens
      * in EVERY mode -- verified against llama.cpp b12300, whose /tokenize
      * endpoint maps im_start/im_end and the think/tool tags to single IDs
@@ -1243,13 +1303,28 @@ int qwen_tokenize_init(qwen_enc_t *enc, const model_t *m) {
                 uint32_t l = (uint32_t)l64;
                 p += 8;
                 const char *s = (const char *)p; p += l;
-                int sp = -1;
-                for (int j = 0; j < (int)l; j++) { if (s[j] == ' ') { sp = j; break; } }
-                enc->merges[i].lp = s;
-                enc->merges[i].ll = sp;
-                enc->merges[i].rp = s + sp + 1;
-                enc->merges[i].rl = (int)l - sp - 1;
-                uint32_t h = (fnv(s, sp, 0) * 31u + fnv(s + sp + 1, (int)l - sp - 1, 7)) & mm;
+                int sp, ll;
+                if (enc->hiero_bpe) {
+                    /* Hieronymus merge record: [u16 LE left_len][left][right].
+                     * The left piece may itself contain spaces, so the first-space
+                     * split used by the GGUF path is ambiguous here. */
+                    uint16_t ll16 = (uint16_t)((uint8_t)s[0] | ((uint8_t)s[1] << 8));
+                    ll = (int)ll16;
+                    sp = ll;
+                    enc->merges[i].lp = s + 2;
+                    enc->merges[i].ll = ll;
+                    enc->merges[i].rp = s + 2 + ll;
+                    enc->merges[i].rl = (int)l - 2 - ll;
+                } else {
+                    sp = -1;
+                    for (int j = 0; j < (int)l; j++) { if (s[j] == ' ') { sp = j; break; } }
+                    enc->merges[i].lp = s;
+                    enc->merges[i].ll = sp;
+                    enc->merges[i].rp = s + sp + 1;
+                    enc->merges[i].rl = (int)l - sp - 1;
+                }
+                uint32_t h = (fnv(enc->merges[i].lp, enc->merges[i].ll, 0) * 31u +
+                              fnv(enc->merges[i].rp, enc->merges[i].rl, 7)) & mm;
                 while (enc->mrg_tab[h] >= 0) h = (h + 1) & mm;
                 enc->mrg_tab[h] = i;
             }
@@ -1362,6 +1437,8 @@ int qwen_tokenize_encode_n(qwen_enc_t *enc, const char *text, int text_len, int 
                       ? pretok_next(text + q, end - q)
                       : (enc->pretok_type == QWEN_PRETOK_KIMI_K2)
                       ? pretok_next_kimi_k2(text + q, end - q)
+                      : (enc->hiero_bpe)
+                      ? pretok_next_hiero(text + q, end - q)
                       : pretok_next(text + q, end - q);
             if (pl <= 0) pl = 1;
             m2 += bpe_piece(enc, text + q, pl, out + m2, cap - m2);

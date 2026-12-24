@@ -307,6 +307,12 @@ static const char *tmpl_spark_suffix =
 static const char *tmpl_ergo_prefix = "User<ctrl0>";
 static const char *tmpl_ergo_suffix = "<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>";
 
+/* Hieronymus-2.4M has no chat wrapper: the model is prompted with the cleaned
+ * question followed by a single newline (NL_ID == token 1) and answers until
+ * it emits a token <= 1. See hieronymus.py::_think. The _clean() transform
+ * (printable-ASCII only, <=240 chars, rstrip, lowercase-if-all-caps) is applied
+ * in the is_hieronymus branch of apply_chat_template(). */
+
 /* Apply model-appropriate chat template to a prompt string.
  * Returns a newly malloc'd string on success, NULL on failure. */
 static char *apply_chat_template(const char *model_path, const model_t *model, const char *raw_prompt) {
@@ -327,7 +333,40 @@ static char *apply_chat_template(const char *model_path, const model_t *model, c
     }
     lower[blen] = '\0';
 
-    if (model && model->config.is_ergo) {
+    if (model && model->config.is_hieronymus) {
+        /* No wrapper: just the (cleaned) question + a trailing newline token.
+         * Apply the reference _clean() transform here (printable ASCII only,
+         * <=240 chars, rstrip, lowercase if all-caps), then suffix with NL. */
+        char *cleaned = malloc(strlen(raw_prompt) + 1);
+        if (cleaned) {
+            size_t o = 0;
+            for (const unsigned char *c = (const unsigned char *)raw_prompt; *c && o < 240; c++) {
+                if (*c >= 32 && *c <= 126) cleaned[o++] = (char)*c;
+            }
+            while (o > 0 && cleaned[o-1] == ' ') o--;
+            int has_up = 0, has_lo = 0;
+            for (size_t i = 0; i < o; i++) {
+                if (cleaned[i] >= 'A' && cleaned[i] <= 'Z') has_up = 1;
+                else if (cleaned[i] >= 'a' && cleaned[i] <= 'z') has_lo = 1;
+            }
+            if (has_up && !has_lo)
+                for (size_t i = 0; i < o; i++)
+                    if (cleaned[i] >= 'A' && cleaned[i] <= 'Z') cleaned[i] += 32;
+            cleaned[o] = '\0';
+            size_t pflen = 0, sflen = 1;   /* prefix empty, suffix "\n" */
+            char *result = malloc(o + sflen + 1);
+            if (result) {
+                memcpy(result, cleaned, o);
+                result[o] = '\n';
+                result[o + 1] = '\0';
+            }
+            free(cleaned);
+            (void)pflen;
+            return result;
+        }
+        prefix = "";
+        suffix = "\n";
+    } else if (model && model->config.is_ergo) {
         prefix = tmpl_ergo_prefix;
         suffix = tmpl_ergo_suffix;
     } else if (model && model->config.is_glm5) {

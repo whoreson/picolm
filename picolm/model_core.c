@@ -4436,6 +4436,10 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
     /* The host KV mirror is lazy: this is the CPU attention path, so make sure
      * it exists before any layer writes s->key_cache / s->val_cache. */
     if (!kv_mirror_ensure(m)) return NULL;
+    /* Hieronymus-2.4M: looped Windows-3.1 transformer (safetensors) */
+    if (m->config.is_hieronymus) {
+        return model_forward_hieronymus(m, token, pos);
+    }
     /* Gemma-3n has a fundamentally different architecture */
     if (m->config.is_gemma3n) {
         return model_forward_gemma3n(m, token, pos);
@@ -5220,6 +5224,7 @@ void model_free(model_t *m) {
     if (m->gemma4) gemma4_free(m);
     ds2_free_mla();
     qwen4_state_free(m);
+    hieronymus_state_free(m);
 #ifdef PICOLM_GPU
     /* Free GPU weight tensors */
     if (m->gpu.output) { picolm_gpu_tensor_free(m->gpu.output); m->gpu.output = NULL; }
@@ -7004,6 +7009,17 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
     }
     /* TODO: Gemma-3n batched prefill not yet implemented -- falls back to per-token forward */
     if (m->config.is_gemma3n) {
+        g_is_prefill = 1;
+        for (int i = 0; i < n_tokens; i++) {
+            if (interrupt && *interrupt) break;
+            (void)model_forward(m, tokens[i], start_pos + i);
+        }
+        g_is_prefill = 0;
+        return m->state.logits;
+    }
+    /* Hieronymus-2.4M: per-token prefill (the loop + engram make a batched
+     * prefill awkward; the model is tiny so per-token is fine). */
+    if (m->config.is_hieronymus) {
         g_is_prefill = 1;
         for (int i = 0; i < n_tokens; i++) {
             if (interrupt && *interrupt) break;

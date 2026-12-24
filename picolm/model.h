@@ -84,6 +84,15 @@ typedef struct {
     int is_ergo;        /* 1 if model architecture is ergo (Amazon Ergo) */
     int is_deepseek41;  /* 1 if model architecture is deepseek41 (DeepSeek V4.1) */
     int is_kimi_k2;     /* 1 if tokenizer.ggml.pre == "kimi-k2" (Kimi K2, vocab-only BPE) */
+    /* Hieronymus-2.4M: tiny Windows-3.1 transformer (safetensors). n_layers
+     * holds the number of PASSes (layer_passes, e.g. 9 for the 7 physical
+     * blocks with layers 2,3 looped once more); each pass has its own KV
+     * cache. See model_hieronymus.c. */
+    int is_hieronymus;
+    int hiero_relu2;      /* 1 = ReLU^2 FFN (Hieronymus default) */
+    int hiero_loop_start; /* loop [LS,LE) executed LT times (Hieronymus) */
+    int hiero_loop_end;
+    int hiero_loop_times;
     /* general.architecture exactly as spelled in the GGUF ("" if unknown).
      * Only used for reporting: --list-kv already shows it, and the qprobe
      * dumps must name the same arch as the llama.cpp reference or the
@@ -856,6 +865,29 @@ typedef struct {
     const void *ple_conv1d;    gguf_type_t type_ple_conv1d;     /* [K][HD] */
 } qwen4_layer_weights_t;
 
+/* ---- Hieronymus-2.4M (Windows-3.1 transformer, safetensors) ----
+ * Loop + engram weights that do not belong to a single physical layer.
+ * The per-pass layer weights (q/k/v/o/n1/n2/f1/f2) live in model_weights_t
+ * layers[] (9 entries for the 9 passes); these hold the loop blend gates,
+ * the per-loop-pass norm gains, and the n-gram "engram" memory. */
+typedef struct {
+    int    n_loop;            /* number of gated (loop-repeat) passes */
+    float  loop_gate[8];      /* per loop pass: x = x_in + g*(x - x_in) */
+    const void *loop_g1;      gguf_type_t type_loop_g1;  /* [n_loop][n_embd] */
+    const void *loop_g2;      gguf_type_t type_loop_g2;  /* [n_loop][n_embd] */
+    /* which pass index (0-based) each loop pass is (for the g1/g2 rows) */
+    int    loop_pass[8];
+    /* engram (n-gram context memory), applied after pass eng_vlayer */
+    int    eng_vlayer;        /* pass index after which the engram fires */
+    int    eng_buckets;       /* table rows (32768) */
+    int    eng_dim;           /* table cols (64) */
+    int    eng_post_loop;     /* 1 = post_loop hash variant (2/3/4-gram) */
+    const void *eng_table;    gguf_type_t type_eng_table; /* [buckets][dim] */
+    const void *eng_proj;     gguf_type_t type_eng_proj;  /* [n_embd][dim] */
+    float  eng_gate_scale;
+    float  eng_gate_bias;
+} hieronymus_weights_t;
+
 typedef struct {
     const void *hc_head_norm;  gguf_type_t type_hc_head_norm;
     const void *hc_head_down;  gguf_type_t type_hc_head_down;
@@ -902,6 +934,25 @@ typedef struct {
     uint8_t *ple_scratch;    /* dequant row scratch */
 } qwen4_state_t;
 
+/* ---- Hieronymus-2.4M runtime state (allocated lazily by
+ * hieronymus_state_ensure in model_hieronymus.c) ---- */
+typedef struct {
+    int    ready;
+    /* per-pass dequantized norm gains: [n_passes][n_embd] (g1, g2 per pass),
+     * the loop g1/g2 rows, and the final norm. One malloc each. */
+    float *attn_norm_w;    /* [n_passes][n_embd]  (block n1.g / loop g1) */
+    float *post_attn_norm_w; /* [n_passes][n_embd] (block n2.g / loop g2) */
+    float *final_norm;     /* [n_embd] (nf.g) */
+    /* engram scratch */
+    float *eng_e;          /* [eng_dim] summed n-gram row */
+    float *eng_v;          /* [n_embd] projected + gated value */
+    float *eng_qx;         /* [n_embd] cosine-gate scratch (x*sx, v*sv) */
+    /* token history ring for the engram n-gram hashes (t, t-1, t-2, t-3) */
+    int    tok_hist[4];
+    int    tok_hist_pos;   /* ring write index (== current pos % 4) */
+    int    cur_pos;        /* last position stepped (for the ring) */
+} hieronymus_state_t;
+
 typedef struct {
     const void *token_embd;
     gguf_type_t type_token_embd;
@@ -929,6 +980,8 @@ typedef struct {
     /* Qwen4 per-layer / global extension weights (NULL / zero when not qwen4) */
     qwen4_layer_weights_t *q4;    /* [MAX_LAYERS] */
     qwen4_global_weights_t q4g;
+    /* Hieronymus loop + engram weights (zero when not is_hieronymus) */
+    hieronymus_weights_t hiero;
     /* DeepSeek V4.1 per-layer / global extension weights (NULL when not dsv41) */
     dsv41_layer_weights_t *dsv41; /* [MAX_LAYERS] */
     /* Global: per_layer_token_embd is mmap-only, never copied (393 GB for real model) */
@@ -1141,6 +1194,9 @@ typedef struct {
     int kv_layer_count;
     uint8_t kv_layer_map[MAX_LAYERS];
     int kv_layer_ordinal[MAX_LAYERS];
+
+    /* Hieronymus-2.4M runtime state (allocated lazily by hieronymus_state_ensure) */
+    hieronymus_state_t hiero;
 
     /* GLM-5 KDA recurrent state + MLA latent cache (allocated in model_core.c) */
     glm5_state_t glm5;
@@ -1407,6 +1463,11 @@ void picolm_ssm_state_sync_to_host(model_t *m, int device);
 float *model_forward_qwen4(model_t *m, int token, int pos);
 int    qwen4_validate_config(const model_config_t *c, char *err, size_t errlen);
 void   qwen4_state_free(model_t *m);
+
+/* ---- Hieronymus-2.4M (Windows-3.1 transformer, safetensors) ---- */
+float *model_forward_hieronymus(model_t *m, int token, int pos);
+int    hieronymus_state_ensure(model_t *m);
+void   hieronymus_state_free(model_t *m);
 /* Positional token log used by PLE hashing (rewind-safe). Call after loading a
  * KV cache that carries tokens so predecessors of the next token are known. */
 void   qwen4_set_token_log(model_t *m, const int *tokens, int n);
