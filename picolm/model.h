@@ -93,6 +93,14 @@ typedef struct {
     int hiero_loop_start; /* loop [LS,LE) executed LT times (Hieronymus) */
     int hiero_loop_end;
     int hiero_loop_times;
+    /* Hieronymus loop/engram metadata, carried through the config so it survives
+     * the weights-struct memset in the GGUF tensor-loading pass (which wipes
+     * m->weights.hiero). Copied into m->weights.hiero after the memset. */
+    int   hiero_n_loop;
+    int   hiero_loop_pass[8];
+    int   hiero_eng_vlayer;
+    int   hiero_eng_buckets;
+    int   hiero_eng_dim;
     /* general.architecture exactly as spelled in the GGUF ("" if unknown).
      * Only used for reporting: --list-kv already shows it, and the qprobe
      * dumps must name the same arch as the llama.cpp reference or the

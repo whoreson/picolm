@@ -2182,25 +2182,28 @@ int parse_gguf(model_t *m, int max_seq_len) {
         } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.loop_times")) {
             int dummy; cfg->hiero_loop_times = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.loop_passes")) {
-            /* array of pass indices where the loop blend gate applies */
+            /* array of pass indices where the loop blend gate applies. Written
+             * to the CONFIG (not m->weights.hiero) because the weights struct is
+             * memset later in the tensor-loading pass; config survives and is
+             * copied into weights.hiero after the memset. */
             if (vtype == GGUF_META_ARRAY) {
                 uint32_t arr_type = read_u32(&r);
                 uint64_t arr_len  = read_u64(&r);
-                hieronymus_weights_t *hw = &m->weights.hiero;
                 for (uint64_t j = 0; j < arr_len && j < 8; j++) {
                     uint64_t v;
-                    if (arr_type == GGUF_META_UINT32) { v = read_u32(&r); }
+                    if (arr_type == GGUF_META_UINT32) v = read_u32(&r);
+                    else if (arr_type == GGUF_META_INT32) { int32_t x = read_i32(&r); v = (uint64_t)(uint32_t)x; }
                     else { int dummy; skip_meta_value(&r, arr_type, &dummy); v = 0; }
-                    hw->loop_pass[j] = (int)v;
-                    if ((int)arr_len > hw->n_loop) hw->n_loop = (int)arr_len;
+                    cfg->hiero_loop_pass[j] = (int)v;
+                    if ((int)arr_len > cfg->hiero_n_loop) cfg->hiero_n_loop = (int)arr_len;
                 }
             } else { int dummy; skip_meta_value(&r, vtype, &dummy); }
         } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.eng_vlayer")) {
-            int dummy; m->weights.hiero.eng_vlayer = (int)skip_meta_value(&r, vtype, &dummy);
+            int dummy; cfg->hiero_eng_vlayer = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.eng_buckets")) {
-            int dummy; m->weights.hiero.eng_buckets = (int)skip_meta_value(&r, vtype, &dummy);
+            int dummy; cfg->hiero_eng_buckets = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.eng_dim")) {
-            int dummy; m->weights.hiero.eng_dim = (int)skip_meta_value(&r, vtype, &dummy);
+            int dummy; cfg->hiero_eng_dim = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "tokenizer.ggml.bos_token_id")) {
             int dummy; m->tok_bos_id = (uint32_t)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "tokenizer.ggml.model")) {
@@ -3083,6 +3086,20 @@ int parse_gguf(model_t *m, int max_seq_len) {
     model_weights_t *w = &m->weights;
     memset(w, 0, sizeof(*w));
 
+    /* Hieronymus: restore the loop/engram metadata that the metadata pass wrote
+     * to the config. The memset just zeroed m->weights.hiero (including these
+     * fields, which were set from the GGUF metadata), so copy them back. The
+     * per-tensor pointers (loop_g1/g2, eng_table, ...) are re-set by the tensor
+     * matchers below. */
+    if (cfg->is_hieronymus) {
+        hieronymus_weights_t *hw = &w->hiero;
+        hw->n_loop      = cfg->hiero_n_loop;
+        for (int i = 0; i < 8; i++) hw->loop_pass[i] = cfg->hiero_loop_pass[i];
+        hw->eng_vlayer  = cfg->hiero_eng_vlayer;
+        hw->eng_buckets = cfg->hiero_eng_buckets;
+        hw->eng_dim     = cfg->hiero_eng_dim;
+    }
+
     /* GLM-5 / DeepSeek V3: allocate the per-layer extension array (zeroed).
      * DeepSeek reuses the same struct: mla_q_a / mla_q_b / mla_kv_a_mqa /
      * mla_k_b / mla_v_b / exp_probs_b all have the same meaning. */
@@ -3140,6 +3157,12 @@ int parse_gguf(model_t *m, int max_seq_len) {
             const float *g = (const float *)ptr;
             hieronymus_weights_t *hw = &w->hiero;
             for (int j = 0; j < hw->n_loop && j < 8; j++) hw->loop_gate[j] = g[j];
+        } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.loop_g1")) {
+            /* [n_loop][n_embd] attention-norm gains for the loop-repeat passes */
+            w->hiero.loop_g1 = ptr; w->hiero.type_loop_g1 = qtype;
+        } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.loop_g2")) {
+            /* [n_loop][n_embd] post-attention-norm gains for the loop-repeat passes */
+            w->hiero.loop_g2 = ptr; w->hiero.type_loop_g2 = qtype;
         } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.eng_table")) {
             w->hiero.eng_table = ptr; w->hiero.type_eng_table = qtype;
             w->hiero.eng_post_loop = 1;   /* 2/3/4-gram post_loop hash variant */

@@ -54,9 +54,9 @@ int hieronymus_state_ensure(model_t *m) {
     hs->final_norm = (float *)malloc((size_t)D * sizeof(float));
     if (!hs->attn_norm_w || !hs->post_attn_norm_w || !hs->final_norm) return 0;
 
-    /* Per-pass attention-norm gain (block n1.g, or the loop g1 for a repeat
-     * pass) and post-attention gain (n2.g / loop g2). Pure RMSNorm gains:
-     * NO +1 bias (unlike HF LayerNorm), so dequantize straight. */
+    /* Per-pass attention-norm gain (block n1.g) and post-attention gain
+     * (n2.g). Pure RMSNorm gains: NO +1 bias (unlike HF LayerNorm), so
+     * dequantize straight. */
     const hieronymus_weights_t *hw = &w->hiero;
     for (int p = 0; p < npass; p++) {
         const layer_weights_t *lw = &w->layers[p];
@@ -64,6 +64,20 @@ int hieronymus_state_ensure(model_t *m) {
                        lw->type_attn_norm);
         dequantize_row(lw->post_attn_norm, hs->post_attn_norm_w + (size_t)p * D, D,
                        lw->type_post_attn_norm);
+    }
+    /* The loop-repeat passes use DEDICATED norm gains (loop_g1/loop_g2), NOT
+     * the physical block's n1.g/n2.g (which is what a copied block would carry).
+     * The reference indexes self.order[vl] = (layer, gate, lg1, lg2) and uses
+     * lg1/lg2 for the norms of the repeat passes. Override those passes here. */
+    if (hw->loop_g1 && hw->loop_g2) {
+        for (int li = 0; li < hw->n_loop && li < 8; li++) {
+            int p = hw->loop_pass[li];
+            if (p < 0 || p >= npass) continue;
+            const float *lg1 = (const float *)hw->loop_g1 + (size_t)li * D;
+            const float *lg2 = (const float *)hw->loop_g2 + (size_t)li * D;
+            dequantize_row(lg1, hs->attn_norm_w + (size_t)p * D, D, hw->type_loop_g1);
+            dequantize_row(lg2, hs->post_attn_norm_w + (size_t)p * D, D, hw->type_loop_g2);
+        }
     }
     /* Final (output) norm. */
     dequantize_row(w->output_norm, hs->final_norm, D, w->type_output_norm);
