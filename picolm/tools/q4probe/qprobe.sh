@@ -21,6 +21,15 @@
 #   QPROBE_PICOLM path to the picolm binary (default ./picolm)
 #   QPROBE_POS    token position to capture (default: last prompt token)
 #   QPROBE_KEEP   keep dumps even on success (default: keep on failure only)
+#   QPROBE_NOFA   set to run the reference with flash attention OFF.  llama.cpp's
+#                 FA path rounds Q to f16 (and f16-accumulates the score) before
+#                 the kq dot, so it disagrees with an f32-Q implementation by
+#                 ~1e-3 in the attention output -- enough to put the first
+#                 "divergence" at layer 1 on any model.  Use it to judge a port
+#                 against the exact reference math rather than against llama's
+#                 FA approximation.  (BF16-weight models have the same effect
+#                 from llama's bf16 activation type; not switchable.)
+#   QPROBE_LOG    set to see the reference's own llama.cpp log
 set -u
 
 LCPP=${QPROBE_LCPP:-/home/jani/llama.cpp}

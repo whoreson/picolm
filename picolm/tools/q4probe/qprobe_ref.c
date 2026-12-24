@@ -58,6 +58,7 @@ static const char *base_name(const char *p)
 static void log_cb(enum ggml_log_level level, const char *text, void *ud)
 {
     (void)ud;
+    if (getenv("QPROBE_LOG")) { fprintf(stderr, "[llama] %s", text); return; }
     if (level == GGML_LOG_LEVEL_ERROR) fprintf(stderr, "[llama] %s", text);
 }
 
@@ -92,6 +93,7 @@ typedef struct { char name[64]; float *data; int64_t nelem; int64_t ne[4]; } tap
 static tap_ent_t g_taps[32];
 static int       g_ntaps;
 static int       g_tap_want;
+static int       g_cache_f32;
 
 static bool qprobe_tap_cb(struct ggml_tensor * t, bool ask, void *ud) {
     (void)ud;
@@ -117,6 +119,7 @@ static bool qprobe_tap_cb(struct ggml_tensor * t, bool ask, void *ud) {
             if (!((strlen(t->name) == nl && !strncmp(t->name, g_taps[i].name, nl)) ||
                   (!strncmp(t->name, g_taps[i].name, nl) && t->name[nl] == '-'))) continue;
             const int64_t n = ggml_nelements(t);
+            if (g_taps[i].data && n <= g_taps[i].nelem) break; /* keep the largest capture (prefill graph beats decode) */
             for (int d = 0; d < 4; d++) g_taps[i].ne[d] = t->ne[d];
             fprintf(stderr, "qprobe_ref: tap '%s' ne=[%lld %lld %lld %lld] type=%d\n",
                     t->name, (long long)t->ne[0], (long long)t->ne[1],
@@ -160,6 +163,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-t") && i + 1 < argc) n_threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-L")) want_layers = 1;
         else if (!strcmp(argv[i], "-b")) add_bos = 1;
+        else if (!strcmp(argv[i], "-K")) g_cache_f32 = 1;
         else if (!strcmp(argv[i], "-T") && i + 1 < argc) {
             char *spec = argv[++i];
             for (char *tok = strtok(spec, ","); tok && g_ntaps < 32; tok = strtok(NULL, ",")) {
@@ -192,6 +196,8 @@ int main(int argc, char **argv)
     if (g_ntaps) { cp.cb_eval = qprobe_tap_cb; cp.cb_eval_user_data = NULL; }
     cp.n_ctx   = 4096;
     cp.n_batch = 4096;
+    if (getenv("QPROBE_NOFA")) cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    if (g_cache_f32) { cp.type_k = GGML_TYPE_F32; cp.type_v = GGML_TYPE_F32; }
     struct llama_context *ctx = llama_init_from_model(model, cp);
     if (!ctx) { fprintf(stderr, "qprobe_ref: ctx init failed\n"); return 2; }
     llama_set_n_threads(ctx, n_threads, n_threads);

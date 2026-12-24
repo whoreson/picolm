@@ -569,16 +569,38 @@ void gemma4_free(model_t *m) {
 /* ------------------------------------------------------------- CPU kernels */
 
 static inline void g4_rms(float *out, const float *x, const float *w, int n, float eps) {
+    /* Arithmetic must mirror ggml's ggml_compute_forward_rms_norm_f32 term for
+     * term: the squares are formed in FLOAT and widened to a double sum; the
+     * mean is a float; and the scale is 1.0f/sqrtf(mean + eps) -- NOT the double
+     * 1/sqrt(ss/n+eps) this used to compute. The two differ by ~1e-7 relative,
+     * which is enough to flip a Q8_0 activation quantisation boundary in a
+     * downstream projection: one int8 unit in one block moves the whole output
+     * vector by ~0.1%, and a stiff model (Gemma-4 12B) amplifies that over its
+     * 48 layers until the logits diverge. Measured: matching ggml's float
+     * scale brings attn_norm-0 from 6.1e-05 to 1.4e-06 of the reference. */
     double ss = 0;
-    for (int i = 0; i < n; i++) ss += (double)x[i] * x[i];
-    float sc = (float)(1.0 / sqrt(ss / n + eps));
+    for (int i = 0; i < n; i++) ss += (double)(x[i] * x[i]);
+    float mean = (float)(ss / n);
+    float sc = 1.0f / sqrtf(mean + eps);
     if (w) for (int i = 0; i < n; i++) out[i] = x[i] * sc * w[i];
     else   for (int i = 0; i < n; i++) out[i] = x[i] * sc;
 }
 
 static inline float g4_gelu(float x) {
+    /* ggml's CPU gelu (ggml_vec_gelu_f32 with GGML_GELU_FP16, which vec.h
+     * defines unconditionally) is a 65536-entry fp16 lookup table:
+     *   x <= -10 -> 0 ;  x >= 10 -> x ;  else f16(gelu_f32(f16(x)))
+     * i.e. the input is first rounded to fp16, the analytic tanh gelu is
+     * evaluated on that, and the result is rounded to fp16 again.  The
+     * analytic f32 formula this used to compute differs from it by up to
+     * ~5e-4 relative, which showed up as ffn_out-0 max 0.034 / rms 18 in
+     * qprobe and now compounds through the rest of the network. */
+    if (x <= -10.0f) return 0.0f;
+    if (x >=  10.0f) return x;
+    float xf = fp16_to_fp32(fp32_to_fp16(x));
     const float c = 0.7978845608028654f; /* sqrt(2/pi) */
-    return 0.5f * x * (1.0f + tanhf(c * (x + 0.044715f * x * x * x)));
+    float g = 0.5f * xf * (1.0f + tanhf(c * (xf + 0.044715f * xf * xf * xf)));
+    return fp16_to_fp32(fp32_to_fp16(g));
 }
 
 static inline void g4_rope_neox(float *v, int n_rot, const float *cs, const float *sn) {
@@ -755,7 +777,7 @@ static void g4_gelu_task(int t, void *vp) {
 }
 
 /* ---- MoE (CPU) ---- */
-static void g4_route(gemma4_t *g, g4_layer_t *L, int n) {
+static void g4_route(gemma4_t *g, g4_layer_t *L, int n, int l) {
     int D = g->n_embd, E = g->n_expert, K = g->n_expert_used;
     /* router input: rmsnorm(attn_out) / sqrt(D) * scale (attn_out = g->x) */
     float isq = 1.0f / sqrtf((float)D);
@@ -765,6 +787,17 @@ static void g4_route(gemma4_t *g, g4_layer_t *L, int n) {
         for (int i = 0; i < D; i++) xr[i] *= isq * L->router_scale[i];
     }
     g4_mm(g->rl, g->xn2, n, &L->router, D, E);
+    {
+        int qp_pos = qprobe_target_pos();
+        int qp_tok = (qp_pos >= 0) ? qp_pos : -1;
+        if (qp_tok >= 0 && qp_tok < n) {
+            char nm[64];
+            snprintf(nm, sizeof nm, "moe_rawlogits_pico-%d", l);
+            qprobe_named(nm, g->rl + (size_t)qp_tok * E, E, qp_pos);
+            snprintf(nm, sizeof nm, "moe_routerin_pico-%d", l);
+            qprobe_named(nm, g->xn2 + (size_t)qp_tok * D, D, qp_pos);
+        }
+    }
     for (int t = 0; t < n; t++) {
         float *lg = g->rl + (size_t)t * E;
         float mx = lg[0];
@@ -786,11 +819,26 @@ static void g4_route(gemma4_t *g, g4_layer_t *L, int n) {
         if (tot < 6.103515625e-5f) tot = 6.103515625e-5f;
         for (int k = 0; k < K; k++) sw[k] /= tot;
     }
+    {
+        int qp_pos = qprobe_target_pos();
+        int qp_tok = (qp_pos >= 0) ? qp_pos : -1;
+        if (qp_tok >= 0 && qp_tok < n) {
+            char nm[64];
+            int kk = K < 64 ? K : 64;
+            float tmpw[64];
+            for (int k = 0; k < kk; k++) tmpw[k] = (float)g->sel[qp_tok * K + k];
+            snprintf(nm, sizeof nm, "moe_topk_pico-%d", l);
+            qprobe_named(nm, tmpw, kk, qp_pos);
+            for (int k = 0; k < kk; k++) tmpw[k] = g->selw[qp_tok * K + k];
+            snprintf(nm, sizeof nm, "moe_weights_pico-%d", l);
+            qprobe_named(nm, tmpw, kk, qp_pos);
+        }
+    }
 }
 
-static void g4_moe_cpu(gemma4_t *g, g4_layer_t *L, int n) {
+static void g4_moe_cpu(gemma4_t *g, g4_layer_t *L, int n, int l) {
     int D = g->n_embd, E = g->n_expert, K = g->n_expert_used, F = g->n_ff_exp;
-    g4_route(g, L, n);
+    g4_route(g, L, n, l);
     /* expert input: rmsnorm(attn_out) * pre_ffw_norm_2 */
     g4_rms_rows(g->xn2, g->x, L->pre_norm_2, n, D, g->eps);
     memset(g->mo, 0, (size_t)n * D * sizeof(float));
@@ -963,19 +1011,72 @@ static void g4_run(model_t *m, const int *tok, int n, int p0, int want_logits) {
         g4_rms_rows(g->xn, g->x, L->attn_norm, n, D, g->eps);
         if (qp_tok >= 0) { snprintf(qp_nm, sizeof qp_nm, "attn_norm-%d", l);
             qprobe_named(qp_nm, g->xn + (size_t)qp_tok * D, D, qp_pos); }
+        /* qprobe: whole-batch taps (all n rows, not just the captured position).
+         * They are only emitted when PICOLM_QPROBE is set; the "*_all_pico-<l>"
+         * names are picoside-only (the reference has no equivalent cb() node)
+         * and exist to localise which TOKEN diverges first. */
+        if (qp_tok >= 0) { snprintf(qp_nm, sizeof qp_nm, "x_in_all_pico-%d", l);
+            qprobe_named(qp_nm, g->x, n * D, qp_pos); }
         g4_mm(g->q, g->xn, n, &L->wq, D, H * hd);
+        if (qp_tok >= 0) { snprintf(qp_nm, sizeof qp_nm, "Qcur_pico-%d", l);
+            qprobe_named(qp_nm, g->q + (size_t)qp_tok * H * hd, H * hd, qp_pos);
+            snprintf(qp_nm, sizeof qp_nm, "Qcur_pre_all_pico-%d", l);
+            qprobe_named(qp_nm, g->q, n * H * hd, qp_pos); }
         if (L->kv_src < 0) {   /* KV-sharing layers only project Q */
             g4_mm(g->k, g->xn, n, &L->wk, D, kvd);
             if (L->wv.p) g4_mm(g->v, g->xn, n, &L->wv, D, kvd);
+            if (qp_tok >= 0) {
+                snprintf(qp_nm, sizeof qp_nm, "Kcur_pico-%d", l);
+                qprobe_named(qp_nm, g->k + (size_t)qp_tok * kvd, kvd, qp_pos);
+                if (L->wv.p) { snprintf(qp_nm, sizeof qp_nm, "Vcur_pico-%d", l);
+                    qprobe_named(qp_nm, g->v + (size_t)qp_tok * kvd, kvd, qp_pos); }
+                snprintf(qp_nm, sizeof qp_nm, "Kcur_pre_all_pico-%d", l);
+                qprobe_named(qp_nm, g->k, n * kvd, qp_pos);
+                if (L->wv.p) { snprintf(qp_nm, sizeof qp_nm, "Vcur_pre_all_pico-%d", l);
+                    qprobe_named(qp_nm, g->v, n * kvd, qp_pos); }
+            }
         }
         g4_qkv_ctx_t qc = { g, L, p0 };
         if (n == 1) g4_qkv_task(0, &qc); else tensor_parallel_for(n, g4_qkv_task, &qc);
         if (qp_tok >= 0) { snprintf(qp_nm, sizeof qp_nm, "Qcur_pos-%d", l);
             qprobe_named(qp_nm, g->q + (size_t)qp_tok * H * hd, H * hd, qp_pos);
             snprintf(qp_nm, sizeof qp_nm, "Kcur_pos-%d", l);
-            qprobe_named(qp_nm, g->k + (size_t)qp_tok * kvd, kvd, qp_pos); }
+            qprobe_named(qp_nm, g->k + (size_t)qp_tok * kvd, kvd, qp_pos);
+            snprintf(qp_nm, sizeof qp_nm, "Kcur_pos_all_pico-%d", l);
+            qprobe_named(qp_nm, g->k, n * kvd, qp_pos);
+            snprintf(qp_nm, sizeof qp_nm, "Vcur_all_pico-%d", l);
+            qprobe_named(qp_nm, g->v, n * kvd, qp_pos);
+        }
         g4_attn_ctx_t ac = { g, L, n, p0 };
         tensor_parallel_for_strided(n * H, g4_attn_task, &ac);
+        if (qp_tok >= 0) {   /* ref: cb(cur, "kqv_out") pre-wo attention */
+            snprintf(qp_nm, sizeof qp_nm, "kqv_out_pico-%d", l);
+            qprobe_named(qp_nm, g->att + (size_t)qp_tok * H * hd, H * hd, qp_pos);
+            snprintf(qp_nm, sizeof qp_nm, "kqv_out_all_pico-%d", l);
+            qprobe_named(qp_nm, g->att, n * H * hd, qp_pos);
+            /* the F16 KV cache rows for the batch, dequantised back to f32:
+             * checks the store/load round-trip (a 1-ulp f16 flip in one key
+             * shifts the attention output by ~1e-3) */
+            int kvd0 = L->nkv * hd;
+            float *tmp = (float *)malloc((size_t)n * kvd0 * sizeof(float));
+            if (tmp) {
+                for (int tt = 0; tt < n; tt++) {
+                    size_t slot = (size_t)((p0 + tt) % L->slots);
+                    for (int d = 0; d < kvd0; d++)
+                        tmp[(size_t)tt * kvd0 + d] = fp16_to_fp32(L->kc[slot * kvd0 + d]);
+                }
+                snprintf(qp_nm, sizeof qp_nm, "Kcache_f16-%d", l);
+                qprobe_named(qp_nm, tmp, n * kvd0, qp_pos);
+                for (int tt = 0; tt < n; tt++) {
+                    size_t slot = (size_t)((p0 + tt) % L->slots);
+                    for (int d = 0; d < kvd0; d++)
+                        tmp[(size_t)tt * kvd0 + d] = fp16_to_fp32(L->vc[slot * kvd0 + d]);
+                }
+                snprintf(qp_nm, sizeof qp_nm, "Vcache_f16-%d", l);
+                qprobe_named(qp_nm, tmp, n * kvd0, qp_pos);
+                free(tmp);
+            }
+        }
         g4_mm(g->ao, g->att, n, &L->wo, H * hd, D);
         if (qp_tok >= 0) { snprintf(qp_nm, sizeof qp_nm, "attn_out-%d", l);
             qprobe_named(qp_nm, g->ao + (size_t)qp_tok * D, D, qp_pos); }
@@ -986,21 +1087,41 @@ static void g4_run(model_t *m, const int *tok, int n, int p0, int want_logits) {
         int F = L->n_ff;
         g4_rms_rows(g->xn, g->x, L->ffn_norm, n, D, g->eps);
         if (qp_tok >= 0) { snprintf(qp_nm, sizeof qp_nm, "ffn_norm-%d", l);
-            qprobe_named(qp_nm, g->xn + (size_t)qp_tok * D, D, qp_pos); }
+            qprobe_named(qp_nm, g->xn + (size_t)qp_tok * D, D, qp_pos);
+            snprintf(qp_nm, sizeof qp_nm, "ffn_norm_all_pico-%d", l);
+            qprobe_named(qp_nm, g->xn, n * D, qp_pos); }
         g4_mm(g->ga, g->xn, n, &L->ffn_gate, D, F);
         g4_mm(g->up, g->xn, n, &L->ffn_up, D, F);
+        if (qp_tok >= 0) {
+            snprintf(qp_nm, sizeof qp_nm, "ffn_gate_pre_pico-%d", l);
+            qprobe_named(qp_nm, g->ga + (size_t)qp_tok * F, F, qp_pos);
+            snprintf(qp_nm, sizeof qp_nm, "ffn_up_pico-%d", l);
+            qprobe_named(qp_nm, g->up + (size_t)qp_tok * F, F, qp_pos);
+        }
         {
             g4_gelu_ctx_t a = { g->ga, g->up, F, F, F };
             if (n == 1) g4_gelu_task(0, &a); else tensor_parallel_for(n, g4_gelu_task, &a);
         }
+        if (qp_tok >= 0) {
+            snprintf(qp_nm, sizeof qp_nm, "ffn_ga_pico-%d", l);
+            qprobe_named(qp_nm, g->ga + (size_t)qp_tok * F, F, qp_pos);
+        }
         g4_mm(g->ao, g->ga, n, &L->ffn_down, F, D);
         if (qp_tok >= 0) { snprintf(qp_nm, sizeof qp_nm, "ffn_out-%d", l);
-            qprobe_named(qp_nm, g->ao + (size_t)qp_tok * D, D, qp_pos); }
+            qprobe_named(qp_nm, g->ao + (size_t)qp_tok * D, D, qp_pos);
+            snprintf(qp_nm, sizeof qp_nm, "ffn_out_all_pico-%d", l);
+            qprobe_named(qp_nm, g->ao, n * D, qp_pos); }
         if (L->moe) {
             g4_rms_rows(g->ao, g->ao, L->post_norm_1, n, D, g->eps);
-            g4_moe_cpu(g, L, n);
+            if (qp_tok >= 0) { snprintf(qp_nm, sizeof qp_nm, "moe_mlp_pico-%d", l);
+                qprobe_named(qp_nm, g->ao + (size_t)qp_tok * D, D, qp_pos); }
+            g4_moe_cpu(g, L, n, l);
             g4_rms_rows(g->mo, g->mo, L->post_norm_2, n, D, g->eps);
+            if (qp_tok >= 0) { snprintf(qp_nm, sizeof qp_nm, "moe_experts_pico-%d", l);
+                qprobe_named(qp_nm, g->mo + (size_t)qp_tok * D, D, qp_pos); }
             for (size_t i = 0; i < (size_t)n * D; i++) g->ao[i] += g->mo[i];
+            if (qp_tok >= 0) { snprintf(qp_nm, sizeof qp_nm, "moe_combined_pico-%d", l);
+                qprobe_named(qp_nm, g->ao + (size_t)qp_tok * D, D, qp_pos); }
         }
         g4_rms_rows(g->ao, g->ao, L->post_ffw_norm, n, D, g->eps);
         if (qp_tok >= 0) { snprintf(qp_nm, sizeof qp_nm, "ffn_post_norm-%d", l);
