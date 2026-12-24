@@ -35,6 +35,9 @@
 #include "tensor.h"
 #include "quant.h"
 #include "model_internal.h"
+#ifdef PICOLM_VIZ
+#include "viz.h"
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -288,11 +291,26 @@ float *model_forward_hieronymus(model_t *m, int token, int pos) {
     const size_t krow = s->kv_row_size_k, vrow = s->kv_row_size_v;
 
     for (int p = 0; p < npass; p++) {
-        const layer_weights_t *lw = &w->layers[p];
-        const float *g1 = hs->attn_norm_w + (size_t)p * D;
-        const float *g2 = hs->post_attn_norm_w + (size_t)p * D;
+#ifdef PICOLM_VIZ
+        int l = viz_layer_permute(p);
+#else
+        int l = p;
+#endif
+        BENCH_LAYER_START();
+
+        const layer_weights_t *lw = &w->layers[l];
+        const float *g1 = hs->attn_norm_w + (size_t)l * D;
+        const float *g2 = hs->post_attn_norm_w + (size_t)l * D;
 
         memcpy(x_in, x, (size_t)D * sizeof(float));
+
+#ifdef PICOLM_VIZ
+        if (viz_layer_skip(l)) {
+            viz_push_row(l, pos, x, D);
+            BENCH_LAYER_END(l, 0);
+            continue;
+        }
+#endif
 
         /* ---- attention sublayer ---- */
         hiero_rmsnorm(h, x, g1, D, eps);
@@ -382,7 +400,7 @@ float *model_forward_hieronymus(model_t *m, int token, int pos) {
         /* ---- loop gate (repeat passes only) ---- */
         /* find which loop index this pass is, if any */
         for (int li = 0; li < hw->n_loop; li++) {
-            if (hw->loop_pass[li] == p) {
+            if (hw->loop_pass[li] == l) {
                 float g = hw->loop_gate[li];
                 for (int i = 0; i < D; i++) x[i] = x_in[i] + g * (x[i] - x_in[i]);
                 break;
@@ -390,13 +408,17 @@ float *model_forward_hieronymus(model_t *m, int token, int pos) {
         }
 
         /* ---- engram (after the chosen pass) ---- */
-        if (hw->eng_buckets > 0 && p == hw->eng_vlayer) {
+        if (hw->eng_buckets > 0 && l == hw->eng_vlayer) {
             hiero_eng_apply(m, x, t0, t1, t2, t3);
         }
         if (getenv("PICOLM_HIERO_DBG2")) {
             unsigned long cxx=0; for(int i=0;i<D;i++) cxx=cxx*131+(unsigned)(x[i]*1000.0f);
             fprintf(stderr, "[HPASS p=%d] x_ck=%lu x0=%.4f\n", p, cxx, x[0]);
         }
+        BENCH_LAYER_END(l, 0);
+#ifdef PICOLM_VIZ
+        viz_push_row(l, pos, x, D);
+#endif
     }
 
     /* ---- LM head: logits = emb_table @ norm(x, nf.g) ---- */
