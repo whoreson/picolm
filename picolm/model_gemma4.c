@@ -587,14 +587,28 @@ static inline void g4_rms(float *out, const float *x, const float *w, int n, flo
 }
 
 static inline float g4_gelu(float x) {
-    /* ggml's CPU gelu (ggml_vec_gelu_f32 with GGML_GELU_FP16, which vec.h
-     * defines unconditionally) is a 65536-entry fp16 lookup table:
+    /* Must mirror llama.cpp's CPU gelu, which is what the q4probe oracle computes:
+     * ggml_vec_gelu_f32 with GGML_GELU_FP16 (vec.h defines it unconditionally) is a
+     * 65536-entry fp16 lookup table (picolm_gelu_table in quant.c is the same
+     * table) applied as
      *   x <= -10 -> 0 ;  x >= 10 -> x ;  else f16(gelu_f32(f16(x)))
-     * i.e. the input is first rounded to fp16, the analytic tanh gelu is
-     * evaluated on that, and the result is rounded to fp16 again.  The
-     * analytic f32 formula this used to compute differs from it by up to
-     * ~5e-4 relative, which showed up as ffn_out-0 max 0.034 / rms 18 in
-     * qprobe and now compounds through the rest of the network. */
+     * i.e. the input is first rounded to fp16, the tanh gelu evaluated on that,
+     * and the result rounded to fp16 again.
+     *
+     * This is NOT the shared gelu() in tensor.c: that one is the f32 tanh formula
+     * since 5f0b676 (chosen so the CPU agrees with PicoLM's GPU gelu kernels, and
+     * llama.cpp's CUDA op_gelu is f32 too), but llama.cpp's CPU - the reference -
+     * uses the fp16 table.  The two differ by up to ~5e-4 relative: qprobe shows
+     * ffn_out-0 max 0.034 / rms 18 on the 12B before, 0 after.  On the 31B the
+     * same f32-vs-table difference is ~2e-4 relative of ffn_out as well, and only
+     * looks harmless because its per-layer error gain is 1.068 vs the 12B's 1.120
+     * (qprobe: rel err 3.6e-2 at l59 vs 0.49 at l47).  Do not "simplify" this to
+     * gelu() without also deciding to diverge from llama.cpp's CPU numerics.
+     *
+     * g4_gelu is not taken from the picolm_gelu_table array: that is initialised
+     * only by picolm.c's main(), not by the server.  The device g4_gelu in
+     * backend_gpu_gemma4.cu does the same fp16 round-trip, so both PicoLM paths
+     * agree with each other. */
     if (x <= -10.0f) return 0.0f;
     if (x >=  10.0f) return x;
     float xf = fp16_to_fp32(fp32_to_fp16(x));

@@ -144,8 +144,18 @@ g4k_post_ffn(float *x, const float *a, const float *b, const float *w1, const fl
 }
 
 __device__ static inline float g4_gelu(float x) {
+    /* Same arithmetic as the CPU g4_gelu() in model_gemma4.c (and as llama.cpp's
+     * CPU gelu, ggml_vec_gelu_f32 with GGML_GELU_FP16): fp16 round-trip of the
+     * input, tanh-form gelu, fp16 round-trip of the result, with the -10/10
+     * thresholds.  The two PicoLM paths must agree with each other, and the CPU
+     * path is the one the q4probe oracle compares against.  (llama.cpp's own
+     * CUDA op_gelu is the f32 tanh formula - its CPU and CUDA gelu differ too.) */
+    if (x <= -10.0f) return 0.0f;
+    if (x >=  10.0f) return x;
+    const float xf = __half2float(__float2half_rn(x));
     const float c = 0.7978845608028654f;
-    return 0.5f * x * (1.0f + tanhf(c * (x + 0.044715f * x * x * x)));
+    const float g = 0.5f * xf * (1.0f + tanhf(c * (xf + 0.044715f * xf * xf * xf)));
+    return __half2float(__float2half_rn(g));
 }
 
 /* g[t][i] = gelu(g[t][i]) * u[t][i], i < F */
