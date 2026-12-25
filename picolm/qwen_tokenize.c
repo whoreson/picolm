@@ -1217,6 +1217,7 @@ int qwen_tokenize_init(qwen_enc_t *enc, const model_t *m) {
                      : QWEN_PRETOK_DEFAULT;
     enc->ignore_merges = m->config.tok_ignore_merges;
     enc->hiero_bpe = m->config.is_hieronymus ? 1 : 0;
+    enc->char_vocab = m->config.is_daughter ? 1 : 0;
     /* granite-docling (and all families): type-3+4 tokens are whole tokens
      * in EVERY mode -- verified against llama.cpp b12300, whose /tokenize
      * endpoint maps im_start/im_end and the think/tool tags to single IDs
@@ -1394,6 +1395,23 @@ int qwen_tokenize_encode_n(qwen_enc_t *enc, const char *text, int text_len, int 
     if (n < 0) {
         fprintf(stderr, "qwen_tokenize_encode_n: negative text_len=%d; refusing to encode\n", text_len);
         return 0;
+    }
+
+    /* Daughter (EIM1) char-level vocab: one token per UTF-8 codepoint,
+     * exact vocab match, unknown codepoints -> token 1 (the reference
+     * encode(): self.id.get(ch, 1)). No pretokenizer, no merges, no BOS. */
+    if (enc->char_vocab) {
+        int q = 0;
+        while (q < n && m2 < cap) {
+            int cp;
+            int adv = utf8_next(text + q, n - q, &cp);
+            if (adv <= 0) adv = 1;
+            int id = tok_lookup(enc->vocab, enc->vocab_len, enc->tok_tab,
+                                enc->vocab_size, text + q, adv);
+            out[m2++] = (id >= 0) ? id : 1;
+            q += adv;
+        }
+        return m2;
     }
 
     while (pos < n && m2 < cap) {

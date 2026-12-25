@@ -2472,6 +2472,9 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                 fprintf(stderr, "ERROR: hieronymus: a pass is missing tensors\n");
                 return -1;
             }
+        } else if (m->config.is_daughter) {
+            /* Daughter (EIM1): per-head q/k/v/o in weights.daughter, validated
+             * in map_tensors_daughter() (the generic layer_weights_t is unused). */
         } else {
             /* Standard transformer: check attention tensors */
             if (!lw->attn_q || !lw->attn_k || !lw->attn_v || !lw->attn_output ||
@@ -4449,6 +4452,11 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
     if (m->config.is_hieronymus) {
         return model_forward_hieronymus(m, token, pos);
     }
+    /* Daughter (EIM1): char-level poetry transformer, full-window recompute
+     * (no KV cache; the sliding window lives in the daughter state). */
+    if (m->config.is_daughter) {
+        return model_forward_daughter(m, token, pos);
+    }
     /* Gemma-3n has a fundamentally different architecture */
     if (m->config.is_gemma3n) {
         return model_forward_gemma3n(m, token, pos);
@@ -5234,6 +5242,7 @@ void model_free(model_t *m) {
     ds2_free_mla();
     qwen4_state_free(m);
     hieronymus_state_free(m);
+    daughter_state_free(m);
 #ifdef PICOLM_GPU
     /* Free GPU weight tensors */
     if (m->gpu.output) { picolm_gpu_tensor_free(m->gpu.output); m->gpu.output = NULL; }
@@ -7028,7 +7037,7 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
     }
     /* Hieronymus-2.4M: per-token prefill (the loop + engram make a batched
      * prefill awkward; the model is tiny so per-token is fine). */
-    if (m->config.is_hieronymus) {
+    if (m->config.is_hieronymus || m->config.is_daughter) {
         g_is_prefill = 1;
         for (int i = 0; i < n_tokens; i++) {
             if (interrupt && *interrupt) break;

@@ -101,6 +101,12 @@ typedef struct {
     int   hiero_eng_vlayer;
     int   hiero_eng_buckets;
     int   hiero_eng_dim;
+    /* Daughter (EIM1): 640K-param char-level Chinese poetry transformer
+     * (OpenAI "Surprising agent behavior in EIM1" sampler). Safetensors,
+     * config.json carries {config:{vocab,width,period,heads,layers}, vocab[]}.
+     * See model_daughter.c. */
+    int is_daughter;
+    int daughter_period;   /* context window (128); the forward slides it */
     /* general.architecture exactly as spelled in the GGUF ("" if unknown).
      * Only used for reporting: --list-kv already shows it, and the qprobe
      * dumps must name the same arch as the llama.cpp reference or the
@@ -896,6 +902,36 @@ typedef struct {
     float  eng_gate_bias;
 } hieronymus_weights_t;
 
+/* ---- Daughter (EIM1) raw weight pointers (all F32 safetensors) ----
+ * Per-head q/k/v/o projections ([width][width] each, row-major W so that
+ * out = x @ W.T), the two ReLU MLP matrices, the three position-bias
+ * matrices (position.{0,1} for the layer heads, position.{heads} for the
+ * output pointer head), and the embedding side:
+ *   embed[t]   = (input.word   + input.meaning   @ descriptors)[:, t]
+ *   unembed[v] = (output.word  + output.meaning  @ descriptors)[:, v]
+ * Both are [vocab][width] after the transpose, precomputed at load.
+ * bias is [period][vocab]: a per-window-position logit bias. */
+#define DAUGHTER_MAX_HEADS 8
+typedef struct {
+    const void *q[DAUGHTER_MAX_HEADS], *k[DAUGHTER_MAX_HEADS];
+    const void *v[DAUGHTER_MAX_HEADS], *o[DAUGHTER_MAX_HEADS];  /* [W, W] per head */
+    const void *f1, *f2;               /* MLP first/second, [W, W] */
+    gguf_type_t type_q[DAUGHTER_MAX_HEADS], type_k[DAUGHTER_MAX_HEADS];
+    gguf_type_t type_v[DAUGHTER_MAX_HEADS], type_o[DAUGHTER_MAX_HEADS];
+    gguf_type_t type_f1, type_f2;
+} daughter_layer_t;
+
+typedef struct {
+    const void *input_word;      gguf_type_t type_input_word;      /* [W, V] */
+    const void *input_meaning;   gguf_type_t type_input_meaning;   /* [W, W] */
+    const void *output_word;     gguf_type_t type_output_word;     /* [W, V] */
+    const void *output_meaning;  gguf_type_t type_output_meaning;  /* [W, W] */
+    const void *descriptors;     gguf_type_t type_descriptors;     /* [W, V] */
+    const void *bias;            gguf_type_t type_bias;            /* [P, V] */
+    const void *pos[4];          gguf_type_t type_pos[4];          /* [P, P] x3 */
+    daughter_layer_t layer[8];   /* [0..layers-1] blocks; [layers] = pointer head */
+} daughter_weights_t;
+
 typedef struct {
     const void *hc_head_norm;  gguf_type_t type_hc_head_norm;
     const void *hc_head_down;  gguf_type_t type_hc_head_down;
@@ -961,6 +997,22 @@ typedef struct {
     int    cur_pos;        /* last position stepped (for the ring) */
 } hieronymus_state_t;
 
+/* ---- Daughter (EIM1) runtime state (allocated lazily by
+ * daughter_state_ensure in model_daughter.c) ----
+ * The model has no KV cache: the reference recomputes the whole sliding
+ * window every step (period=128, keep-last-64 when full), and so do we.
+ * The derived embed/unembed tables are the transposed
+ * (input|output).word + (input|output).meaning @ descriptors products. */
+typedef struct {
+    int    ready;
+    float *embed;          /* [vocab][W] row-major token embedding */
+    float *unembed;        /* [vocab][W] row-major output embedding */
+    float *arena;          /* scratch: 9*[T][W] + [T][T] + 2V floats */
+    /* window of token ids the next forward sees (reference _push semantics) */
+    int    win[128];       /* period cap */
+    int    win_len;
+} daughter_state_t;
+
 typedef struct {
     const void *token_embd;
     gguf_type_t type_token_embd;
@@ -990,6 +1042,8 @@ typedef struct {
     qwen4_global_weights_t q4g;
     /* Hieronymus loop + engram weights (zero when not is_hieronymus) */
     hieronymus_weights_t hiero;
+    /* Daughter (EIM1) weights (zero when not is_daughter) */
+    daughter_weights_t daughter;
     /* DeepSeek V4.1 per-layer / global extension weights (NULL when not dsv41) */
     dsv41_layer_weights_t *dsv41; /* [MAX_LAYERS] */
     /* Global: per_layer_token_embd is mmap-only, never copied (393 GB for real model) */
@@ -1205,6 +1259,8 @@ typedef struct {
 
     /* Hieronymus-2.4M runtime state (allocated lazily by hieronymus_state_ensure) */
     hieronymus_state_t hiero;
+    /* Daughter (EIM1) runtime state */
+    daughter_state_t daughter;
 
     /* GLM-5 KDA recurrent state + MLA latent cache (allocated in model_core.c) */
     glm5_state_t glm5;
@@ -1476,6 +1532,11 @@ void   qwen4_state_free(model_t *m);
 float *model_forward_hieronymus(model_t *m, int token, int pos);
 int    hieronymus_state_ensure(model_t *m);
 void   hieronymus_state_free(model_t *m);
+/* Daughter (EIM1): char-level poetry transformer, full-window recompute
+ * forward (no KV cache). See model_daughter.c. */
+float *model_forward_daughter(model_t *m, int token, int pos);
+int    daughter_state_ensure(model_t *m);
+void   daughter_state_free(model_t *m);
 /* Positional token log used by PLE hashing (rewind-safe). Call after loading a
  * KV cache that carries tokens so predecessors of the next token are known. */
 void   qwen4_set_token_log(model_t *m, const int *tokens, int n);

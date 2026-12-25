@@ -104,6 +104,65 @@ static int load_config_hieronymus(const char *model_dir, cJSON *cfg_json,
     return 1;
 }
 
+/* Daughter (EIM1): detect the config.json shape {"config": {...}, "vocab": [...]},
+ * parse the nested config object and the char vocab. Returns 1 if this is a
+ * Daughter model (and cfg is populated), 0 otherwise. */
+static int load_config_daughter(const char *model_dir, cJSON *root,
+                                model_config_t *cfg) {
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/config.json", model_dir);
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long fsize = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsize < 0) { fclose(f); return 0; }
+    size_t size = (size_t)fsize;
+    char *js = (char *)malloc(size + 1);
+    if (!js) { fclose(f); return 0; }
+    if (fread(js, 1, size, f) != size) { free(js); fclose(f); return 0; }
+    js[size] = '\0';
+    fclose(f);
+    /* Detection: the top-level "config" object carries "period" (no other
+     * safetensors model uses that key). */
+    if (!strstr(js, "\"period\"")) { free(js); return 0; }
+    free(js);
+
+    cJSON *c = cJSON_GetObjectItem(root, "config");
+    if (!c || !cJSON_IsObject(c)) return 0;
+    int vocab  = json_get_int(cJSON_GetObjectItem(c, "vocab"), 0);
+    int width  = json_get_int(cJSON_GetObjectItem(c, "width"), 0);
+    int period = json_get_int(cJSON_GetObjectItem(c, "period"), 0);
+    int heads  = json_get_int(cJSON_GetObjectItem(c, "heads"), 0);
+    int layers = json_get_int(cJSON_GetObjectItem(c, "layers"), 0);
+    if (vocab <= 0 || width <= 0 || period <= 0 || heads <= 0 || layers <= 0)
+        return 0;
+
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->is_daughter = 1;
+    cfg->n_embd      = width;
+    cfg->n_ffn       = width;          /* ReLU MLP: [width, width] */
+    cfg->n_heads     = heads;
+    cfg->n_kv_heads  = heads;
+    cfg->head_dim    = width / heads;  /* unused by the forward (per-head
+                                          projections are full-width) */
+    cfg->vocab_size  = vocab;
+    cfg->n_layers    = layers;
+    cfg->daughter_period = period;
+    cfg->rms_norm_eps    = 1e-6f;      /* gainless rms_norm(x) eps */
+    cfg->rope_freq_base  = 10000.0f;   /* unused (no RoPE) */
+    cfg->rope_type       = 0;
+    cfg->rope_scaling_type = 1;
+    cfg->rope_freq_scale   = 1.0f;
+    cfg->rope_attn_factor  = 1.0f;
+    cfg->rope_beta_fast    = 32.0f;
+    cfg->rope_beta_slow    = 1.0f;
+    cfg->rope_ext_factor   = -1.0f;
+    cfg->rope_yarn_attn_factor = 1.0f;
+    for (int i = 0; i < cfg->n_layers; i++) cfg->layer_type[i] = 0;
+    return 1;
+}
+
 static int load_config_safetensors(const char *model_dir, model_config_t *cfg) {
     char path[4096];
     snprintf(path, sizeof(path), "%s/config.json", model_dir);
@@ -130,6 +189,11 @@ static int load_config_safetensors(const char *model_dir, model_config_t *cfg) {
 
     /* Hieronymus-2.4M uses a custom config schema; handle it and bail out. */
     if (load_config_hieronymus(model_dir, cfg_json, cfg)) {
+        cJSON_Delete(root);
+        return 0;
+    }
+    /* Daughter (EIM1): nested {"config": {...}, "vocab": [...]} schema. */
+    if (load_config_daughter(model_dir, root, cfg)) {
         cJSON_Delete(root);
         return 0;
     }
@@ -815,6 +879,153 @@ static int load_tokenizer_hieronymus(const char *model_dir, model_t *m) {
     return 0;
 }
 
+/* Map the Daughter (EIM1) tensors. All F32, all mmap'd in place (no copies):
+ * the forward keeps raw pointers and transposes the embedding tables into
+ * daughter_state at first use. The pointer head (position.{heads}) is stored
+ * at layer[n_layers] -- daughter_weights_t.layer has 8 slots, layers+1 <= 8
+ * is validated here. */
+static int map_tensors_daughter(st_state_t *st, model_t *m) {
+    model_config_t *cfg = &m->config;
+    model_weights_t *w = &m->weights;
+    daughter_weights_t *dw = &w->daughter;
+    char name[512];
+    int type;
+
+    if (cfg->n_layers + 1 > 8) {
+        fprintf(stderr, "ERROR: daughter: %d layers + pointer head exceeds capacity\n",
+                cfg->n_layers);
+        return -1;
+    }
+
+    dw->input_word     = find_tensor(st, "input.word", &type);
+    dw->type_input_word = type;
+    dw->input_meaning  = find_tensor(st, "input.meaning", &type);
+    dw->type_input_meaning = type;
+    dw->output_word    = find_tensor(st, "output.word", &type);
+    dw->type_output_word = type;
+    dw->output_meaning = find_tensor(st, "output.meaning", &type);
+    dw->type_output_meaning = type;
+    dw->descriptors    = find_tensor(st, "descriptors", &type);
+    dw->type_descriptors = type;
+    dw->bias           = find_tensor(st, "bias", &type);
+    dw->type_bias      = type;
+
+    if (!dw->input_word || !dw->input_meaning || !dw->output_word ||
+        !dw->output_meaning || !dw->descriptors || !dw->bias) {
+        fprintf(stderr, "ERROR: daughter: missing embedding/output tensors\n");
+        return -1;
+    }
+
+    for (int l = 0; l <= cfg->n_layers; l++) {
+        daughter_layer_t *dl = &dw->layer[l];
+        if (l < cfg->n_layers) {
+            snprintf(name, sizeof(name), "layers.%d.first", l);
+            dl->f1 = find_tensor(st, name, &type); dl->type_f1 = type;
+            snprintf(name, sizeof(name), "layers.%d.second", l);
+            dl->f2 = find_tensor(st, name, &type); dl->type_f2 = type;
+        } else {
+            dl->f1 = NULL; dl->type_f1 = GGUF_TYPE_F32;
+            dl->f2 = NULL; dl->type_f2 = GGUF_TYPE_F32;
+        }
+        for (int h = 0; h < cfg->n_heads; h++) {
+            snprintf(name, sizeof(name), "layers.%d.heads.%d.q", l, h);
+            dl->q[h] = find_tensor(st, name, &type); dl->type_q[h] = type;
+            snprintf(name, sizeof(name), "layers.%d.heads.%d.k", l, h);
+            dl->k[h] = find_tensor(st, name, &type); dl->type_k[h] = type;
+            snprintf(name, sizeof(name), "layers.%d.heads.%d.v", l, h);
+            dl->v[h] = find_tensor(st, name, &type); dl->type_v[h] = type;
+            snprintf(name, sizeof(name), "layers.%d.heads.%d.o", l, h);
+            dl->o[h] = find_tensor(st, name, &type); dl->type_o[h] = type;
+        }
+        if (l < cfg->n_layers &&
+            (!dl->q[0] || !dl->k[0] || !dl->v[0] || !dl->o[0] ||
+             !dl->q[1] || !dl->k[1] || !dl->v[1] || !dl->o[1] || !dl->f1 || !dl->f2)) {
+            fprintf(stderr, "ERROR: daughter: layer %d is missing tensors\n", l);
+            return -1;
+        }
+    }
+    /* pointer head: top-level "pointer.q"/"pointer.k" (the reference never
+ * projects v/o for it), stored at layer[n_layers] slot 0. */
+    {
+        daughter_layer_t *pl = &dw->layer[cfg->n_layers];
+        pl->q[0] = find_tensor(st, "pointer.q", &type); pl->type_q[0] = type;
+        pl->k[0] = find_tensor(st, "pointer.k", &type); pl->type_k[0] = type;
+        if (!pl->q[0] || !pl->k[0]) {
+            fprintf(stderr, "ERROR: daughter: pointer head tensors missing\n");
+            return -1;
+        }
+    }
+    for (int i = 0; i < cfg->n_heads + 1; i++) {
+        snprintf(name, sizeof(name), "position.%d", i);
+        dw->pos[i] = find_tensor(st, name, &type);
+        dw->type_pos[i] = type;
+        if (!dw->pos[i]) {
+            fprintf(stderr, "ERROR: daughter: position.%d missing\n", i);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Build the char-level tokenizer from the "vocab" array in config.json:
+ * tok_tokens_data holds [u64 len][bytes] per entry (the format the qwen
+ * tokenizer parses), one entry per vocab character. Encoding is a plain
+ * per-codepoint vocab lookup (qwen_tokenize char_vocab mode); there are no
+ * merges, no BOS/EOS, and token 1 is the unknown-character slot. */
+static int load_tokenizer_daughter(const char *model_dir, model_t *m) {
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/config.json", model_dir);
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "ERROR: daughter: no config.json\n"); return -1; }
+    fseek(f, 0, SEEK_END);
+    long fsize = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsize < 0) { fclose(f); return -1; }
+    size_t size = (size_t)fsize;
+    char *js = (char *)malloc(size + 1);
+    if (!js) { fclose(f); return -1; }
+    if (fread(js, 1, size, f) != size) { free(js); fclose(f); return -1; }
+    js[size] = '\0';
+    fclose(f);
+
+    cJSON *root = cJSON_Parse(js);
+    free(js);
+    if (!root) { fprintf(stderr, "ERROR: daughter: bad config.json\n"); return -1; }
+    cJSON *vocab = cJSON_GetObjectItem(root, "vocab");
+    int V = (vocab && cJSON_IsArray(vocab)) ? cJSON_GetArraySize(vocab) : 0;
+    if (V <= 0) { cJSON_Delete(root); return -1; }
+
+    size_t total = 0;
+    for (int i = 0; i < V; i++) {
+        cJSON *it = cJSON_GetArrayItem(vocab, i);
+        const char *s = (it && cJSON_IsString(it)) ? it->valuestring : "";
+        total += 8 + strlen(s);
+    }
+    char *tok = (char *)malloc(total + 1);
+    if (!tok) { cJSON_Delete(root); return -1; }
+    char *wp = tok;
+    for (int i = 0; i < V; i++) {
+        cJSON *it = cJSON_GetArrayItem(vocab, i);
+        const char *s = (it && cJSON_IsString(it)) ? it->valuestring : "";
+        size_t len = strlen(s);
+        uint64_t l64 = (uint64_t)len;
+        memcpy(wp, &l64, 8); wp += 8;
+        memcpy(wp, s, len);  wp += len;
+    }
+    *wp = '\0';
+    cJSON_Delete(root);
+
+    m->tok_tokens_data = tok;
+    m->tok_n_tokens = (uint64_t)V;
+    m->tok_bos_id = 0;   /* "~" (poem start); tok_add_bos stays 0 */
+    m->tok_eos_id = (uint32_t)-1;  /* no EOS: the reference sampler only stops
+                                    * at the token budget, and bans the
+                                    * unknown-char slot (id 1) in the forward */
+    m->tok_space_marker = 0;
+    m->tok_unknown_model = 0;
+    return 0;
+}
+
 int model_load_safetensors(model_t *m, const char *model_dir, int max_seq_len, kv_cache_type_t kv_type_k, kv_cache_type_t kv_type_v,
                            int k_cache_hadamard, int v_cache_hadamard, int n_threads) {
     memset(m, 0, sizeof(*m));
@@ -835,6 +1046,15 @@ int model_load_safetensors(model_t *m, const char *model_dir, int max_seq_len, k
 
     if (load_config_safetensors(model_dir, &m->config) != 0) return -1;
     m->config.max_seq_len = max_seq_len > 0 ? max_seq_len : 4096;
+    if (m->config.is_daughter) {
+        /* Daughter: the forward slides a period-sized window internally and
+         * ignores pos, so never let a small -c clamp generation (the
+         * model_forward_range pos>=max_seq_len guard would kill it). The
+         * KV-cache cost is nil (2 layers x 128-dim), so keep the requested
+         * size but never below the period. */
+        if (m->config.max_seq_len < m->config.daughter_period)
+            m->config.max_seq_len = m->config.daughter_period;
+    }
     if (m->config.rope_ctx_orig == 0) m->config.rope_ctx_orig = (uint32_t)m->config.max_seq_len;
 
     /* CLI rope-scaling overrides apply here too, same as the GGUF path. */
@@ -857,6 +1077,27 @@ int model_load_safetensors(model_t *m, const char *model_dir, int max_seq_len, k
         if (allocate_run_state(m, kv_type_k, kv_type_v, k_cache_hadamard,
                                v_cache_hadamard, n_threads) != 0) return -1;
         if (load_tokenizer_hieronymus(model_dir, m) != 0) return -1;
+        m->mmap_addr = malloc(sizeof(st_state_t));
+        if (!m->mmap_addr) return -1;
+        memcpy(m->mmap_addr, &st, sizeof(st_state_t));
+        return 0;
+    }
+
+    if (m->config.is_daughter) {
+        if (map_tensors_daughter(&st, m) != 0) return -1;
+        m->from_safetensors = 1;
+        /* output_norm is dereferenced unconditionally by
+         * allocate_run_state (dequantize + the safetensors +1.0f norm
+         * bias); daughter has no final norm gain, so point it at the
+         * descriptors tensor (any F32 tensor of >= n_embd floats does --
+         * the state copy is discarded by the daughter forward). */
+        if (!m->weights.output_norm) {
+            m->weights.output_norm = m->weights.daughter.descriptors;
+            m->weights.type_output_norm = m->weights.daughter.type_descriptors;
+        }
+        if (allocate_run_state(m, kv_type_k, kv_type_v, k_cache_hadamard,
+                               v_cache_hadamard, n_threads) != 0) return -1;
+        if (load_tokenizer_daughter(model_dir, m) != 0) return -1;
         m->mmap_addr = malloc(sizeof(st_state_t));
         if (!m->mmap_addr) return -1;
         memcpy(m->mmap_addr, &st, sizeof(st_state_t));

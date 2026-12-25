@@ -366,6 +366,17 @@ static char *apply_chat_template(const char *model_path, const model_t *model, c
         }
         prefix = "";
         suffix = "\n";
+    } else if (model && model->config.is_daughter) {
+        /* Daughter (EIM1) is a char-level poetry continuation model: the
+         * prompt IS the seed text (the reference sampler's default is "~",
+         * a poem start). No wrapper, no transform -- -pf passes through. */
+        char *result = malloc(strlen(raw_prompt) + 1);
+        if (result) {
+            memcpy(result, raw_prompt, strlen(raw_prompt) + 1);
+            return result;
+        }
+        prefix = "";
+        suffix = "";
     } else if (model && model->config.is_ergo) {
         prefix = tmpl_ergo_prefix;
         suffix = tmpl_ergo_suffix;
@@ -2686,7 +2697,8 @@ int main(int argc, char **argv) {
            the text as-is; no add_bos_token key in the GGUF) */
         if (model.tok_add_bos && tokenizer.bos_id != 11 && !model.config.is_gpt2
             && !model.config.is_granite && !model.config.is_deepseek2
-            && !model.config.is_ergo && !model.config.is_hieronymus) {
+            && !model.config.is_ergo && !model.config.is_hieronymus
+            && !model.config.is_daughter) {
             int qlen = prompt_len >= 0 ? prompt_len : (int)strlen(prompt);
             n_prompt = qwen_tokenize_encode_n(&qwen_enc, prompt, qlen, prompt_tokens + 1, max_prompt_tokens - 1);
             prompt_tokens[0] = (int)tokenizer.bos_id;
