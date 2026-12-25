@@ -1,12 +1,8 @@
-<p align="center">
-  <img src="https://img.shields.io/badge/Language-C11-blue?style=flat-square" alt="C11">
-  <img src="https://img.shields.io/badge/Binary_Size-~80KB-brightgreen?style=flat-square" alt="Binary Size">
-  <img src="https://img.shields.io/badge/Runtime_RAM-45MB-orange?style=flat-square" alt="RAM">
-  <img src="https://img.shields.io/badge/Dependencies-Zero-success?style=flat-square" alt="Zero Dependencies">
-  <img src="https://img.shields.io/badge/License-MIT-yellow?style=flat-square" alt="MIT License">
-  <img src="https://img.shields.io/badge/HTTP_Server-OpenAI_API-red?style=flat-square" alt="HTTP Server">
-  <img src="https://img.shields.io/badge/Models-Qwen3%2CSmolLM%2CLlama-blue?style=flat-square" alt="Models">
-</p>
+<p><b>DISCLAIMER:</b> this repository contains small amounts of
+(contributed) Opus code, which is a <a
+href="https://github.com/ghostmissing/picolm/commit/1124ab22a161a451f478634a05d8375374ded741">malicious and
+adversary</a> model. All Claude commits are read+verified by both me and
+various parts of China.</p>
 
 <h1 align="center">PicoLM - But It's Actually Useful</h1>
 
