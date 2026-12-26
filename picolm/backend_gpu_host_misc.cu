@@ -905,8 +905,8 @@ attn_decode_dispatch(float *xb_dev, const float *q_dev,
                                device, n_swa, kv_pos_stride_bytes, kv_head_stride_bytes, kv_pos_stride_v_bytes,
                                kv_head_stride_v_bytes, kv_type, kv_type_v);
 
-    int total_kv = pos + 1;
-    if (n_swa > 0 && n_swa < total_kv) total_kv = n_swa; /* SWA shrinks the split-K work estimate */
+    const int t_start = (n_swa > 0 && pos + 1 > n_swa) ? (pos + 1 - n_swa) : 0;
+    const int total_kv = (pos + 1) - t_start;
     /* Split so each block scans ~ATTN_DECODE_TARGET_CHUNK keys. Using
      * ATTN_DECODE_MIN_CHUNK (16) here would ask for 615 splits at 9848 keys,
      * which is pointless: the merge cost and the partial buffer both grow
@@ -937,7 +937,8 @@ attn_decode_dispatch(float *xb_dev, const float *q_dev,
          * 32.5 us, 6k keys 64.1 -> 52.3 us per layer, against 30). Not
          * re-derived on anything else: whoever enables this kernel on a wider
          * device (it is F16-KV only) should re-measure. */
-        n_splits = (384 + n_kv_heads - 1) / n_kv_heads;
+        int eff_kv = n_kv_heads * (kv_mul > 12 ? 2 : 1);
+        n_splits = (384 + eff_kv - 1) / eff_kv;
         if (n_splits > (total_kv + 15) / 16) n_splits = (total_kv + 15) / 16;
         if (n_splits < 1) n_splits = 1;
     }
@@ -962,12 +963,11 @@ attn_decode_dispatch(float *xb_dev, const float *q_dev,
         return 1;
     }
 
-    /* Split-K still splits over the FULL [0,pos] range below (chunk_size
-     * is computed from pos+1, not the shrunk total_kv, so split
-     * boundaries stay simple); each split kernel clamps its own [t0,t1)
-     * to the SWA window internally (see picolm_gpu_attention_decode_split_kernel). */
+    /* Split-K splits over the active window [t_start, pos+1) so SWA layers
+     * distribute their n_swa keys evenly across all splits at deep context
+     * instead of leaving most blocks clamped empty. */
     if (n_splits < 2 && !(kv_type == kv_type_v)) n_splits = 2;   /* mixed K/V never takes the single-pass kernel */
-    int chunk_size = (pos + 1 + n_splits - 1) / n_splits;
+    int chunk_size = (total_kv + n_splits - 1) / n_splits;
     size_t need = (size_t)n_heads * n_splits * (head_dim + 2) * sizeof(float);
     if (!reserve(&ctx->attn_partial, &ctx->attn_partial_cap, need)) return 0;
     float *partial_max = ctx->attn_partial;
@@ -989,14 +989,14 @@ attn_decode_dispatch(float *xb_dev, const float *q_dev,
             q_dev, g_kv_k_dev[device], g_kv_v_dev[device],
             layer_ordinal, pos, n_heads, n_kv_heads, head_dim, max_seq_len,
             kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_splits, chunk_size, n_swa, kv_type,
-            0, pos + 1, n_splits, 0, kv_pos_stride_v_bytes, kv_type_v);
+            t_start, pos + 1, n_splits, 0, kv_pos_stride_v_bytes, kv_type_v);
     } else
     picolm_gpu_attention_decode_split_kernel<<<grid_split, 256, (unsigned)shared_bytes, ctx->stream>>>(
         partial_max, partial_sum, partial_acc,
         q_dev, g_kv_k_dev[device], g_kv_v_dev[device],
         layer_ordinal, pos, n_heads, n_kv_heads, head_dim, max_seq_len,
         kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_splits, chunk_size, n_swa, kv_type,
-        0, pos + 1, n_splits, 0, kv_pos_stride_v_bytes, kv_type_v);
+        t_start, pos + 1, n_splits, 0, kv_pos_stride_v_bytes, kv_type_v);
     picolm_gpu_prof_end(_ps_split);
     if (!gpu_ok(gpuGetLastError(), "attn decode split kernel")) return 0;
 

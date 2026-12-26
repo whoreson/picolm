@@ -159,6 +159,8 @@ int main(void) {
     for (int kvt = 0; kvt < 3; kvt++) f |= run(700, 12, 4, 64, 0, 20, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(900, 24, 4, 128, 0, 30, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(400, 8, 8, 128, 0, 24, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(5999, 32, 2, 128, 0, 40, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(5999, 32, 2, 128, 2048, 32, kvt);
     /* spans in separate allocations via shifted bases, incl. mixed K/V formats (q8_0 K + q4_0 V is the production shape) */
     for (int warp = 0; warp < 2; warp++) {
         f |= run_span(2900, 32, 8, 128, 0, 0, warp);
@@ -166,6 +168,7 @@ int main(void) {
         f |= run_span(2900, 32, 8, 128, 2, 0, warp);
         f |= run_span(3500, 16, 4, 256, 1, 2, warp);
         f |= run_span(1500, 12, 4, 64, 0, 1, warp);
+        f |= run_span(2900, 32, 2, 128, 1, 1, warp);
     }
     printf(f ? "FAILED\n" : "all ok\n");
     return f;
