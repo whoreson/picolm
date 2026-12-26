@@ -106,6 +106,10 @@ typedef struct {
      * config.json carries {config:{vocab,width,period,heads,layers}, vocab[]}.
      * See model_daughter.c. */
     int is_daughter;
+    /* Falcon-H1: hybrid attn + Mamba2 (every layer).
+     * 24/36/66/32/44/72 layer family. Every layer has both attention
+     * and SSM (Mamba2), so is_attn_layer==1 on all layers. */
+    int is_falcon_h1;
     int daughter_period;   /* context window (128); the forward slides it */
     /* general.architecture exactly as spelled in the GGUF ("" if unknown).
      * Only used for reporting: --list-kv already shows it, and the qprobe
@@ -513,8 +517,12 @@ typedef struct {
     gguf_type_t type_ssm_beta;
     const void *ssm_conv1d;     /* SSM: [d_conv, conv_dim] F32 */
     const void *ssm_dt;         /* SSM: [dt_rank] F32 bias */
-    const void *ssm_norm;       /* SSM: [head_v_dim] F32 */
+    const void *ssm_norm;       /* SSM: [d_inner] F32 (optional, absent in some GGUFs) */
     const void *ssm_out;        /* SSM: [value_dim, n_embd] */
+    const void *ssm_in;         /* SSM: [n_embd, proj_size] (Falcon-H1 Mamba2 input proj) */
+    const void *ssm_d;          /* SSM: [dt_rank] F32 (Falcon-H1 Mamba2 D skip) */
+    const void *ssm_conv1d_b;   /* SSM: [conv_dim] F32 bias (Falcon-H1, optional) */
+    gguf_type_t type_ssm_in;
     /* Layer type */
     int is_attn_layer;          /* 1=full attention, 0=SSM */
     /* Per-tensor quantization types */
@@ -1129,9 +1137,10 @@ typedef struct {
     int ssm_no_input_norm;             /* Qwen4: input already normalised by the HC mixer; skip attn_norm */
     int ssm_gate_sigmoid;              /* Qwen4: gated-norm uses sigmoid(z) instead of silu(z) */
     int ssm_skip_residual;             /* Qwen4: caller handles residual (HC combine); skip steps 10-11 */
-    float *ssm_norm_w[MAX_LAYERS];     /* [head_v_dim] F32 */
+    float *ssm_norm_w[MAX_LAYERS];     /* [head_v_dim] F32 (Qwen) / [d_inner] F32 (Falcon-H1) */
     float *ssm_dt_w[MAX_LAYERS];       /* [dt_rank] F32 */
     float *ssm_a_w[MAX_LAYERS];        /* [dt_rank] F32 */
+    float *ssm_d_w[MAX_LAYERS];        /* [dt_rank] F32 (Mamba2 D skip, Falcon-H1) */
     float *ssm_conv1d_w[MAX_LAYERS];   /* [d_conv * conv_dim] F32 */
 
     /* Gemma-3n runtime state */
@@ -1537,6 +1546,11 @@ void   hieronymus_state_free(model_t *m);
 float *model_forward_daughter(model_t *m, int token, int pos);
 int    daughter_state_ensure(model_t *m);
 void   daughter_state_free(model_t *m);
+/* Falcon-H1: hybrid attn + Mamba2 (every layer) */
+float *model_forward_falconh1(model_t *m, int token, int pos);
+float *model_forward_prefill_falconh1(model_t *m, const int *tokens,
+                                      int n_tokens, int start_pos,
+                                      volatile int *interrupt);
 /* Positional token log used by PLE hashing (rewind-safe). Call after loading a
  * KV cache that carries tokens so predecessors of the next token are known. */
 void   qwen4_set_token_log(model_t *m, const int *tokens, int n);

@@ -288,7 +288,8 @@ int kvcache_save_ex(const model_t *m, const char *path, int n_pos, const int *to
 
         /* First pass: save all conv_states */
         for (int l = 0; l < c->n_layers; l++) {
-            if (m->weights.layers[l].is_attn_layer) continue;
+            int is_ssm_l = c->is_falcon_h1 || !m->weights.layers[l].is_attn_layer;
+            if (!is_ssm_l) continue;
             if (!s->ssm_conv_state[l]) continue;
             size_t sz = (size_t)(c->ssm_d_conv - 1) * conv_dim * sizeof(float);
             /* Stream in buf_size chunks */
@@ -304,7 +305,8 @@ int kvcache_save_ex(const model_t *m, const char *path, int n_pos, const int *to
         }
         /* Second pass: save all ssm_states */
         for (int l = 0; l < c->n_layers; l++) {
-            if (m->weights.layers[l].is_attn_layer) continue;
+            int is_ssm_l = c->is_falcon_h1 || !m->weights.layers[l].is_attn_layer;
+            if (!is_ssm_l) continue;
             if (!s->ssm_state[l]) continue;
             size_t sz = (size_t)c->ssm_d_state * c->ssm_d_inner * sizeof(float);
             const uint8_t *src = (const uint8_t *)s->ssm_state[l];
@@ -642,7 +644,8 @@ int kvcache_load(model_t *m, const char *path, int **tokens_out) {
 
         /* First pass: restore all conv_states */
         for (int l = 0; l < c->n_layers && bytes_left > 0; l++) {
-            if (m->weights.layers[l].is_attn_layer) continue;
+            int is_ssm_l = c->is_falcon_h1 || !m->weights.layers[l].is_attn_layer;
+            if (!is_ssm_l) continue;
             if (!s->ssm_conv_state[l]) continue;
             size_t sz = (size_t)(c->ssm_d_conv - 1) * conv_dim * sizeof(float);
             if (sz > bytes_left) { free(*tokens_out); *tokens_out = NULL; _kv_close(fd); return 0; }
@@ -661,7 +664,8 @@ int kvcache_load(model_t *m, const char *path, int **tokens_out) {
         }
         /* Second pass: restore all ssm_states */
         for (int l = 0; l < c->n_layers && bytes_left > 0; l++) {
-            if (m->weights.layers[l].is_attn_layer) continue;
+            int is_ssm_l = c->is_falcon_h1 || !m->weights.layers[l].is_attn_layer;
+            if (!is_ssm_l) continue;
             if (!s->ssm_state[l]) continue;
             size_t sz = (size_t)c->ssm_d_state * c->ssm_d_inner * sizeof(float);
             if (sz > bytes_left) { free(*tokens_out); *tokens_out = NULL; _kv_close(fd); return 0; }

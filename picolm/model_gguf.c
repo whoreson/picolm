@@ -1642,6 +1642,16 @@ int parse_gguf(model_t *m, int max_seq_len) {
                     cfg->is_hieronymus = 1;
                     cfg->rope_type = 0;    /* llama pairwise */
                 }
+                /* Falcon-H1: hybrid attn + Mamba2 (every layer).
+                 * RoPE: llama.cpp maps LLM_ARCH_FALCON_H1 to LLAMA_ROPE_TYPE_NEOX
+                 * ("pairs of head values are offset by n_rot/2"), i.e. the
+                 * half-split style where q[i] pairs with q[i+half] -- PicoLM
+                 * rope_type 1.  NOT the pairwise/consecutive (rope_type 0). */
+                if (arch.len == 9 && memcmp(arch.str, "falcon-h1", 9) == 0) {
+                    cfg->is_falcon_h1 = 1;
+                    cfg->has_ssm = 1;
+                    cfg->rope_type = 1;
+                }
             } else {
                 skip_meta_value(&r, vtype, &dummy);
             }
@@ -1651,7 +1661,8 @@ int parse_gguf(model_t *m, int max_seq_len) {
         if (str_eq(key, "glm5next.embedding_length") || str_eq(key, "deepseek2.embedding_length") || str_eq(key, "llama.embedding_length") || str_eq(key, "general.embedding_length")
             || str_eq(key, "qwen2.embedding_length") || str_eq(key, "qwen3.embedding_length") || str_eq(key, "qwen35.embedding_length") || str_eq(key, "qwen35moe.embedding_length")
             || str_eq(key, "gemma3n.embedding_length") || str_eq(key, "gpt2.embedding_length") || str_eq(key, "stablelm.embedding_length")
-            || str_eq(key, "gptneox.embedding_length") || str_eq(key, "spark2_5.embedding_length") || str_eq(key, "mistral3.embedding_length") || str_eq(key, "granite.embedding_length") || str_eq(key, "ergo.embedding_length")) {
+            || str_eq(key, "gptneox.embedding_length") || str_eq(key, "spark2_5.embedding_length") || str_eq(key, "mistral3.embedding_length") || str_eq(key, "granite.embedding_length") || str_eq(key, "ergo.embedding_length")
+            || str_eq(key, "falcon-h1.embedding_length")) {
             int dummy; cfg->n_embd = (int)skip_meta_value(&r, vtype, &dummy);
             /* RoPE convention per family.
              *
@@ -1719,18 +1730,21 @@ int parse_gguf(model_t *m, int max_seq_len) {
         } else if (str_eq(key, "glm5next.feed_forward_length") || str_eq(key, "deepseek2.feed_forward_length") || str_eq(key, "llama.feed_forward_length") || str_eq(key, "general.feed_forward_length")
             || str_eq(key, "qwen2.feed_forward_length") || str_eq(key, "qwen3.feed_forward_length") || str_eq(key, "qwen35.feed_forward_length")
             || str_eq(key, "gemma3n.feed_forward_length") || str_eq(key, "gpt2.feed_forward_length") || str_eq(key, "stablelm.feed_forward_length")
-            || str_eq(key, "gptneox.feed_forward_length") || str_eq(key, "spark2_5.feed_forward_length") || str_eq(key, "mistral3.feed_forward_length") || str_eq(key, "granite.feed_forward_length") || str_eq(key, "ergo.feed_forward_length")) {
+            || str_eq(key, "gptneox.feed_forward_length") || str_eq(key, "spark2_5.feed_forward_length") || str_eq(key, "mistral3.feed_forward_length") || str_eq(key, "granite.feed_forward_length") || str_eq(key, "ergo.feed_forward_length")
+            || str_eq(key, "falcon-h1.feed_forward_length")) {
             cfg->n_ffn = (int)read_ffn_length(&r, vtype);
         } else if (str_eq(key, "glm5next.attention.head_count") || str_eq(key, "deepseek2.attention.head_count") || str_eq(key, "llama.attention.head_count")
             || str_eq(key, "qwen2.attention.head_count") || str_eq(key, "qwen3.attention.head_count") || str_eq(key, "qwen35.attention.head_count") || str_eq(key, "qwen35moe.attention.head_count")
             || str_eq(key, "gemma3n.attention.head_count") || str_eq(key, "gpt2.attention.head_count") || str_eq(key, "stablelm.attention.head_count")
-            || str_eq(key, "gptneox.attention.head_count") || str_eq(key, "spark2_5.attention.head_count") || str_eq(key, "mistral3.attention.head_count") || str_eq(key, "granite.attention.head_count") || str_eq(key, "ergo.attention.head_count")) {
+            || str_eq(key, "gptneox.attention.head_count") || str_eq(key, "spark2_5.attention.head_count") || str_eq(key, "mistral3.attention.head_count") || str_eq(key, "granite.attention.head_count") || str_eq(key, "ergo.attention.head_count")
+            || str_eq(key, "falcon-h1.attention.head_count")) {
             int dummy; cfg->n_heads = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "llama.attention.head_count_kv")
             || str_eq(key, "deepseek2.attention.head_count_kv")
             || str_eq(key, "qwen2.attention.head_count_kv") || str_eq(key, "qwen3.attention.head_count_kv") || str_eq(key, "qwen35.attention.head_count_kv") || str_eq(key, "qwen35moe.attention.head_count_kv")
             || str_eq(key, "gemma3n.attention.head_count_kv") || str_eq(key, "gpt2.attention.head_count_kv") || str_eq(key, "stablelm.attention.head_count_kv")
-            || str_eq(key, "gptneox.attention.head_count_kv") || str_eq(key, "spark2_5.attention.head_count_kv") || str_eq(key, "mistral3.attention.head_count_kv") || str_eq(key, "granite.attention.head_count_kv") || str_eq(key, "ergo.attention.head_count_kv")) {
+            || str_eq(key, "gptneox.attention.head_count_kv") || str_eq(key, "spark2_5.attention.head_count_kv") || str_eq(key, "mistral3.attention.head_count_kv") || str_eq(key, "granite.attention.head_count_kv") || str_eq(key, "ergo.attention.head_count_kv")
+            || str_eq(key, "falcon-h1.attention.head_count_kv")) {
             int dummy; cfg->n_kv_heads = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "attention.key_length")
             || str_eq(key, "llama.attention.key_length")
@@ -1739,7 +1753,8 @@ int parse_gguf(model_t *m, int max_seq_len) {
             || str_eq(key, "qwen3.attention.key_length") || str_eq(key, "qwen35.attention.key_length")
             || str_eq(key, "qwen35moe.attention.key_length")
             || str_eq(key, "gemma3n.attention.key_length")
-            || str_eq(key, "spark2_5.attention.key_length") || str_eq(key, "mistral3.attention.key_length") || str_eq(key, "granite.attention.key_length") || str_eq(key, "ergo.attention.key_length")) {
+            || str_eq(key, "spark2_5.attention.key_length") || str_eq(key, "mistral3.attention.key_length") || str_eq(key, "granite.attention.key_length") || str_eq(key, "ergo.attention.key_length")
+            || str_eq(key, "falcon-h1.attention.key_length")) {
             /* Explicit head_dim (Qwen3/3.5/Gemma-3n/Mistral-Nemo may differ from n_embd/n_heads).
              * GLM-5: attention.key_length is the KDA qkv output dim (d_inner), NOT
              * head_dim. head_dim for MLA comes from attention.key_length_mla. We
@@ -1753,18 +1768,21 @@ int parse_gguf(model_t *m, int max_seq_len) {
         } else if (str_eq(key, "glm5next.block_count") || str_eq(key, "deepseek2.block_count") || str_eq(key, "llama.block_count")
             || str_eq(key, "qwen2.block_count") || str_eq(key, "qwen3.block_count") || str_eq(key, "qwen35.block_count") || str_eq(key, "qwen35moe.block_count")
             || str_eq(key, "gemma3n.block_count") || str_eq(key, "gpt2.block_count") || str_eq(key, "stablelm.block_count")
-            || str_eq(key, "gptneox.block_count") || str_eq(key, "spark2_5.block_count") || str_eq(key, "mistral3.block_count") || str_eq(key, "granite.block_count") || str_eq(key, "ergo.block_count")) {
+            || str_eq(key, "gptneox.block_count") || str_eq(key, "spark2_5.block_count") || str_eq(key, "mistral3.block_count") || str_eq(key, "granite.block_count") || str_eq(key, "ergo.block_count")
+            || str_eq(key, "falcon-h1.block_count")) {
             int dummy; cfg->n_layers = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "glm5next.context_length") || str_eq(key, "deepseek2.context_length") || str_eq(key, "llama.context_length")
             || str_eq(key, "qwen2.context_length") || str_eq(key, "qwen3.context_length") || str_eq(key, "qwen35.context_length") || str_eq(key, "qwen35moe.context_length")
             || str_eq(key, "gemma3n.context_length") || str_eq(key, "gpt2.context_length") || str_eq(key, "stablelm.context_length")
-            || str_eq(key, "gptneox.context_length") || str_eq(key, "spark2_5.context_length") || str_eq(key, "mistral3.context_length") || str_eq(key, "granite.context_length") || str_eq(key, "ergo.context_length")) {
+            || str_eq(key, "gptneox.context_length") || str_eq(key, "spark2_5.context_length") || str_eq(key, "mistral3.context_length") || str_eq(key, "granite.context_length") || str_eq(key, "ergo.context_length")
+            || str_eq(key, "falcon-h1.context_length")) {
             int dummy; cfg->max_seq_len = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "llama.rope.freq_base")
             || str_eq(key, "deepseek2.rope.freq_base")
             || str_eq(key, "qwen2.rope.freq_base") || str_eq(key, "qwen3.rope.freq_base") || str_eq(key, "qwen35.rope.freq_base") || str_eq(key, "qwen35moe.rope.freq_base")
             || str_eq(key, "gemma3n.rope.freq_base") || str_eq(key, "gptneox.rope.freq_base")
-            || str_eq(key, "spark2_5.rope.freq_base") || str_eq(key, "mistral3.rope.freq_base") || str_eq(key, "granite.rope.freq_base") || str_eq(key, "ergo.rope.freq_base")) {
+            || str_eq(key, "spark2_5.rope.freq_base") || str_eq(key, "mistral3.rope.freq_base") || str_eq(key, "granite.rope.freq_base") || str_eq(key, "ergo.rope.freq_base")
+            || str_eq(key, "falcon-h1.rope.freq_base")) {
             if (vtype == GGUF_META_FLOAT32) {
                 cfg->rope_freq_base = read_f32(&r);
             } else {
@@ -1917,7 +1935,8 @@ int parse_gguf(model_t *m, int max_seq_len) {
             || str_eq(key, "glm5next.attention.layer_norm_rms_epsilon")
             || str_eq(key, "deepseek2.attention.layer_norm_rms_epsilon")
             || str_eq(key, "gptneox.attention.layer_norm_epsilon")
-            || str_eq(key, "spark2_5.attention.layer_norm_rms_epsilon") || str_eq(key, "mistral3.attention.layer_norm_rms_epsilon") || str_eq(key, "granite.attention.layer_norm_rms_epsilon")) {
+            || str_eq(key, "spark2_5.attention.layer_norm_rms_epsilon") || str_eq(key, "mistral3.attention.layer_norm_rms_epsilon") || str_eq(key, "granite.attention.layer_norm_rms_epsilon")
+            || str_eq(key, "falcon-h1.attention.layer_norm_rms_epsilon")) {
             /* Read epsilon from GGUF (F32 type=6 or F64 type=11 in metadata) */
             if (vtype == GGUF_META_FLOAT32) { /* F32 */
                 cfg->rms_norm_eps = read_f32(&r);
@@ -1930,15 +1949,15 @@ int parse_gguf(model_t *m, int max_seq_len) {
             } else {
                 skip_meta_value_warn(&r, vtype, key.str);
             }
-        } else if (str_eq(key, "qwen35.ssm.conv_kernel") || str_eq(key, "qwen35moe.ssm.conv_kernel") || str_eq(key, "qwen3.ssm.conv_kernel")) {
+        } else if (str_eq(key, "qwen35.ssm.conv_kernel") || str_eq(key, "qwen35moe.ssm.conv_kernel") || str_eq(key, "qwen3.ssm.conv_kernel") || str_eq(key, "falcon-h1.ssm.conv_kernel")) {
             int dummy; cfg->ssm_d_conv = (int)skip_meta_value(&r, vtype, &dummy); cfg->has_ssm = 1;
-        } else if (str_eq(key, "qwen35.ssm.state_size") || str_eq(key, "qwen35moe.ssm.state_size") || str_eq(key, "qwen3.ssm.state_size")) {
+        } else if (str_eq(key, "qwen35.ssm.state_size") || str_eq(key, "qwen35moe.ssm.state_size") || str_eq(key, "qwen3.ssm.state_size") || str_eq(key, "falcon-h1.ssm.state_size")) {
             int dummy; cfg->ssm_d_state = (int)skip_meta_value(&r, vtype, &dummy);
-        } else if (str_eq(key, "qwen35.ssm.group_count") || str_eq(key, "qwen35moe.ssm.group_count") || str_eq(key, "qwen3.ssm.group_count")) {
+        } else if (str_eq(key, "qwen35.ssm.group_count") || str_eq(key, "qwen35moe.ssm.group_count") || str_eq(key, "qwen3.ssm.group_count") || str_eq(key, "falcon-h1.ssm.group_count")) {
             int dummy; cfg->ssm_n_group = (int)skip_meta_value(&r, vtype, &dummy);
-        } else if (str_eq(key, "qwen35.ssm.time_step_rank") || str_eq(key, "qwen35moe.ssm.time_step_rank") || str_eq(key, "qwen3.ssm.time_step_rank")) {
+        } else if (str_eq(key, "qwen35.ssm.time_step_rank") || str_eq(key, "qwen35moe.ssm.time_step_rank") || str_eq(key, "qwen3.ssm.time_step_rank") || str_eq(key, "falcon-h1.ssm.time_step_rank")) {
             int dummy; cfg->ssm_dt_rank = (int)skip_meta_value(&r, vtype, &dummy);
-        } else if (str_eq(key, "qwen35.ssm.inner_size") || str_eq(key, "qwen35moe.ssm.inner_size") || str_eq(key, "qwen3.ssm.inner_size")) {
+        } else if (str_eq(key, "qwen35.ssm.inner_size") || str_eq(key, "qwen35moe.ssm.inner_size") || str_eq(key, "qwen3.ssm.inner_size") || str_eq(key, "falcon-h1.ssm.inner_size")) {
             int dummy; cfg->ssm_d_inner = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "qwen35.attention.recurrent_layers")) {
             /* SenseNova-Loop: bool[n_layers], 1 = GDN/recurrent layer.
@@ -2169,7 +2188,8 @@ int parse_gguf(model_t *m, int max_seq_len) {
         } else if (str_eq(key, "llama.vocab_size")
             || str_eq(key, "qwen2.vocab_size") || str_eq(key, "qwen3.vocab_size") || str_eq(key, "qwen35.vocab_size") || str_eq(key, "qwen35moe.vocab_size")
             || str_eq(key, "gemma3n.vocab_size") || str_eq(key, "gpt2.vocab_size") || str_eq(key, "gptneox.vocab_size")
-            || str_eq(key, "glm5next.vocab_size") || str_eq(key, "spark2_5.vocab_size") || str_eq(key, "mistral3.vocab_size") || str_eq(key, "granite.vocab_size")) {
+            || str_eq(key, "glm5next.vocab_size") || str_eq(key, "spark2_5.vocab_size") || str_eq(key, "mistral3.vocab_size") || str_eq(key, "granite.vocab_size")
+            || str_eq(key, "falcon-h1.vocab_size")) {
             int dummy; cfg->vocab_size = (int)skip_meta_value(&r, vtype, &dummy);
         }
         /* ---- Hieronymus-2.4M: loop + engram metadata (arch-specific keys) ---- */
@@ -2684,6 +2704,12 @@ int parse_gguf(model_t *m, int max_seq_len) {
                     m->tok_unknown_model = 0;
                     m->tok_space_marker = 0; /* literal space */
                     cfg->is_kimi_k2 = 1;
+                } else if (pre.len == 9 && strncmp(pre.str, "falcon-h1", 9) == 0) {
+                    cfg->is_qwen = 1;
+                    cfg->tok_ignore_merges = 1;
+                    m->tok_add_bos = 1;
+                    m->tok_space_marker = 0;
+                    m->tok_unknown_model = 0;
                 } else {
                     m->tok_space_marker = 0; /* U+2581 (default, SPM models) */
                 }
@@ -3218,10 +3244,14 @@ int parse_gguf(model_t *m, int max_seq_len) {
                     lw->attn_q_norm = ptr; lw->type_attn_q_norm = qtype;
                 } else if (strcmp(suffix, "attn_k_norm.weight") == 0) {
                     lw->attn_k_norm = ptr; lw->type_attn_k_norm = qtype;
-                } else if (strcmp(suffix, "ffn_norm.weight") == 0) {
+                } else if (strcmp(suffix, "ffn_norm.weight") == 0 ||
+                           strcmp(suffix, "ffn_norm") == 0) {
                     /* Ergo: ffn_norm is the FFN-input RMSNorm (E_FN), separate from
                      * post_attn_norm which is the attention ERGO_MIX norm weight (E_AP).
-                     * For other models, ffn_norm is the same as post_attn_norm. */
+                     * For other models, ffn_norm is the same as post_attn_norm.
+                     * NOTE: Falcon-H1 (and its safetensors) name this tensor
+                     * "ffn_norm" WITHOUT the ".weight" suffix, unlike every other
+                     * model family -- accept both spellings. */
                     if (cfg->is_ergo) {
                         lw->ffn_input_norm = ptr; lw->type_ffn_input_norm = qtype;
                     } else {
@@ -3400,6 +3430,12 @@ int parse_gguf(model_t *m, int max_seq_len) {
                     lw->ssm_norm = ptr;
                 } else if (!cfg->is_glm5 && strcmp(suffix, "ssm_out.weight") == 0) {
                     lw->ssm_out = ptr; lw->type_ssm_out = qtype;
+                } else if (cfg->is_falcon_h1 && strcmp(suffix, "ssm_in.weight") == 0) {
+                    lw->ssm_in = ptr; lw->type_ssm_in = qtype;
+                } else if (cfg->is_falcon_h1 && strcmp(suffix, "ssm_d") == 0) {
+                    lw->ssm_d = ptr;
+                } else if (cfg->is_falcon_h1 && strcmp(suffix, "ssm_conv1d.bias") == 0) {
+                    lw->ssm_conv1d_b = ptr;
                 }
                 /* ---- Qwen4 hyper-connection / QSA indexer / PLE tensors ---- */
 #define Q4W(sfx, field) \

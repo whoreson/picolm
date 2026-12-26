@@ -183,6 +183,10 @@ extern void swap_f16_block(uint16_t *dst, size_t n);
 
 /* --- Gemma-3n --- */
 float *model_forward_gemma3n(model_t *m, int token, int pos);
+float *model_forward_falconh1(model_t *m, int token, int pos);
+float *model_forward_prefill_falconh1(model_t *m, const int *tokens,
+                                      int n_tokens, int start_pos,
+                                      volatile int *interrupt);
 extern void gemma3n_router(float *out, float *inp, int n_embd, int n_altup,
                            const float *norm_w, const float *router_w_f32,
                            float rms_norm_eps, float *tmp_buf);

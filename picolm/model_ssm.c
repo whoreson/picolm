@@ -5576,7 +5576,8 @@ size_t model_ssm_snapshot_size(const model_t *m) {
     int conv_dim = 2 * c->ssm_d_state * c->ssm_n_group + c->ssm_d_inner;
     size_t total = 0;
     for (int l = 0; l < c->n_layers; l++) {
-        if (m->weights.layers[l].is_attn_layer) continue;
+        int is_ssm_l = c->is_falcon_h1 || !m->weights.layers[l].is_attn_layer;
+        if (!is_ssm_l) continue;
         total += (size_t)(c->ssm_d_conv - 1) * conv_dim * sizeof(float);
         total += (size_t)c->ssm_d_state * c->ssm_d_inner * sizeof(float);
     }
@@ -5608,7 +5609,8 @@ size_t model_ssm_state_save(const model_t *m, uint8_t *buf, size_t buf_size) {
     size_t off = 0;
     /* First pass: save all conv_states */
     for (int l = 0; l < c->n_layers; l++) {
-        if (m->weights.layers[l].is_attn_layer) continue;
+        int is_ssm_l = c->is_falcon_h1 || !m->weights.layers[l].is_attn_layer;
+        if (!is_ssm_l) continue;
         if (!m->state.ssm_conv_state[l]) continue;
         size_t sz = (size_t)(c->ssm_d_conv - 1) * conv_dim * sizeof(float);
         memcpy(buf + off, m->state.ssm_conv_state[l], sz);
@@ -5616,7 +5618,8 @@ size_t model_ssm_state_save(const model_t *m, uint8_t *buf, size_t buf_size) {
     }
     /* Second pass: save all ssm_states */
     for (int l = 0; l < c->n_layers; l++) {
-        if (m->weights.layers[l].is_attn_layer) continue;
+        int is_ssm_l = c->is_falcon_h1 || !m->weights.layers[l].is_attn_layer;
+        if (!is_ssm_l) continue;
         if (!m->state.ssm_state[l]) continue;
         size_t sz = (size_t)c->ssm_d_state * c->ssm_d_inner * sizeof(float);
         memcpy(buf + off, m->state.ssm_state[l], sz);
@@ -5641,7 +5644,8 @@ size_t model_ssm_state_restore(model_t *m, const uint8_t *buf, size_t buf_size) 
     size_t off = 0;
     /* First pass: restore all conv_states */
     for (int l = 0; l < c->n_layers; l++) {
-        if (m->weights.layers[l].is_attn_layer) continue;
+        int is_ssm_l = c->is_falcon_h1 || !m->weights.layers[l].is_attn_layer;
+        if (!is_ssm_l) continue;
         if (!m->state.ssm_conv_state[l]) continue;
         size_t sz = (size_t)(c->ssm_d_conv - 1) * conv_dim * sizeof(float);
         memcpy(m->state.ssm_conv_state[l], buf + off, sz);
@@ -5649,7 +5653,8 @@ size_t model_ssm_state_restore(model_t *m, const uint8_t *buf, size_t buf_size) 
     }
     /* Second pass: restore all ssm_states */
     for (int l = 0; l < c->n_layers; l++) {
-        if (m->weights.layers[l].is_attn_layer) continue;
+        int is_ssm_l = c->is_falcon_h1 || !m->weights.layers[l].is_attn_layer;
+        if (!is_ssm_l) continue;
         if (!m->state.ssm_state[l]) continue;
         size_t sz = (size_t)c->ssm_d_state * c->ssm_d_inner * sizeof(float);
         memcpy(m->state.ssm_state[l], buf + off, sz);
@@ -5674,7 +5679,8 @@ void model_ssm_state_reset(model_t *m) {
 
     int conv_dim = 2 * c->ssm_d_state * c->ssm_n_group + c->ssm_d_inner;
     for (int l = 0; l < c->n_layers; l++) {
-        if (m->weights.layers[l].is_attn_layer) continue;
+        int is_ssm_l = c->is_falcon_h1 || !m->weights.layers[l].is_attn_layer;
+        if (!is_ssm_l) continue;
         if (m->state.ssm_conv_state[l])
             memset(m->state.ssm_conv_state[l], 0,
                    (size_t)(c->ssm_d_conv - 1) * conv_dim * sizeof(float));
@@ -5695,7 +5701,8 @@ void model_ssm_state_reset_gpu(model_t *m) {
     int device = m->gpu.device;
     int conv_dim = 2 * c->ssm_d_state * c->ssm_n_group + c->ssm_d_inner;
     for (int l = 0; l < c->n_layers; l++) {
-        if (m->weights.layers[l].is_attn_layer) continue;
+        int is_ssm_l = c->is_falcon_h1 || !m->weights.layers[l].is_attn_layer;
+        if (!is_ssm_l) continue;
         if (m->gpu.ssm_state_dev[l]) {
             size_t st_bytes = (size_t)c->ssm_d_state * c->ssm_d_inner * sizeof(float);
             picolm_gpu_device_memset(m->gpu.ssm_state_dev[l], 0, st_bytes, device);

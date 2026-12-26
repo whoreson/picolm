@@ -377,6 +377,10 @@ static char *apply_chat_template(const char *model_path, const model_t *model, c
         }
         prefix = "";
         suffix = "";
+    } else if (model && model->config.is_falcon_h1) {
+        /* Falcon-H1 uses ChatML template (from GGUF tokenizer.chat_template) */
+        prefix = tmpl_chatml_prefix;
+        suffix = tmpl_chatml_suffix;
     } else if (model && model->config.is_ergo) {
         prefix = tmpl_ergo_prefix;
         suffix = tmpl_ergo_suffix;

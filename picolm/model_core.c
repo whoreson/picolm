@@ -787,8 +787,8 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
         /* Allocate conservatively: all n_layers * (conv_state + small arrays + state)
          * Only SSM layers actually use the buffers, but this avoids under-allocation. */
         int ssm_per_layer = (c->ssm_d_conv - 1) * conv_dim  /* conv_state */
-                          + c->ssm_dt_rank * 2              /* a + dt */
-                          + head_v_dim                      /* norm */
+                          + c->ssm_dt_rank * 3              /* a + dt + d (Mamba2 D skip) */
+                          + (c->is_falcon_h1 ? c->ssm_d_inner : head_v_dim) /* norm: falcon-h1 ssm_norm is d_inner-wide, Qwen's is head_v_dim-wide */
                           + c->ssm_d_conv * conv_dim        /* conv1d weights */
                           + c->ssm_d_state * c->ssm_d_inner /* recurrent state */;
         sz_ssm_conv = sz_ssm_state = sz_ssm_small = 0;
@@ -1395,26 +1395,32 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
         int head_v_dim = c->ssm_d_inner / c->ssm_dt_rank;
         float *ssm_p = p;
         for (int l = 0; l < c->n_layers; l++) {
-            if (m->weights.layers[l].is_attn_layer) {
+            /* Falcon-H1: every layer is both attn+ssm, so allocate for all.
+             * For Qwen3.5, only non-attn layers are SSM layers. */
+            int is_ssm_layer = c->is_falcon_h1 || !m->weights.layers[l].is_attn_layer;
+            if (!is_ssm_layer) {
                 s->ssm_conv_state[l] = NULL;
                 s->ssm_state[l] = NULL;
                 s->ssm_a_w[l] = NULL;
                 s->ssm_dt_w[l] = NULL;
                 s->ssm_norm_w[l] = NULL;
                 s->ssm_conv1d_w[l] = NULL;
+                s->ssm_d_w[l] = NULL;
             } else {
                 s->ssm_conv_state[l] = ssm_p; ssm_p += (c->ssm_d_conv - 1) * conv_dim;
                 s->ssm_state[l] = NULL; /* allocated later */
                 s->ssm_a_w[l] = ssm_p; ssm_p += c->ssm_dt_rank;
                 s->ssm_dt_w[l] = ssm_p; ssm_p += c->ssm_dt_rank;
-                s->ssm_norm_w[l] = ssm_p; ssm_p += head_v_dim;
+                s->ssm_d_w[l] = ssm_p; ssm_p += c->ssm_dt_rank;
+                s->ssm_norm_w[l] = ssm_p; ssm_p += c->is_falcon_h1 ? c->ssm_d_inner : head_v_dim;
                 s->ssm_conv1d_w[l] = ssm_p; ssm_p += c->ssm_d_conv * conv_dim;
             }
         }
         /* Note: allocation accounts for all layers conservatively.
          * Only SSM layers actually use the state buffers. */
         for (int l = 0; l < c->n_layers; l++) {
-            if (!m->weights.layers[l].is_attn_layer) {
+            int is_ssm_layer = c->is_falcon_h1 || !m->weights.layers[l].is_attn_layer;
+            if (is_ssm_layer) {
                 s->ssm_state[l] = ssm_p;
                 memset(ssm_p, 0, c->ssm_d_state * c->ssm_d_inner * sizeof(float));
                 ssm_p += c->ssm_d_state * c->ssm_d_inner;
@@ -1860,11 +1866,13 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
         s->output_norm_b = NULL;
     }
 
-    /* Dequantize SSM F32 weights (Qwen3.5) */
+    /* Dequantize SSM F32 weights (Qwen3.5 / Falcon-H1) */
     if (c->has_ssm) {
         for (int l = 0; l < c->n_layers; l++) {
             layer_weights_t *lw = &m->weights.layers[l];
-            if (lw->is_attn_layer) continue;
+            /* Falcon-H1: every layer is both attn+ssm. Qwen: only non-attn. */
+            int is_ssm_layer = c->is_falcon_h1 || !lw->is_attn_layer;
+            if (!is_ssm_layer) continue;
             /* ssm_a: [dt_rank]
              * GGUF: F32, already converted to A (not A_log)
              * safetensors: F32, stores A_log, need A = -exp(A_log)
@@ -1913,10 +1921,15 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
                     }
                                     }
             }
-            /* ssm_norm.weight: [head_v_dim] F32 */
+            /* ssm_norm.weight: [head_v_dim] F32 for Qwen, [d_inner] for Falcon-H1 */
             if (lw->ssm_norm && s->ssm_norm_w[l]) {
                 memcpy(s->ssm_norm_w[l], (const float *)lw->ssm_norm,
-                       (c->ssm_d_inner / c->ssm_dt_rank) * sizeof(float));
+                       (c->is_falcon_h1 ? c->ssm_d_inner : c->ssm_d_inner / c->ssm_dt_rank) * sizeof(float));
+            } else {
+                /* ssm_norm absent (e.g. Falcon-H1 90M): mark NULL so the
+                 * gated-norm is skipped, matching the reference which guards
+                 * the whole RMS norm on layers[il].ssm_norm. */
+                s->ssm_norm_w[l] = NULL;
             }
             /* ssm_conv1d.weight: [d_conv, conv_dim]
              * GGUF: F32, safetensors: BF16
@@ -1930,6 +1943,11 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
                     memcpy(s->ssm_conv1d_w[l], (const float *)lw->ssm_conv1d,
                            c->ssm_d_conv * conv_dim * sizeof(float));
                 }
+            }
+            /* ssm_d: [dt_rank] F32 (Mamba2 D skip term, Falcon-H1) */
+            if (lw->ssm_d && s->ssm_d_w[l]) {
+                memcpy(s->ssm_d_w[l], (const float *)lw->ssm_d,
+                       c->ssm_dt_rank * sizeof(float));
             }
         }
     }
@@ -2425,8 +2443,16 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                     return -1;
                 }
             }
+            /* Falcon-H1: every layer is attn + Mamba2 */
+            if (m->config.is_falcon_h1) {
+                if (!lw->attn_q || !lw->attn_k || !lw->attn_v ||
+                    !lw->attn_output || !lw->ssm_a || !lw->ssm_conv1d ||
+                    !lw->ssm_dt || !lw->ssm_out || !lw->ssm_in) {
+                    fprintf(stderr, "ERROR: Falcon-H1 model is missing required tensors\n");
+                    return -1;
+                }
             /* MoE models also have SSM tensors (like qwen35) */
-            if (m->config.has_ssm) {
+            } else if (m->config.has_ssm) {
                 if (!lw->attn_qkv || !lw->attn_gate_ssm || !lw->ssm_a ||
                     !lw->ssm_alpha || !lw->ssm_beta || !lw->ssm_conv1d ||
                     !lw->ssm_dt || !lw->ssm_norm || !lw->ssm_out) {
@@ -2434,8 +2460,8 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                     return -1;
                 }
             }
-        } else if (m->config.has_ssm) {
-            /* SSM model: check SSM tensors (MLP weights are optional per layer) */
+        } else if (m->config.has_ssm && !m->config.is_falcon_h1) {
+            /* SSM model (Qwen3.5): check SSM tensors (MLP weights optional) */
             if (!lw->attn_qkv || !lw->attn_gate_ssm || !lw->ssm_a ||
                 !lw->ssm_alpha || !lw->ssm_beta || !lw->ssm_conv1d ||
                 !lw->ssm_dt || !lw->ssm_norm || !lw->ssm_out) {
@@ -4462,6 +4488,10 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
         return model_forward_gemma3n(m, token, pos);
     }
     if (m->config.is_gemma4) return gemma4_forward(m, token, pos);
+    /* Falcon-H1: hybrid attn + Mamba2 (every layer) */
+    if (m->config.is_falcon_h1) {
+        return model_forward_falconh1(m, token, pos);
+    }
     /* GLM-5.3-Flash: mHC + KDA/MLA hybrid */
     if (m->config.is_glm5) {
         return model_forward_glm5(m, token, pos);
@@ -7034,6 +7064,10 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
         }
         g_is_prefill = 0;
         return m->state.logits;
+    }
+    /* Falcon-H1: per-token prefill (Mamba2 recurrence is inherently sequential) */
+    if (m->config.is_falcon_h1) {
+        return model_forward_prefill_falconh1(m, tokens, n_tokens, start_pos, interrupt);
     }
     /* Hieronymus-2.4M: per-token prefill (the loop + engram make a batched
      * prefill awkward; the model is tiny so per-token is fine). */
