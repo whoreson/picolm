@@ -4351,8 +4351,25 @@ int picolm_gpu_qg_deinterleave_dev(const float *r, float *q, float *g,
                                     int nh, int hd, int device) {
     (void)r;(void)q;(void)g;(void)nh;(void)hd;(void)device; return 0;
 }
+/* sigmoid_mul: out[i] *= sigmoid(gate[i]) -- elementwise shader op=4
+ * (shaders/elementwise_vk.comp). Was a stub returning 0, so the SSM
+ * attention gate and Muse-Glimmer's attn gate silently did nothing on
+ * Vulkan. Mirrors picolm_gpu_silu_mul_dev(). */
 int picolm_gpu_sigmoid_mul_dev(float *o, const float *g, int n, int device) {
-    (void)o;(void)g;(void)n;(void)device; return 0;
+    if (!G.ready || !G.shader_elem || device != 0 || n < 1) return 0;
+    VkDescriptorBufferInfo obi = desc_buf_info(o), gbi = desc_buf_info(g);
+    if (!obi.buffer || !gbi.buffer) return 0;
+    VkDescriptorBufferInfo bi[4] = {obi, gbi, {VK_NULL_HANDLE,0,0}, {VK_NULL_HANDLE,0,0}};
+    VK_BATCH_DISPATCH_PRE();
+    _batch_barrier_buf2(o, (size_t)n * sizeof(float), g, (size_t)n * sizeof(float));
+    VK_BATCH_BIND(G.pipe_elem);
+    push_desc(G.cmd_dev, 4, bi);
+    PC_Elem pc = {.op = 4, .n = (int)n, .fp = 0.0f};
+    vkCmdPushConstants(G.cmd_dev, G.plyt_unified, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(G.cmd_dev, (uint32_t)((n + 255) / 256), 1, 1);
+    _g_dispatch_cnt++;
+    VK_BATCH_DISPATCH_POST();
+    return 1;
 }
 int picolm_gpu_qg_deinterleave_batched_dev(const float *r, float *q, float *g,
                                             int nh, int hd, int S, int device) {
@@ -4360,7 +4377,21 @@ int picolm_gpu_qg_deinterleave_batched_dev(const float *r, float *q, float *g,
 }
 int picolm_gpu_sigmoid_mul_batched_dev(float *o, const float *g,
                                         int n, int S, int device) {
-    (void)o;(void)g;(void)n;(void)S;(void)device; return 0;
+    if (!G.ready || !G.shader_elem || device != 0 || n < 1 || S < 1) return 0;
+    size_t total = (size_t)n * (size_t)S;
+    VkDescriptorBufferInfo obi = desc_buf_info(o), gbi = desc_buf_info(g);
+    if (!obi.buffer || !gbi.buffer) return 0;
+    VkDescriptorBufferInfo bi[4] = {obi, gbi, {VK_NULL_HANDLE,0,0}, {VK_NULL_HANDLE,0,0}};
+    VK_BATCH_DISPATCH_PRE();
+    _batch_barrier_buf2(o, total * sizeof(float), g, total * sizeof(float));
+    VK_BATCH_BIND(G.pipe_elem);
+    push_desc(G.cmd_dev, 4, bi);
+    PC_Elem pc = {.op = 4, .n = (int)total, .fp = 0.0f};
+    vkCmdPushConstants(G.cmd_dev, G.plyt_unified, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(G.cmd_dev, (uint32_t)((total + 255) / 256), 1, 1);
+    _g_dispatch_cnt++;
+    VK_BATCH_DISPATCH_POST();
+    return 1;
 }
 
 // ---------------------------------------------------------------------------

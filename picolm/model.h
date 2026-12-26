@@ -380,6 +380,7 @@ typedef struct {
     void *ffn_up;
     void *attn_qkv;            /* fused QKV: GPT-2/GPTNeoX and Spark-X2.5 */
     void *attn_gate;           /* Spark-X2.5: head-wise attention gate */
+    void *attn_gate_w;         /* Muse-Glimmer: [n_embd x q_dim] attention gate (wqkv_gate) */
     void *attn_gate_ssm;       /* SSM */
     void *ssm_out;             /* SSM */
     void *ssm_conv1d;          /* SSM: [d_conv x conv_dim] f32 */
@@ -415,6 +416,8 @@ typedef struct {
     void *attn_norm_dev[MAX_LAYERS];      /* device copy of attn_norm_w[l] [dim] */
     void *attn_norm_bias_dev[MAX_LAYERS]; /* device copy of attn_norm_b[l] [dim] (GPT-2) */
     void *post_attn_norm_dev[MAX_LAYERS]; /* device copy of post_attn_norm_w[l] [dim] */
+    void *attn_post_norm_dev[MAX_LAYERS]; /* device copy of attn_post_norm_w[l] [dim] (Muse-Glimmer) */
+    void *post_ffw_norm_dev[MAX_LAYERS];  /* device copy of post_ffw_norm_w[l] [dim] (Muse-Glimmer) */
     void *post_attn_norm_bias_dev[MAX_LAYERS]; /* device copy (GPT-2) */
     void *attn_qk_norm_q_dev[MAX_LAYERS]; /* device copy of attn_q_norm_w[l] [head_dim] */
     void *attn_qk_norm_k_dev[MAX_LAYERS]; /* device copy of attn_k_norm_w[l] [head_dim] */

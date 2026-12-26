@@ -5731,6 +5731,31 @@ static int gpu_kv_hadamard_supported(const run_state_t *s, int head_dim) {
     return 1;
 }
 
+/* Muse-Glimmer: weightless RMSNorm over a host buffer (embedding norm,
+ * eps rms_norm_eps). rmsnorm() dereferences its weight unconditionally,
+ * so this mirrors model_muse_glimmer.c's rmsnorm_unweighted(). */
+static void mg_weightless_rmsnorm_host(float *x, int dim, float eps) {
+    float ss = 0.0f;
+    int i;
+    for (i = 0; i < dim; i++) ss += x[i] * x[i];
+    ss = 1.0f / sqrtf(ss / (float)dim + eps);
+    for (i = 0; i < dim; i++) x[i] *= ss;
+}
+
+/* Muse-Glimmer final logits: *= logit_scale, then tanh softcap if set.
+ * Applied host-side, after the logits D2H (decode) / host matmul (prefill). */
+static void mg_apply_logits_scale_softcap(const model_config_t *c, float *logits) {
+    int i;
+    if (c->logit_scale != 1.0f) {
+        for (i = 0; i < c->vocab_size; i++) logits[i] *= c->logit_scale;
+    }
+    if (c->f_final_logit_softcapping > 0) {
+        float inv_cap = 1.0f / c->f_final_logit_softcapping;
+        for (i = 0; i < c->vocab_size; i++)
+            logits[i] = tanhf(logits[i] * inv_cap) * c->f_final_logit_softcapping;
+    }
+}
+
 float *model_forward_gpu(model_t *m, int token, int pos) {
     if (m->config.is_gemma4) return gemma4_forward_gpu(m, token, pos);
     static int gpu_dbg_n = -2;
@@ -5770,6 +5795,17 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
         return model_forward_range(m, token, pos, 0, c->n_layers - c->n_mtp_layers, 1, 1);
     if (!picolm_gpu_pipe_x(gpu_dev)) { fprintf(stderr, "[GPU] fw_gpu fallback: !pipe_x\n"); return model_forward(m, token, pos); }
     if (!gw->rope_cos_dev || !gw->rope_sin_dev) { fprintf(stderr, "[GPU] fw_gpu fallback: !rope\n"); return model_forward(m, token, pos); }
+    /* Muse-Glimmer: every layer needs its gate + post-norm weights before
+     * the first KV row is written -- a mid-pipeline bail cannot be repaired
+     * by the CPU path (device KV cache is not mirrored back per token). */
+    if (c->is_muse_glimmer) {
+        for (int _l = 0; _l < c->n_layers; _l++) {
+            if (!gw->layers[_l].attn_gate_w || !gw->attn_post_norm_dev[_l] || !gw->post_ffw_norm_dev[_l]) {
+                fprintf(stderr, "[GPU] fw_gpu fallback: muse-glimmer layer %d missing gate/post-norm upload\n", _l);
+                return model_forward(m, token, pos);
+            }
+        }
+    }
 
     /* Pipeline buffer pointers */
     float *pipe_x = picolm_gpu_pipe_x(gpu_dev);
@@ -5832,6 +5868,8 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                 dequantize_row(pos_row, pos_embd, dim, w->type_position_embd);
                 vec_add(s->x, pos_embd, dim);
             }
+            /* Muse-Glimmer: weightless RMSNorm after the embedding, on host. */
+            if (c->is_muse_glimmer) mg_weightless_rmsnorm_host(s->x, dim, c->rms_norm_eps);
             picolm_gpu_memcpy(pipe_x, s->x, dim * sizeof(float), 1, gpu_dev);
         } else {
             dequantize_row(embd_row, staging, dim, w->type_token_embd);
@@ -5843,6 +5881,8 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                 dequantize_row(pos_row, pos_embd, dim, w->type_position_embd);
                 vec_add(staging, pos_embd, dim);
             }
+            /* Muse-Glimmer: weightless RMSNorm after the embedding, on host. */
+            if (c->is_muse_glimmer) mg_weightless_rmsnorm_host(staging, dim, c->rms_norm_eps);
             picolm_gpu_memcpy_async(pipe_x, staging, dim * sizeof(float), 1, gpu_dev);
         }
     }
@@ -6229,6 +6269,15 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                                             q_dim, gpu_dev);
             }
 
+            /* I1b. Muse-Glimmer attention gate: sigmoid(attn_gate_w @ pipe_xb)
+             * * pipe_attn_out. pipe_xb is still the attn-normed input (wo
+             * overwrites it next); pipe_gate is free (n_ffn >= q_dim). */
+            if (c->is_muse_glimmer) {
+                picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->attn_gate_w,
+                                       pipe_gate, pipe_xb, 1, gpu_dev, 0, 0);
+                picolm_gpu_sigmoid_mul_dev(pipe_attn_out, pipe_gate, q_dim, gpu_dev);
+            }
+
             /* I2. Output projection: pipe_xb = attn_output @ pipe_attn_out */
             picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->attn_output,
                                    pipe_xb, pipe_attn_out, 1, gpu_dev, q_pipeline_dim, 0);
@@ -6247,8 +6296,19 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                         l, dmp[0],dmp[1],dmp[2],dmp[3],dmp[4],dmp[5],dmp[6],dmp[7]);
             }
 
-            /* J. Residual add: pipe_x += pipe_xb, deferred into the next norm */
-            res_pending = 1;
+            /* J. Residual add: pipe_x += pipe_xb, deferred into the next norm.
+             * Muse-Glimmer: attn_post_norm (eps 1e-8) first. Stage through
+             * pipe_ffn_norm -- out == x is a race in the Vulkan rmsnorm
+             * shader -- and flush the residual explicitly; the FFN norm
+             * then takes its plain (res_pending == 0) path. */
+            if (c->is_muse_glimmer) {
+                picolm_gpu_rmsnorm_dev(pipe_ffn_norm, pipe_xb,
+                        (float *)gw->attn_post_norm_dev[l], dim, 1e-8f, gpu_dev);
+                picolm_gpu_residual_add(pipe_x, pipe_x, pipe_ffn_norm, 1, dim, dim, gpu_dev);
+                res_pending = 0;
+            } else {
+                res_pending = 1;
+            }
 
             /* DEBUG: per-layer residual stream after the layer's attention block.
              * PICOLM_DBG_LAYER=<pos> selects the position (the old code hardcoded
@@ -6419,8 +6479,18 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                         l, dmp[0],dmp[1],dmp[2],dmp[3],dmp[4],dmp[5],dmp[6],dmp[7]);
             }
 
-            /* P. Residual add: pipe_x += pipe_xb, deferred into the next norm */
-            res_pending = 1;
+            /* P. Residual add: pipe_x += pipe_xb, deferred into the next norm.
+             * Muse-Glimmer: post_ffw_norm (eps 1e-8) first, staged through
+             * pipe_ffn_norm (dead since gate/up consumed it), flushed
+             * explicitly as in the attn_post_norm step above. */
+            if (c->is_muse_glimmer) {
+                picolm_gpu_rmsnorm_dev(pipe_ffn_norm, pipe_xb,
+                        (float *)gw->post_ffw_norm_dev[l], dim, 1e-8f, gpu_dev);
+                picolm_gpu_residual_add(pipe_x, pipe_x, pipe_ffn_norm, 1, dim, dim, gpu_dev);
+                res_pending = 0;
+            } else {
+                res_pending = 1;
+            }
         } /* end if (!did_cpu_ssm) */
 
 #ifdef PICOLM_VIZ
@@ -6576,6 +6646,9 @@ hybrid_tail_output:
     tensor_set_repacked(NULL);
 
 decode_done:
+    /* Muse-Glimmer: logit_scale + tanh softcap (both the full-GPU and
+     * hybrid-tail paths converge here). */
+    if (c->is_muse_glimmer) mg_apply_logits_scale_softcap(c, s->logits);
     if (getenv("PICOLM_DBG_LOGITS")) {
         int top_idx[20] = {0};
         float top_val[20] = {0};
@@ -6882,7 +6955,9 @@ static int _prefill_gpu_ubatch(model_t *m, run_state_t *s, gpu_weights_t *gw,
                                                       int dim, float eps, int S, int xb_stride,
                                                       int device, int y_stride_q, int y_stride_kv);
 
-        if (!c->has_ssm && !getenv("PICOLM_NO_PHASE7")) {
+        /* Muse-Glimmer needs bxb (the attn-normed input) for the
+         * attention gate, so it must not take the fused Phase-7 path. */
+        if (!c->has_ssm && !getenv("PICOLM_NO_PHASE7") && !c->is_muse_glimmer) {
             if (!picolm_gpu_rmsnorm_matmul_dev_qkv(
                     (picolm_gpu_tensor_t *)gl->attn_q,
                     (picolm_gpu_tensor_t *)gl->attn_k,
@@ -7232,6 +7307,14 @@ after_qkv:
             picolm_gpu_sigmoid_mul_batched_dev(battn_out, bgate,
                                                 q_dim_l, n_ubatch, gpu_dev);
         }
+        /* Muse-Glimmer attention gate: sigmoid(attn_gate_w @ bxb) * battn_out.
+         * bxb is still the attn-normed input (attn_output overwrites it
+         * below); bgate is free here and holds the gate at q_dim stride. */
+        if (c->is_muse_glimmer) {
+            picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->attn_gate_w,
+                                   bgate, bxb, n_ubatch, gpu_dev, q_dim, xb_stride);
+            picolm_gpu_sigmoid_mul_batched_dev(battn_out, bgate, q_dim, n_ubatch, gpu_dev);
+        }
 
         /* Debug: dump battn_out before output projection (last token) */
         if (getenv("PICOLM_DBG") && l == 0) {
@@ -7260,8 +7343,16 @@ after_qkv:
                                         (float *)gw->attn_output_bias_dev[l], 1, dim, 0, gpu_dev);
             }
         }
-        /* Residual add */
-        picolm_gpu_residual_add(bx, bx, bxb, n_ubatch, dim, xb_stride, gpu_dev);
+        /* Residual add. Muse-Glimmer: attn_post_norm (eps 1e-8) first,
+         * staged through bffn_norm (xb_stride rows, dead until the FFN
+         * norm below) -- out == x is a race in the Vulkan rmsnorm shader. */
+        if (c->is_muse_glimmer) {
+            picolm_gpu_rmsnorm_batched_dev(bffn_norm, bxb,
+                    (float *)gw->attn_post_norm_dev[l], dim, 1e-8f, n_ubatch, xb_stride, gpu_dev);
+            picolm_gpu_residual_add(bx, bx, bffn_norm, n_ubatch, dim, xb_stride, gpu_dev);
+        } else {
+            picolm_gpu_residual_add(bx, bx, bxb, n_ubatch, dim, xb_stride, gpu_dev);
+        }
         if (l == 0 && getenv("PICOLM_DBG")) {
             float _t[4]; picolm_gpu_sync(gpu_dev);
             void *bx_last2 = (void*)((uintptr_t)bx + (size_t)(n_ubatch-1) * (size_t)xb_stride * sizeof(float));
@@ -7337,8 +7428,15 @@ after_qkv:
                                         (float *)gw->ffn_down_bias_dev[l], 1, dim, 0, gpu_dev);
             }
         }
-        /* FFN residual */
-        picolm_gpu_residual_add(bx, bx, bxb, n_ubatch, dim, xb_stride, gpu_dev);
+        /* FFN residual. Muse-Glimmer: post_ffw_norm (eps 1e-8) first,
+         * staged through bffn_norm (dead since gate/up consumed it). */
+        if (c->is_muse_glimmer) {
+            picolm_gpu_rmsnorm_batched_dev(bffn_norm, bxb,
+                    (float *)gw->post_ffw_norm_dev[l], dim, 1e-8f, n_ubatch, xb_stride, gpu_dev);
+            picolm_gpu_residual_add(bx, bx, bffn_norm, n_ubatch, dim, xb_stride, gpu_dev);
+        } else {
+            picolm_gpu_residual_add(bx, bx, bxb, n_ubatch, dim, xb_stride, gpu_dev);
+        }
         /* Same per-layer residual dump as the CPU path, so the two logs can be
          * diffed to find the FIRST layer where GPU prefill diverges. */
         {
@@ -7560,6 +7658,16 @@ float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, in
     /* Verify pipeline and batch buffers are ready */
     if (!m->gpu.active) return model_forward_prefill(m, tokens, n_tokens, start_pos, interrupt);
     if (!gw->kv_active) return model_forward_prefill(m, tokens, n_tokens, start_pos, interrupt);
+    /* Muse-Glimmer: gate + post-norm uploads for every layer, before any
+     * ubatch runs -- the ubatch loop has no per-layer CPU fallback. */
+    if (c->is_muse_glimmer) {
+        for (int _l = 0; _l < c->n_layers; _l++) {
+            if (!gw->layers[_l].attn_gate_w || !gw->attn_post_norm_dev[_l] || !gw->post_ffw_norm_dev[_l]) {
+                fprintf(stderr, "[GPU] prefill fallback: muse-glimmer layer %d missing gate/post-norm upload\n", _l);
+                return model_forward_prefill(m, tokens, n_tokens, start_pos, interrupt);
+            }
+        }
+    }
     if (!picolm_gpu_pipe_x(gpu_dev)) return model_forward_prefill(m, tokens, n_tokens, start_pos, interrupt);
     if (!picolm_gpu_pipe_x_b(gpu_dev)) return model_forward_prefill(m, tokens, n_tokens, start_pos, interrupt);
     if (!gw->rope_cos_dev || !gw->rope_sin_dev) return model_forward_prefill(m, tokens, n_tokens, start_pos, interrupt);
@@ -7655,6 +7763,8 @@ float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, in
                     dequantize_row(pos_row, pos_embd, dim, w->type_position_embd);
                     for (int d2 = 0; d2 < dim; d2++) dst[d2] += pos_embd[d2];
                 }
+                /* Muse-Glimmer: weightless RMSNorm after the embedding, on host. */
+                if (c->is_muse_glimmer) mg_weightless_rmsnorm_host(dst, dim, c->rms_norm_eps);
             }
 
             /* H2D this ubatch's embeddings to bx (strided). */
@@ -7772,6 +7882,8 @@ float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, in
     matmul(s->logits, s->x, w->output, dim, c->vocab_size, w->type_output);
     tensor_set_repacked(NULL);
     tensor_set_gpu_tensor(NULL, 0);
+    /* Muse-Glimmer: logit_scale + tanh softcap. */
+    if (c->is_muse_glimmer) mg_apply_logits_scale_softcap(c, s->logits);
 
     /* Note: SSM state sync is no longer needed here. During GPU prefill,
      * ssm_prefill_layer_gpu updates ssm_state_dev directly. The CPU

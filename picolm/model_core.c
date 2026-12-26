@@ -2311,6 +2311,14 @@ void model_gpu_upload_layer(model_t *m, int l, gpu_layer_weights_t *gl, int devi
         if (gpu_up_or_measure(&gl->attn_output,
                 lw->attn_output, lw->type_attn_output, q_dim, c->n_embd, device)) uploaded++;
     }
+    /* Muse-Glimmer attention gate: [n_embd, q_dim], applied to the
+     * attn-normed input before attn_output. Counted so a missing
+     * upload trips the partial-upload guard instead of running ungated. */
+    if (c->is_muse_glimmer && lw->attn_gate_w) {
+        attempted++;
+        if (gpu_up_or_measure(&gl->attn_gate_w,
+                lw->attn_gate_w, lw->type_attn_gate_w, c->n_embd, q_dim, device)) uploaded++;
+    }
     /* Fused QKV: GPT-2/GPTNeoX ([3*dim, dim]) and Spark-X2.5
      * ([qkv_out, dim], qkv_out = q_dim + 2*kv_dim, which is 6144 for
      * the 4B and not 3*dim, so it cannot use the GPT-2 shape).
@@ -2629,13 +2637,11 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                 fprintf(stderr, "WARN: Falling back to CPU inference\n");
                 goto gpu_skip;
             }
-            /* Muse-Glimmer: CPU-only for v1 (attention gate + post-norms
-             * not in the generic GPU path). */
-            if (c->is_muse_glimmer) {
-                fprintf(stderr, "WARN: Muse-Glimmer architecture not supported on GPU (CPU-only)\n");
-                fprintf(stderr, "WARN: Falling back to CPU inference\n");
-                goto gpu_skip;
-            }
+            /* Muse-Glimmer: supported by the generic GPU path in
+             * model_ssm.c (attention gate + post-norms, see
+             * model_gpu_upload_layer / model_forward_gpu), full offload
+             * only -- the -ngl hybrid tail is generic and has neither,
+             * so partial offload is vetoed at el_reason 18 below. */
             /* GLM-5 has no GPU pipeline (el_reason 12 below). Its batched
              * projections go to the GPU through the matmul_batch weight
              * registry instead: allow every non-expert weight (uploaded on
@@ -2779,6 +2785,12 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                     /* DeepSeek V4.1-Flash: plain MQA KV with compression, indexer,
                      * engram/PLE, mHC 4-stream with single-pass lag. No GPU kernels. */
                     if (c->is_deepseek41) { eligible = 0; el_reason = 16; }
+                    /* Muse-Glimmer: full offload only. The -ngl hybrid
+                     * tail (model_forward_range / model_forward_prefill_range)
+                     * is the generic Llama layer body -- no attention gate,
+                     * no post-norms -- so a partial offload would compute a
+                     * different network on the CPU half. */
+                    if (c->is_muse_glimmer && ngl < c->n_layers) { eligible = 0; el_reason = 18; }
                     /* -ngl N < n_layers: GPU runs layers [0, N) resident for both prefill
                      * and decode; layers [N, n_layers) run on the CPU for decode. Their
                      * PREFILL is either streamed through the GPU (stream_active, decided
@@ -3324,6 +3336,15 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                 }
                                 m->gpu.post_attn_norm_dev[l] =
                                     picolm_gpu_upload_f32(s->post_attn_norm_w[l], c->n_embd, device);
+                                /* Muse-Glimmer post-norms (eps 1e-8, applied after
+                                 * attn_output / ffn_down). The host buffers are
+                                 * dequantized (or 1.0 fallback) by allocate_run_state. */
+                                if (c->is_muse_glimmer) {
+                                    m->gpu.attn_post_norm_dev[l] =
+                                        picolm_gpu_upload_f32(s->attn_post_norm_w[l], c->n_embd, device);
+                                    m->gpu.post_ffw_norm_dev[l] =
+                                        picolm_gpu_upload_f32(s->post_ffw_norm_w[l], c->n_embd, device);
+                                }
                                 if (s->post_attn_norm_b[l]) {
                                     m->gpu.post_attn_norm_bias_dev[l] =
                                         picolm_gpu_upload_f32(s->post_attn_norm_b[l], c->n_embd, device);
@@ -3441,6 +3462,8 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                                            "(no mHC routing / looped weight-reuse / sensenova_layer kernels)";
                         else if (el_reason == 15) reason = "Qwen4 not implemented by the GPU decode pipeline "
                                                            "(no hyper-connection / QSA indexer / PLE kernels, sigmoid GDN gate)";
+                        else if (el_reason == 18) reason = "Muse-Glimmer requires full GPU offload (-ngl < n_layers) "
+                                                           "-- the hybrid CPU tail has no attention gate / post-norms";
                         else if (el_reason == 16) reason = "DeepSeek V4.1 not implemented by the GPU decode pipeline "
                                                            "(no MQA+compressed-KV / lightning-indexer / engram / "
                                                            "mHC 4-stream-with-lag kernels)";
