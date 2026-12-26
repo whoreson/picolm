@@ -7320,7 +7320,7 @@ picolm_gpu_attention_decode_split_kernel(
  *
  * G is the largest kv_mul the instance handles, DPL the dimensions per lane;
  * the host picks G in {1,2,4,8} and DPL in {2,4,8} (head_dim 64/128/256).
- * F16, Q8_0 or Q4_0 KV cache (kv_type), 32-lane warps (CUDA). Not bit-identical to the split kernel
+ * F16, Q8_0, Q4_0, TQ3 or TQ4 KV cache (kv_type), 32-lane warps (CUDA). Not bit-identical to the split kernel
  * (different summation order); decode attention is validated to a
  * tolerance, see above. */
 #define ADW_KU 4    /* keys per warp per step */
@@ -7386,13 +7386,22 @@ picolm_gpu_attention_decode_warp_kernel(
         for (int u = 0; u < ADW_KU; u++) {
             int t = min(tb + 4 * u, t1 - 1);   /* a clamped duplicate is skipped below */
             if (kv_type == 0) adw_load<DPL>(k[u], kb + (size_t)t * pos_stride);
-            else {   /* Q8_0 / Q4_0: a lane's DPL values sit in one 32-value block */
+            else if (kv_type == 3 || kv_type == 4) {
+                /* TQ3/TQ4: block-global WHT dequant, warp-cooperative (see adw_load_tq).
+                 * kv_row_dequant must NOT be used here: it dequantizes the whole
+                 * 32-value block for every element asked for (32x redundant). */
+                adw_load_tq<DPL>(k[u], (const uint8_t *)kv_k + kbo + (size_t)t * kv_pos_stride_bytes,
+                                 kv_type, lane, head_dim);
+            } else {   /* Q8_0 / Q4_0: a lane's DPL values sit in one 32-value block */
                 size_t ko = kbo + (size_t)t * kv_pos_stride_bytes;
 #pragma unroll
                 for (int i = 0; i < DPL; i++) k[u][i] = kv_row_dequant((const uint8_t *)kv_k, ko, kv_type, d0 + i);
             }
             if (kv_type_v == 0) adw_load<DPL>(v[u], vb + (size_t)t * pos_stride_v);
-            else {
+            else if (kv_type_v == 3 || kv_type_v == 4) {
+                adw_load_tq<DPL>(v[u], (const uint8_t *)kv_v + vbo + (size_t)t * kv_pos_stride_v_bytes,
+                                 kv_type_v, lane, head_dim);
+            } else {
                 size_t vo = vbo + (size_t)t * kv_pos_stride_v_bytes;
 #pragma unroll
                 for (int i = 0; i < DPL; i++) v[u][i] = kv_row_dequant((const uint8_t *)kv_v, vo, kv_type_v, d0 + i);

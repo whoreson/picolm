@@ -856,8 +856,9 @@ static void kv_strides_for(int device, int is_k, int n_kv_heads, int head_dim,
  * exactly -- no regression risk for short contexts) vs split-K (grid=
  * n_kv_heads*n_splits + a merge pass) based on how many KV positions
  * there are to walk. xb_dev/q_dev must already be device pointers. */
-/* Decode attention on picolm_gpu_attention_decode_warp_kernel: F16, Q8_0 or Q4_0
- * KV cache, head_dim 64/128/256, kv_mul <= 8, CUDA (32-lane warps).
+/* Decode attention on picolm_gpu_attention_decode_warp_kernel: F16, Q8_0, Q4_0,
+ * TQ3 or TQ4 KV cache, head_dim 64/128/256, kv_mul <= 8, CUDA (32-lane warps).
+ * TQ3/TQ4 dequant is warp-cooperative (adw_load_tq in backend_gpu_dequant.cuh).
  * PICOLM_NO_ATTN_DECODE_WARP=1 keeps the single-pass/split kernels. */
 static int attn_decode_warp_ok(int head_dim, int kv_mul, int kv_type, int kv_type_v) {
 #ifdef __HIP__
@@ -866,7 +867,7 @@ static int attn_decode_warp_ok(int head_dim, int kv_mul, int kv_type, int kv_typ
 #else
     static int off = -1;
     if (off < 0) off = getenv("PICOLM_NO_ATTN_DECODE_WARP") ? 1 : 0;
-    return !off && kv_type >= 0 && kv_type <= 2 && kv_type_v >= 0 && kv_type_v <= 2
+    return !off && kv_type >= 0 && kv_type <= 4 && kv_type_v >= 0 && kv_type_v <= 4
         && (head_dim == 64 || head_dim == 128 || head_dim == 256) &&
            (kv_mul <= 8 || (kv_mul <= 16 && head_dim <= 128));
 #endif

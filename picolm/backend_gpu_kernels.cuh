@@ -405,7 +405,7 @@ __global__ void picolm_gpu_attention_decode_kernel( float *xb_out, const float *
 /* Decode attention, warp per key: split-K partials for the merge kernel.
  * Launches picolm_gpu_attention_decode_warp_kernel<G, DPL> on grid
  * (n_kv_heads, n_splits), 128 threads; 0 if kv_mul > 8 or head_dim is not
- * 64/128/256. F16, Q8_0 or Q4_0 KV cache. */
+ * 64/128/256. F16, Q8_0, Q4_0, TQ3 or TQ4 KV cache. */
 int picolm_gpu_attention_decode_warp_launch(dim3 grid, gpuStream_t stream,
     float *partial_max, float *partial_sum, float *partial_acc, const float *q_dev,
     const uint16_t *kv_k, const uint16_t *kv_v, int layer_ordinal, int pos,

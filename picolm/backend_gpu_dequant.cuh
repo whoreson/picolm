@@ -3000,6 +3000,63 @@ __device__ static inline void tq4_dequant_block(const uint8_t *packed, float sca
         dst[i] = gpu_fp32_to_fp16(reconstructed[i] * scale);
 }
 
+/* Warp-cooperative TQ3/TQ4 load for picolm_gpu_attention_decode_warp_kernel.
+ *
+ * The warp kernel assigns each lane DPL consecutive dims (lane*DPL .. lane*DPL+DPL-1),
+ * which is fine for F16/Q8_0/Q4_0 (element-independent dequant) but not for TQ:
+ * the inverse WHT-32 mixes all 32 values of a block, so one lane cannot dequantize
+ * its slice alone. Here the whole warp dequantizes one 32-value block at a time:
+ * each lane loads exactly one index (its own dim within the block), looks up the
+ * codebook, runs the WHT butterfly with __shfl_xor_sync, then gathers its DPL
+ * consecutive dims from the other lanes. No shared memory, no barriers -- the
+ * warp kernel's ADW_KU pipelining is preserved. Every lane participates in every
+ * block (the butterfly needs all 32), but only stores into dst when the block is
+ * its own; the gather shuffles still run unconditionally so all lanes converge.
+ *
+ * row: byte offset of one head row (already includes layer/pos/head offsets).
+ * DPL in {2,4,8} (head_dim = 32*DPL). kv_type 3 = TQ3, 4 = TQ4. */
+template <int DPL>
+__device__ static inline void adw_load_tq(float *dst, const uint8_t *row,
+                                          int kv_type, int lane, int head_dim) {
+    const int bb = (kv_type == 4) ? 18 : 14;
+    const int nb = head_dim / 32;
+    const int my_block = (lane * DPL) / 32;
+#pragma unroll
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * bb;
+        float scale = gpu_fp16_to_fp32((uint16_t)(blk[0] | ((uint16_t)blk[1] << 8)));
+        int idx;
+        if (kv_type == 4) {
+            uint8_t byte = blk[2 + (lane >> 1)];
+            idx = (lane & 1) ? (byte >> 4) : (byte & 0xF);
+        } else {
+            /* 3-bit little-endian bit stream, 8 indices per 3 bytes */
+            const uint8_t *g = blk + 2 + (lane >> 3) * 3;
+            uint32_t w = (uint32_t)g[0] | ((uint32_t)g[1] << 8) | ((uint32_t)g[2] << 16);
+            idx = (int)((w >> ((lane & 7) * 3)) & 7);
+        }
+        float val = (kv_type == 4) ? tq4_codebook_dev[idx] : tq3_codebook_dev[idx];
+        /* Inverse WHT-32 butterfly, same orientation as tq_wht_inverse_32_dev:
+         * the lane with the step bit set is the upper member of the pair, so
+         * its result is (partner - own); the lower member takes own + partner.
+         * Same form as tq_wht32_warp in backend_gpu_kvquant.cuh. */
+        for (int step = 1; step < 32; step <<= 1) {
+            float other = gpuShflXorSync(0xFFFFFFFFu, val, step);
+            val = (lane & step) ? (other - val) : (val + other);
+        }
+        val *= 0.176776695f * scale; /* 1/sqrt(32) */
+        val *= tq3_signs_dev[lane];
+        /* Gather runs for every block: __shfl_sync requires all 32 lanes to
+         * converge, so it must not be gated on b == my_block. Only the store
+         * is conditional. */
+#pragma unroll
+        for (int i = 0; i < DPL; i++) {
+            float gathered = gpuShflSync(0xFFFFFFFFu, val, lane * DPL + i);
+            if (b == my_block) dst[i] = gathered;
+        }
+    }
+}
+
 /* Bytes per 32-value block for a KV cache storage format. Keep in sync with
  * kv_head_stride() in model_core.c and with picolm_gpu_kv_store/load callers.
  * Returns 0 for formats with no GPU dequant path.
