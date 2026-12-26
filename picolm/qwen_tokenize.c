@@ -981,93 +981,152 @@ static int is_tekken_lower_like(uint32_t cp) {
     return is_L(cp) && !is_tekken_upper(cp); /* caseless letter */
 }
 
-static int pretok_next_tekken(const char *s, int n) {
+/* tekken_words: optional non-[\r\n L N] prefix, then a case-aware letter
+ * run -- upper-like* followed by lower-like+ (alt1), or upper-like+
+ * optionally followed by lower-like* (alt2). Returns the byte length of
+ * the match, or 0 if no word match starts at s. Shared by Tekken and
+ * GPT-4o (llama-vocab.cpp: tekken_words / o200k_words). */
+static int pretok_tekken_word(const char *s, int n) {
     int cp, adv;
     adv = utf8_next(s, n, &cp);
 
-    /* 1/2: optional non-[\r\n L N] prefix, then a case-aware letter run:
-     *      upper-like* followed by lower-like+ (alt1), or upper-like+
-     *      optionally followed by lower-like* (alt2). */
-    {
-        int start = -1; /* byte offset (from s) where the letter run itself begins;
-                          * the overall match always starts at offset 0 (either the
-                          * prefix char at 0, or the letter itself at 0). */
-
-        if (cp != '\r' && cp != '\n' && !is_L(cp) && !is_N(cp)) {
-            /* cp is a candidate optional-prefix character; only consume it
-             * if a letter actually follows (regex prefix is greedy but the
-             * overall alternative still requires a letter run). */
-            if (adv < n) {
-                int c2 = 0;
-                (void)utf8_next(s + adv, n - adv, &c2);
-                if (is_L(c2)) start = adv;
-            }
-        } else if (is_L(cp)) {
-            start = 0;
-        }
-
-        if (start >= 0) {
-            int j = start;
-            while (j < n) {
-                int c3, a3 = utf8_next(s + j, n - j, &c3);
-                if (!is_tekken_upper_like(c3)) break;
-                j += a3;
-            }
-            int upper_end = j;
-            while (j < n) {
-                int c3, a3 = utf8_next(s + j, n - j, &c3);
-                if (!is_tekken_lower_like(c3)) break;
-                j += a3;
-            }
-            int lower_end = j;
-
-            if (lower_end > upper_end) return lower_end;   /* alt1 */
-            if (upper_end > start) return upper_end;       /* alt2 */
-            /* Shouldn't happen (is_L implies upper_like||lower_like), but
-             * fall through defensively to the remaining alternatives. */
-        }
-    }
-
-    /* 3: single number */
-    if (is_N(cp)) return adv;
-
-    /* 4: optional space + punct run + trailing \r\n/ */
-    {
-        int j = 0;
-        if (cp == ' ' && adv < n) {
-            int c2;
+    int start = -1; /* byte offset where the letter run itself begins; the
+                     * overall match always starts at offset 0 (either the
+                     * prefix char at 0, or the letter itself at 0). */
+    if (cp != '\r' && cp != '\n' && !is_L(cp) && !is_N(cp)) {
+        /* cp is a candidate optional-prefix character; only consume it
+         * if a letter actually follows (the regex prefix is greedy but
+         * the overall alternative still requires a letter run). */
+        if (adv < n) {
+            int c2 = 0;
             (void)utf8_next(s + adv, n - adv, &c2);
-            if (!is_WS(c2) && !is_L(c2) && !is_N(c2)) j = adv;
+            if (is_L(c2)) start = adv;
         }
-        if (j > 0 || (!is_WS(cp) && !is_L(cp) && !is_N(cp))) {
-            int k = j;
-            while (k < n) {
-                int c3, a3 = utf8_next(s + k, n - k, &c3);
-                if (is_WS(c3) || is_L(c3) || is_N(c3)) break;
-                k += a3;
-            }
-            if (k > j || j > 0) {
-                while (k < n && (s[k] == '\r' || s[k] == '\n' || s[k] == '/')) k++;
-                if (k > 0) return k;
-            }
-        }
+    } else if (is_L(cp)) {
+        start = 0;
     }
+    if (start < 0) return 0;
 
-    /* 5/6/7: whitespace forms (identical semantics to the default
-     * pretokenizer's \s*[\r\n]+ / \s+(?!\S) / \s+ handling). */
-    if (is_WS(cp)) {
-        int j = 0, last_nl = -1;
-        while (j < n) {
-            int c3, a3 = utf8_next(s + j, n - j, &c3);
-            if (!is_WS(c3)) break;
-            if (c3 == '\r' || c3 == '\n') last_nl = j + a3;
-            j += a3;
-        }
-        if (last_nl > 0) return last_nl;
-        if (j < n && j > adv) return (j - 1 == 0) ? adv : j - 1;
-        return j;
+    int j = start;
+    while (j < n) {
+        int c3, a3 = utf8_next(s + j, n - j, &c3);
+        if (!is_tekken_upper_like(c3)) break;
+        j += a3;
     }
+    int upper_end = j;
+    while (j < n) {
+        int c3, a3 = utf8_next(s + j, n - j, &c3);
+        if (!is_tekken_lower_like(c3)) break;
+        j += a3;
+    }
+    int lower_end = j;
 
+    if (lower_end > upper_end) return lower_end;   /* alt1 */
+    if (upper_end > start) return upper_end;       /* alt2 */
+    return 0; /* shouldn't happen (is_L implies upper_like||lower_like) */
+}
+
+/* Case-insensitive English contraction at s: 's|'t|'re|'ve|'m|'ll|'d.
+ * Returns the byte length (2 or 3), or 0. */
+static int contraction_len_ci(const char *s, int n) {
+    if (n < 2 || s[0] != '\'') return 0;
+    char c1 = (char)(s[1] | 32);
+    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
+    if (n >= 3) {
+        char c2 = (char)(s[2] | 32);
+        if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') ||
+            (c1 == 'l' && c2 == 'l')) return 3;
+    }
+    return 0;
+}
+
+/* \p{N}{1,3} at s (left-aligned). Returns the byte length, or 0. */
+static int pretok_digits13(const char *s, int n) {
+    int cp, adv = utf8_next(s, n, &cp);
+    if (!is_N(cp)) return 0;
+    int j = adv, cnt = 1;
+    while (j < n && cnt < 3) {
+        int c3, a3 = utf8_next(s + j, n - j, &c3);
+        if (!is_N(c3)) break;
+        j += a3; cnt++;
+    }
+    return j;
+}
+
+/* ` ?[^\s\p{L}\p{N}]+[\r\n/]*` at s. Returns the byte length, or 0. */
+static int pretok_next_punct_slash(const char *s, int n) {
+    int cp, adv;
+    adv = utf8_next(s, n, &cp);
+    int j = 0; /* byte offset of the punct run (adv if a leading space qualifies) */
+    if (cp == ' ' && adv < n) {
+        int c2;
+        (void)utf8_next(s + adv, n - adv, &c2);
+        if (!is_WS(c2) && !is_L(c2) && !is_N(c2)) j = adv;
+    }
+    if (j == 0 && (is_WS(cp) || is_L(cp) || is_N(cp))) return 0;
+    int k = j;
+    while (k < n) {
+        int c3, a3 = utf8_next(s + k, n - k, &c3);
+        if (is_WS(c3) || is_L(c3) || is_N(c3)) break;
+        k += a3;
+    }
+    if (k <= j) return 0;
+    while (k < n && (s[k] == '\r' || s[k] == '\n' || s[k] == '/')) k++;
+    return k;
+}
+
+/* \s*[\r\n]+ | \s+(?!\S) | \s+ at s. Returns the byte length, or 0. */
+static int pretok_next_spaces(const char *s, int n) {
+    int cp, adv;
+    adv = utf8_next(s, n, &cp);
+    if (!is_WS(cp)) return 0;
+    int j = 0, last_nl = -1;
+    while (j < n) {
+        int c3, a3 = utf8_next(s + j, n - j, &c3);
+        if (!is_WS(c3)) break;
+        if (c3 == '\r' || c3 == '\n') last_nl = j + a3;
+        j += a3;
+    }
+    if (last_nl > 0) return last_nl;
+    if (j < n && j > adv) return (j - 1 == 0) ? adv : j - 1;
+    return j;
+}
+
+static int pretok_next_tekken(const char *s, int n) {
+    if (n <= 0) return 0;
+    int cp, adv = utf8_next(s, n, &cp);
+
+    int w = pretok_tekken_word(s, n);
+    if (w) return w;
+    if (is_N(cp)) return adv; /* single number */
+    int p = pretok_next_punct_slash(s, n);
+    if (p) return p;
+    int sp = pretok_next_spaces(s, n);
+    if (sp) return sp;
+    return adv; /* fallback: single codepoint */
+}
+
+/* GPT-4o pretokenizer (llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_GPT4O, used by
+ * pre == "inkling2" / Muse Glimmer 1.5):
+ *   o200k_words | \p{N}{1,3} | ?[^\s\p{L}\p{N}]+[\r\n/]* |
+ *   \s*[\r\n]+ | \s+(?!\S) | \s+
+ * i.e. tekken_words with an optional case-insensitive contraction suffix,
+ * \p{N}{1,3} instead of a single digit, and the same punct/whitespace
+ * forms as Tekken. There is no standalone contraction alternative: a
+ * leading "'s" matches via the word branch (prefix + letter), as in the
+ * regex. */
+static int pretok_next_gpt4o(const char *s, int n) {
+    if (n <= 0) return 0;
+    int w = pretok_tekken_word(s, n);
+    if (w) return w + contraction_len_ci(s + w, n - w);
+    int d = pretok_digits13(s, n);
+    if (d) return d;
+    int p = pretok_next_punct_slash(s, n);
+    if (p) return p;
+    int sp = pretok_next_spaces(s, n);
+    if (sp) return sp;
+    int cp, adv = utf8_next(s, n, &cp);
+    (void)cp;
     return adv; /* fallback: single codepoint */
 }
 
@@ -1199,14 +1258,16 @@ int qwen_tokenize_should_use(const model_t *m) {
     return m->config.is_qwen || m->config.is_gpt2 || m->config.is_tekken ||
            m->config.is_gptneox || m->config.is_glm4_tok || m->config.is_spark25 ||
            m->config.is_granite || m->config.is_deepseek2 || m->config.is_deepseek41 ||
-           m->config.is_ergo || m->config.is_kimi_k2 || m->config.is_hieronymus || m->from_safetensors;
+           m->config.is_ergo || m->config.is_kimi_k2 || m->config.is_hieronymus ||
+           m->config.is_muse_glimmer || m->from_safetensors;
 }
 
 /* Initialize the Qwen tokenizer from model data */
 int qwen_tokenize_init(qwen_enc_t *enc, const model_t *m) {
     if (!g_maps_ready) build_maps();
 
-    enc->pretok_type = m->config.is_tekken ? QWEN_PRETOK_TEKKEN
+    enc->pretok_type = m->config.is_muse_glimmer ? QWEN_PRETOK_GPT4O
+                     : m->config.is_tekken ? QWEN_PRETOK_TEKKEN
                      : m->config.is_glm4_tok ? QWEN_PRETOK_GLM4
                      : m->config.is_spark25 ? QWEN_PRETOK_SPARK25
                      : m->config.is_granite ? QWEN_PRETOK_GPT2
@@ -1441,7 +1502,9 @@ int qwen_tokenize_encode_n(qwen_enc_t *enc, const char *text, int text_len, int 
 
         int q = pos;
         while (q < end && m2 < cap) {
-            int pl = (enc->pretok_type == QWEN_PRETOK_TEKKEN)
+            int pl = (enc->pretok_type == QWEN_PRETOK_GPT4O)
+                      ? pretok_next_gpt4o(text + q, end - q)
+                      : (enc->pretok_type == QWEN_PRETOK_TEKKEN)
                       ? pretok_next_tekken(text + q, end - q)
                       : (enc->pretok_type == QWEN_PRETOK_GLM4)
                       ? pretok_next_glm4(text + q, end - q)

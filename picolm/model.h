@@ -110,6 +110,7 @@ typedef struct {
      * 24/36/66/32/44/72 layer family. Every layer has both attention
      * and SSM (Mamba2), so is_attn_layer==1 on all layers. */
     int is_falcon_h1;
+    int is_muse_glimmer;  /* 1 if model architecture is muse-glimmer (Muse Glimmer 1.5) */
     int daughter_period;   /* context window (128); the forward slides it */
     /* general.architecture exactly as spelled in the GGUF ("" if unknown).
      * Only used for reporting: --list-kv already shows it, and the qprobe
@@ -224,6 +225,7 @@ typedef struct {
                                           * GGUF array, if one was present */
     int has_swa_pattern;                /* 1 if the array above was populated */
     int n_swa_pattern_len;              /* how many entries of swa_layer_bool are valid */
+    int rope_freq_base_swa_set;         /* parse-time: rope.freq_base_swa key was present */
 
     /* ---- GLM-5.3-Flash (glm5next / glm5-next) ----
      * Hybrid: KDA linear attention (34 layers) + absorbed NoPE MLA with DSA
@@ -484,6 +486,8 @@ typedef struct {
     const void *attn_gate_ssm;  /* SSM: [n_embd, value_dim] */
     const void *attn_gate;      /* Spark-X2.5: [n_embd, n_head] head-wise gate */
     gguf_type_t type_attn_gate; /* Spark-X2.5 attn_gate quant type */
+    const void *attn_gate_w;    /* Muse-Glimmer: [n_embd, n_heads*head_dim] attn gate (wqkv_gate) */
+    gguf_type_t type_attn_gate_w; /* Muse-Glimmer attn_gate_w quant type */
     /* MoE tensors (3D expert weights) */
     const void *ffn_gate_exps;      /* [n_embd, n_ff_exp, n_expert] */
     const void *ffn_up_exps;        /* [n_embd, n_ff_exp, n_expert] */
@@ -1548,6 +1552,10 @@ int    daughter_state_ensure(model_t *m);
 void   daughter_state_free(model_t *m);
 /* Falcon-H1: hybrid attn + Mamba2 (every layer) */
 float *model_forward_falconh1(model_t *m, int token, int pos);
+/* Muse Glimmer 1.5: dense SwiGLU + SWA/GQA + QK-norm + attention gate,
+ * per-token decode (see model_muse_glimmer.c). Prefill is the per-token
+ * loop in model_forward_prefill_range() for now. */
+float *model_forward_muse_glimmer(model_t *m, int token, int pos);
 float *model_forward_prefill_falconh1(model_t *m, const int *tokens,
                                       int n_tokens, int start_pos,
                                       volatile int *interrupt);

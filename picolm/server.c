@@ -3345,6 +3345,50 @@ static char *glm5_chat_build(cJSON *messages, const char *system_template,
     return cb_release(&b, out_len);
 }
 
+/* Muse Glimmer 1.5 ("muse-glimmer") chat template, single user turn
+ * (same template as the CLI's -pf in picolm.c):
+ *
+ *     <|start|>user<|message|>PROMPT<|eot|><|start|>assistant to=user<|message|>
+ */
+#define GLIMMER_PREFIX "<|start|>user<|message|>"
+#define GLIMMER_SUFFIX "<|start|>assistant to=user<|message|>"
+
+static char *glimmer_chat_build(cJSON *messages, const char *system_template) {
+    int n = cJSON_GetArraySize(messages);
+    chat_buf_t b; cb_init(&b);
+    if (!b.buf) return NULL;
+
+    if (system_template && *system_template) {
+        cb_append(&b, "<|start|>system<|message|>");
+        cb_append(&b, system_template);
+        cb_append(&b, "<|eot|>");
+    }
+
+    for (int i = 0; i < n; i++) {
+        cJSON *msg = cJSON_GetArrayItem(messages, i);
+        cJSON *role = cJSON_GetObjectItem(msg, "role");
+        cJSON *content = cJSON_GetObjectItem(msg, "content");
+        const char *rs = role ? cJSON_GetStringValue(role) : NULL;
+        if (!rs) continue;
+        if (strcmp(rs, "system") == 0) {
+            cb_append(&b, "<|start|>system<|message|>");
+            cb_append_json(&b, content);
+            cb_append(&b, "<|eot|>");
+        } else if (strcmp(rs, "assistant") == 0) {
+            cb_append(&b, GLIMMER_SUFFIX);
+            cb_append_json(&b, content);
+            cb_append(&b, "<|eot|>");
+        } else {
+            cb_append(&b, GLIMMER_PREFIX);
+            cb_append_json(&b, content);
+            cb_append(&b, "<|eot|>");
+        }
+    }
+
+    cb_append(&b, GLIMMER_SUFFIX);
+    return cb_release(&b, NULL);
+}
+
 /* Convert chat messages to a prompt string.
  * Qwen models get the chatml template (verified correct for instruct Qwen);
  * Granite 4.x gets its im-start/im-end chatml; Mistral/Ministral 3 gets the
@@ -3355,7 +3399,7 @@ static char *glm5_chat_build(cJSON *messages, const char *system_template,
 static char *chat_to_prompt(cJSON *messages, const char *system_template,
                             int is_qwen, int is_granite, int is_mistral3,
                             int is_deepseek2, int is_gemma4, int is_glm5, int enable_thinking,
-                            size_t *out_len) {
+                            int is_glimmer, size_t *out_len) {
     if (out_len) *out_len = 0;
     /* Only qwen_chatml_build() reports the true byte length (it may carry
      * interior NULs); the other builders use C strings. Fill *out_len from
@@ -3373,6 +3417,8 @@ static char *chat_to_prompt(cJSON *messages, const char *system_template,
         CHAT_LEN(deepseek2_chat_build(messages, system_template));
     if (is_gemma4)
         CHAT_LEN(gemma4_chat_build(messages, system_template));
+    if (is_glimmer)
+        CHAT_LEN(glimmer_chat_build(messages, system_template));
     if (is_glm5)
         CHAT_LEN(glm5_chat_build(messages, system_template, enable_thinking, out_len));
     size_t total_len = 0;
@@ -3709,7 +3755,8 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
                                      model->config.is_mistral3,
                                      model->config.is_deepseek2,
                                      model->config.is_gemma4,
-                                     model->config.is_glm5, enable_thinking, &prompt_len);
+                                     model->config.is_glm5, enable_thinking,
+                                     model->config.is_muse_glimmer, &prompt_len);
         if (!chat_prompt) {
             http_send(sock, 400, "application/json", "{\"error\":{\"message\":\"Failed to build prompt\"}}");
             cJSON_Delete(req);

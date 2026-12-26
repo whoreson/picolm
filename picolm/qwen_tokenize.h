@@ -19,6 +19,7 @@ enum {
     QWEN_PRETOK_DEEPSEEK3 = 5, /* DeepSeek V3: Spark2.5 patterns minus contractions */
     QWEN_PRETOK_ERGO    = 6, /* Amazon Ergo: GPT-2 BPE with ctrl tokens */
     QWEN_PRETOK_KIMI_K2 = 7, /* Kimi K2: vocab-only, no merges, custom pretok */
+    QWEN_PRETOK_GPT4O   = 8, /* GPT-4o / inkling2 (Muse Glimmer): tekken words + case-insensitive contractions, \p{N}{1,3} */
 };
 
 typedef struct {

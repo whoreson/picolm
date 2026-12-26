@@ -112,7 +112,7 @@ static int key_has_suffix(gguf_str_t s, const char *suffix) {
  * full_attention_interval) are matched separately on the raw key.
  * Returns a pointer to a static buffer when rewriting, else original. */
 static char arch_keybuf[256];
-static gguf_str_t arch_normalize_key(gguf_str_t key, int is_glm5, int is_sensenova, int is_qwen4, int is_deepseek41, int is_glm4moe, int is_hieronymus) {
+static gguf_str_t arch_normalize_key(gguf_str_t key, int is_glm5, int is_sensenova, int is_qwen4, int is_deepseek41, int is_glm4moe, int is_hieronymus, int is_muse_glimmer) {
     if (is_glm5 && key.len >= 10 && memcmp(key.str, "glm5-next.", 10) == 0) {
         size_t rest = key.len - 9; /* "glm5-next." -> "glm5next." loses 1 char */
         if (rest < sizeof(arch_keybuf) - 1) {
@@ -230,6 +230,39 @@ static gguf_str_t arch_normalize_key(gguf_str_t key, int is_glm5, int is_senseno
         else if (strncmp(suffix, "vocab_size", 10) == 0) is_generic = 1;
         if (is_generic) {
             size_t rest = key.len - 11;
+            if (rest < sizeof(arch_keybuf) - 6) {
+                memcpy(arch_keybuf, "llama.", 6);
+                memcpy(arch_keybuf + 6, suffix, rest);
+                arch_keybuf[6 + rest] = 0;
+                gguf_str_t out; out.str = arch_keybuf; out.len = 6 + rest;
+                return out;
+            }
+        }
+    }
+    /* Muse Glimmer 1.5 ("muse-glimmer."): generic keys -> "llama." so the
+     * standard matchers handle them. Exact-length guards where a prefix
+     * would over-match: embedding_length, head_count vs head_count_kv,
+     * rope.freq_base vs rope.freq_base_swa. attention.value_length is
+     * deliberately NOT rewritten (no generic handler; dedicated matcher
+     * asserts it equals head_dim). final_logit_softcapping, logit_scale
+     * and rope.freq_base_swa likewise pass through for dedicated matchers.
+     * sliding_window / sliding_window_pattern pass through (suffix-based). */
+    if (is_muse_glimmer && key.len >= 13 && memcmp(key.str, "muse-glimmer.", 13) == 0) {
+        const char *suffix = key.str + 13;
+        int is_generic = 0;
+        if (strncmp(suffix, "block_count", 11) == 0 && key.len == 13 + 11) is_generic = 1;
+        else if (strncmp(suffix, "context_length", 14) == 0 && key.len == 13 + 14) is_generic = 1;
+        else if (strncmp(suffix, "embedding_length", 16) == 0 && key.len == 13 + 16) is_generic = 1;
+        else if (strncmp(suffix, "feed_forward_length", 19) == 0 && key.len == 13 + 19) is_generic = 1;
+        else if (strncmp(suffix, "attention.head_count_kv", 23) == 0 && key.len == 13 + 23) is_generic = 1;
+        else if (strncmp(suffix, "attention.head_count", 20) == 0 && key.len == 13 + 20) is_generic = 1;
+        else if (strncmp(suffix, "attention.key_length", 20) == 0 && key.len == 13 + 20) is_generic = 1;
+        else if (strncmp(suffix, "attention.layer_norm_rms_epsilon", 30) == 0 && key.len == 13 + 30) is_generic = 1;
+        else if (strncmp(suffix, "rope.freq_base", 14) == 0 && key.len == 13 + 14) is_generic = 1;
+        else if (strncmp(suffix, "rope.dimension_count", 20) == 0 && key.len == 13 + 20) is_generic = 1;
+        else if (strncmp(suffix, "vocab_size", 10) == 0 && key.len == 13 + 10) is_generic = 1;
+        if (is_generic) {
+            size_t rest = key.len - 13;
             if (rest < sizeof(arch_keybuf) - 6) {
                 memcpy(arch_keybuf, "llama.", 6);
                 memcpy(arch_keybuf + 6, suffix, rest);
@@ -1502,6 +1535,7 @@ int parse_gguf(model_t *m, int max_seq_len) {
     memset(cfg->swa_layer_bool, 0, sizeof(cfg->swa_layer_bool));
     cfg->has_swa_pattern = 0;
     cfg->n_swa_pattern_len = 0;
+    cfg->rope_freq_base_swa_set = 0;
     cfg->rope_freq_base_swa = 10000.0f;
     cfg->f_attention_scale = 0.0f;  /* 0 = use 1/sqrt(head_dim) default */
     cfg->n_altup = 0;
@@ -1524,7 +1558,7 @@ int parse_gguf(model_t *m, int max_seq_len) {
         /* Canonicalise "glm5-next." prefix to "glm5next." so the str_eq
          * chains below only need one spelling. No-op for other arches and
          * for the already-canonical "glm5next." spelling. */
-        key = arch_normalize_key(key, cfg->is_glm5, cfg->is_sensenova_loop, cfg->is_qwen4, cfg->is_deepseek41, cfg->is_glm4moe, cfg->is_hieronymus);
+        key = arch_normalize_key(key, cfg->is_glm5, cfg->is_sensenova_loop, cfg->is_qwen4, cfg->is_deepseek41, cfg->is_glm4moe, cfg->is_hieronymus, cfg->is_muse_glimmer);
 
         if (str_eq(key, "general.architecture")) {
             int dummy;
@@ -1651,6 +1685,13 @@ int parse_gguf(model_t *m, int max_seq_len) {
                     cfg->is_falcon_h1 = 1;
                     cfg->has_ssm = 1;
                     cfg->rope_type = 1;
+                }
+                /* Muse Glimmer 1.5: "muse-glimmer" (dense SwiGLU, SWA/GQA,
+                 * QK-norm, attention gate; pairwise RoPE -- conversion
+                 * unpermuted Q/K). */
+                if (arch.len == 12 && memcmp(arch.str, "muse-glimmer", 12) == 0) {
+                    cfg->is_muse_glimmer = 1;
+                    cfg->rope_type = 0;
                 }
             } else {
                 skip_meta_value(&r, vtype, &dummy);
@@ -2696,6 +2737,15 @@ int parse_gguf(model_t *m, int max_seq_len) {
                      * selects it via QWEN_PRETOK_DEEPSEEK_V3 in qwen_tokenize.c. */
                     m->tok_unknown_model = 0;
                     m->tok_space_marker = 0; /* literal space, GPT-2 BPE */
+                } else if (pre.len == 8 && strncmp(pre.str, "inkling2", 8) == 0) {
+                    /* Muse Glimmer 1.5: GPT-2 byte-level BPE with the GPT-4o
+                     * pretokenizer, ignore_merges (llama-vocab.cpp: pre ==
+                     * "inkling2" -> LLAMA_VOCAB_PRE_TYPE_GPT4O,
+                     * clean_spaces=false, ignore_merges=true). Handled by
+                     * qwen_tokenize.c (QWEN_PRETOK_GPT4O). */
+                    m->tok_space_marker = 0; /* literal space */
+                    cfg->tok_ignore_merges = 1;
+                    m->tok_unknown_model = 0;
                 } else if (pre.len == 7 && strncmp(pre.str, "kimi-k2", 7) == 0) {
                     /* Kimi K2: GPT-2 BPE vocab-only tokenizer (no merges).
                      * Each pretokenized chunk maps directly to a vocab entry.
@@ -2811,6 +2861,20 @@ int parse_gguf(model_t *m, int max_seq_len) {
             } else if (v != 1.0f) {
                 fprintf(stderr, "WARN: granite.residual_scale=%g is not supported; ignoring\n", v);
             }
+        } else if (cfg->is_muse_glimmer && str_eq(key, "muse-glimmer.final_logit_softcapping")) {
+            if (vtype == GGUF_META_FLOAT32) cfg->f_final_logit_softcapping = read_f32(&r);
+            else skip_meta_value_warn(&r, vtype, key.str);
+        } else if (cfg->is_muse_glimmer && str_eq(key, "muse-glimmer.logit_scale")) {
+            if (vtype == GGUF_META_FLOAT32) cfg->logit_scale = read_f32(&r);
+            else skip_meta_value_warn(&r, vtype, key.str);
+        } else if (cfg->is_muse_glimmer && str_eq(key, "muse-glimmer.rope.freq_base_swa")) {
+            if (vtype == GGUF_META_FLOAT32) { cfg->rope_freq_base_swa = read_f32(&r); cfg->rope_freq_base_swa_set = 1; }
+            else skip_meta_value_warn(&r, vtype, key.str);
+        } else if (cfg->is_muse_glimmer && str_eq(key, "muse-glimmer.attention.value_length")) {
+            /* No generic handler: reference asserts head_k == head_v. */
+            int dummy; int v = (int)skip_meta_value(&r, vtype, &dummy);
+            if (cfg->head_dim > 0 && v != cfg->head_dim)
+                fprintf(stderr, "WARN: muse-glimmer attention.value_length=%d != head_dim=%d\n", v, cfg->head_dim);
         } else {
             int dummy; skip_meta_value(&r, vtype, &dummy);
         }
@@ -2951,6 +3015,19 @@ int parse_gguf(model_t *m, int max_seq_len) {
         /* SWA: period 5, window 512. SWA layers use freq_base=10000 */
         cfg->swa_period = 5;
         cfg->rope_freq_base_swa = 10000.0f;
+    }
+
+    /* Muse Glimmer 1.5 defaults */
+    if (cfg->is_muse_glimmer) {
+        if (cfg->n_kv_heads <= 0) cfg->n_kv_heads = cfg->n_heads;
+        if (cfg->rope_freq_base <= 0) cfg->rope_freq_base = 500000.0f;
+        if (cfg->rope_dim <= 0) cfg->rope_dim = cfg->head_dim;
+        cfg->rope_type = 0; /* pairwise/NORM: conversion unpermuted Q/K */
+        /* Fallback only when the GGUF gave no explicit pattern; the
+         * explicit sliding_window_pattern in the shipped GGUF wins. */
+        cfg->swa_period = 4;
+        if (!cfg->rope_freq_base_swa_set && cfg->rope_freq_base > 0)
+            cfg->rope_freq_base_swa = cfg->rope_freq_base;
     }
 
     /* Amazon Ergo defaults */
@@ -3265,8 +3342,9 @@ int parse_gguf(model_t *m, int max_seq_len) {
                 } else if (strcmp(suffix, "post_attention_norm.weight") == 0) {
                     /* Standard models (Llama, Qwen2/3/3.5/3.6): this is the
                      * FFN pre-norm (alias for ffn_norm).
-                     * Gemma-3n: separate attention post-norm (ffn_norm exists too). */
-                    if (cfg->is_gemma3n) {
+                     * Gemma-3n / Muse-Glimmer: separate attention post-norm
+                     * (ffn_norm exists too). */
+                    if (cfg->is_gemma3n || cfg->is_muse_glimmer) {
                         lw->attn_post_norm = ptr; lw->type_attn_post_norm = qtype;
                     } else {
                         lw->post_attn_norm = ptr; lw->type_post_attn_norm = qtype;
@@ -3404,7 +3482,11 @@ int parse_gguf(model_t *m, int max_seq_len) {
                      * Stored as [n_embd, conv_dim + value_dim], split at load. */
                     lw->attn_qkv_gate = ptr; lw->type_attn_qkv_gate = qtype;
                 } else if (strcmp(suffix, "attn_gate.weight") == 0) {
-                    if (cfg->is_spark25) {
+                    if (cfg->is_muse_glimmer) {
+                        /* Muse-Glimmer: [n_embd, n_heads*head_dim] gate
+                         * (wqkv_gate), distinct from Spark's head-wise gate. */
+                        lw->attn_gate_w = ptr; lw->type_attn_gate_w = qtype;
+                    } else if (cfg->is_spark25) {
                         /* Spark-X2.5: [n_embd, n_head] head-wise gate */
                         lw->attn_gate = ptr; lw->type_attn_gate = qtype;
                     } else {
