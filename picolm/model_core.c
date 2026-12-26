@@ -7065,7 +7065,8 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
         g_is_prefill = 0;
         return m->state.logits;
     }
-    /* Falcon-H1: per-token prefill (Mamba2 recurrence is inherently sequential) */
+    /* Falcon-H1: batched prefill (projections batched; the Mamba2 core
+     * runs serially per token -- see model_falconh1.c) */
     if (m->config.is_falcon_h1) {
         return model_forward_prefill_falconh1(m, tokens, n_tokens, start_pos, interrupt);
     }
