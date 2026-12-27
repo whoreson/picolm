@@ -6083,8 +6083,13 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
              *     rope_half to index the SWA table reads a quarter of the way
              *     into each entry and then walks off the end of the buffer.
              * The CPU reference in model_core.c does exactly this too
-             * (rope_half_i / cos_pos_i in model_forward). */
-            {
+             * (rope_half_i / cos_pos_i in model_forward).
+             * Muse-Glimmer: global layers (n_swa_layer[l] == 0) are NoPE
+             * (upstream rope_pattern = is_swa_impl); skip RoPE entirely
+             * there, as in model_muse_glimmer.c. */
+            if (c->is_muse_glimmer && c->n_swa_layer[l] == 0) {
+                /* NoPE: leave Q/K unrotated. */
+            } else {
                 int is_swa = c->n_swa_layer[l] > 0;
                 int rope_half_i = is_swa
                     ? (c->rope_dim_swa > 0 ? c->rope_dim_swa : rope_dim) / 2
@@ -7156,8 +7161,11 @@ after_qkv:
 
         /* RoPE: per-layer SWA/global selection. Same two rules as the decode
          * path above: n_swa_layer[l] decides which table, and the two tables
-         * can have different per-position widths (Spark-X2.5 rope_dim_swa). */
-        {
+         * can have different per-position widths (Spark-X2.5 rope_dim_swa).
+         * Muse-Glimmer: global layers are NoPE -- skip RoPE there. */
+        if (c->is_muse_glimmer && c->n_swa_layer[l] == 0) {
+            /* NoPE: leave Q/K unrotated. */
+        } else {
             int is_swa = c->n_swa_layer[l] > 0;
             int rope_half_i = is_swa
                 ? (c->rope_dim_swa > 0 ? c->rope_dim_swa : rope_dim) / 2

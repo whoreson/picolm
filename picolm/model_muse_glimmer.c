@@ -8,7 +8,7 @@
  *   1. token_embd, then a weightless RMSNorm (eps rms_norm_eps), no sqrt(dim)
  *      scaling.
  *   2. Per layer: attn_norm -> Q/K/V -> per-head QK RMSNorm -> RoPE
- *      (SWA table iff n_swa_layer[l] > 0) -> KV store -> attention_decode
+ *      (SWA layers only; global layers are NoPE) -> KV store -> attention_decode
  *      (scale 1/sqrt(head_dim), gctx.n_swa = n_swa_layer[l]).
  *      Attention gate: sigmoid(attn_gate_w @ attn_normed_input) -- the
  *      pre-QKV normed input, saved in s->xb -- multiplied into the
@@ -195,10 +195,12 @@ float *model_forward_muse_glimmer(model_t *m, int token, int pos) {
                 rmsnorm(s->xb2 + h * head_dim, s->xb2 + h * head_dim, knw, head_dim, rms_norm_eps);
         }
 
-        /* RoPE: SWA table iff this layer is SWA (n_swa_layer is the
-         * single source of truth, resolved at load). */
-        {
-            int use_swa = (c->n_swa_layer[l] > 0 && s->rope_cos_swa && s->rope_sin_swa);
+        /* RoPE: SWA (local) layers only. Global layers
+         * (n_swa_layer[l] == 0) are NoPE -- upstream sets
+         * rope_pattern = is_swa_impl, so build_rope is a no-op there.
+         * Applying RoPE to them (even with the global table) ruins PPL. */
+        if (c->n_swa_layer[l] > 0) {
+            int use_swa = (s->rope_cos_swa && s->rope_sin_swa);
             const float *lcos = (use_swa ? s->rope_cos_swa : s->rope_cos) + (size_t)pos * half_dim;
             const float *lsin = (use_swa ? s->rope_sin_swa : s->rope_sin) + (size_t)pos * half_dim;
             rope(s->q, s->xb2, head_dim, n_heads, n_kv_heads, lcos, lsin, c->rope_type, half_dim);
@@ -433,8 +435,8 @@ static void mg_qknorm_task(int idx, void *ctxp) {
                     ctx->knw, ctx->head_dim, ctx->eps);
 }
 
-/* Per-token RoPE + KV store. Mirrors the decode forward: SWA RoPE table
- * iff n_swa_layer[l] > 0, K/V rotated into the Hadamard domain before
+/* Per-token RoPE + KV store. Mirrors the decode forward: RoPE only on
+ * SWA layers (global layers are NoPE), K/V rotated into the Hadamard domain before
  * quantization when the corresponding -khad/-vhad flag is on. */
 typedef struct {
     run_state_t *s;
@@ -451,11 +453,14 @@ static void mg_rope_kv_task(int bi, void *ctxp) {
     float *q_pos = x->q_batch + (size_t)bi * x->q_dim;
     float *k_pos = x->k_batch + (size_t)bi * x->kv_dim;
     float *v_pos = x->v_batch + (size_t)bi * x->kv_dim;
-    int use_swa = (x->c->n_swa_layer[x->layer] > 0 && s->rope_cos_swa && s->rope_sin_swa);
-    const float *cos_pos = (use_swa ? s->rope_cos_swa : s->rope_cos) + (size_t)pos * x->rope_half;
-    const float *sin_pos = (use_swa ? s->rope_sin_swa : s->rope_sin) + (size_t)pos * x->rope_half;
-    rope(q_pos, k_pos, x->head_dim, x->n_heads, x->n_kv, cos_pos, sin_pos,
-         x->c->rope_type, x->rope_half);
+    if (x->c->n_swa_layer[x->layer] > 0) {
+        /* SWA (local) layers only; global layers are NoPE (see decode). */
+        int use_swa = (s->rope_cos_swa && s->rope_sin_swa);
+        const float *cos_pos = (use_swa ? s->rope_cos_swa : s->rope_cos) + (size_t)pos * x->rope_half;
+        const float *sin_pos = (use_swa ? s->rope_sin_swa : s->rope_sin) + (size_t)pos * x->rope_half;
+        rope(q_pos, k_pos, x->head_dim, x->n_heads, x->n_kv, cos_pos, sin_pos,
+             x->c->rope_type, x->rope_half);
+    }
 
     uint8_t *kp = x->kcl + (size_t)pos * s->kv_row_size_k;
     if (s->kv_hadamard_k && s->kv_type_k != KV_CACHE_F16)
