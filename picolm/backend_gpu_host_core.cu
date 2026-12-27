@@ -1813,6 +1813,26 @@ kquant_gemv_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
      * quantize with picolm_quantize_q8_0 and run the dedicated GEMV.
      * Everything else below quantizes Q8_K (256-value super-blocks). */
     if (which == 20) {
+        /* TODO: this branch ignores `quantize`. IQ4_NL activations are Q8_0
+         * (32-value blocks), not Q8_K, so it re-quantises into the shared
+         * ctx->q8_xq / ctx->q8_xd buffers unconditionally. That is only
+         * correct because no caller currently passes quantize == 0 for
+         * which == 20: kquant_which() excludes IQ4_NL, kquant_gemv_shared()
+         * rejects any set containing it, and the SwiGLU fuse only accepts
+         * which 2..6. If a shared-quantise caller ever routes an IQ4_NL
+         * tensor through here with quantize == 0, this clobbers the Q8_K
+         * activation the other GEMVs are about to read. Fix by giving the
+         * Q8_0 quantise its own scratch (or quantising only when the
+         * buffer is not already Q8_0 for this x). Warn once if it happens. */
+        if (!quantize) {
+            static int warned = 0;
+            if (!warned) {
+                warned = 1;
+                fprintf(stderr,
+                    "WARNING: kquant_gemv_dev IQ4_NL called with quantize=0: "
+                    "re-quantising into the shared Q8_K buffers, see TODO above\n");
+            }
+        }
         if (I % 32 != 0) return 0;
         if (x_stride > 0 && x_stride != I) return 0;
         const int n_blocks = I / 32;
