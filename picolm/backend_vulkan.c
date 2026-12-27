@@ -3933,7 +3933,9 @@ int picolm_gpu_w4a16_matmul(picolm_gpu_tensor_t *t, float *y, const float *x,
 // Current state:
 // - prefill (F16 KV): attn_prefill_f16vk.spv (active)
 // - prefill (F32 pipe): attn_prefill_vk.spv (fallback, KAVERI)
-// - decode: attn_decode_vk.spv (disabled, returns 0)
+// - decode: attn_decode_vk.spv (active; blocked online softmax, arbitrary
+//   context length -- the old scores[512] version overflowed at pos >= 512
+//   on global layers)
 //
 // TODO(quant_kv): Vulkan attention shaders only support F16 KV cache reads.
 // All shaders (attn_prefill_f16vk, attn_prefill_vk, attn_decode_vk) treat
@@ -3954,7 +3956,7 @@ int picolm_gpu_attention_decode_dev(float *xb_out_dev, const float *q_dev,
                                      int hd, int msl, int device, int n_swa) {
     if (device != 0 || !G.pipe_attn_dec) return 0;
     if (nh % nkh != 0) return 0;  // must be uniform GQA
-    if (hd > 128) return 0;       // scores[] array limit
+    if (hd > 128) return 0;       // acc[128] array limit
 
     // Descriptor bindings: Q, KV_K(F16), KV_V(F16), OUT
     VkDescriptorBufferInfo qbi = desc_buf_info(q_dev);
@@ -4026,6 +4028,7 @@ int picolm_gpu_attention_prefill_dev(float *xb_out_dev, const float *q_dev,
                                       int nh, int nkh, int hd,
                                       int msl, int device, int n_swa) {
     if (device != 0 || nt < 1) return 0;
+    if (hd > 128) return 0;       // acc[128] array limit in both prefill shaders
 
     // Try F16 KV-cache path first (reads from KV cache, not F32 pipe buffers)
     if (G.shader_attn_f16 && G.kv_k_buf && G.kv_v_buf) {
@@ -4157,6 +4160,7 @@ int picolm_gpu_attention_prefill_f32kv(float *xb_out_dev, const float *q_dev,
                                         int sp, int nt, int nh, int nkh,
                                         int hd, int device, int n_swa) {
     if (!G.ready || !G.shader_attn_prefill || device != 0 || nt < 1) return 0;
+    if (hd > 128) return 0;       // acc[128] array limit in attn_prefill_vk.comp
 
     VkDescriptorBufferInfo qbi = desc_buf_info(q_dev);
     VkDescriptorBufferInfo obbi = desc_buf_info(xb_out_dev);

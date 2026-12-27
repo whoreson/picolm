@@ -80,49 +80,58 @@ void main() {
     // win_start is 0 for every non-SWA layer/model (n_swa == 0), which is
     // exactly the old, pre-SWA behavior -- strict no-op for those.
     int win_start = (p.n_swa > 0) ? max(0, p.pos - p.n_swa + 1) : 0;
-    int n_kv = p.pos - win_start + 1;
 
-    float max_sc = -1e20f;
-    float scores[512];
-
-    // Q @ K^T pass
-    for (int ti = win_start; ti <= p.pos; ti++) {
-        int si = ti - win_start; // scores[]/acc index, always 0-based
-        float s = 0.0f;
-        for (int d = 0; d < hd; d++) {
-            int f16_idx = kv_base + ti * kv_row + kvh * hd + d;
-            uint packed = kv_k_data[f16_idx >> 1];
-            uint f16val = ((f16_idx & 1) != 0) ? (packed >> 16) : (packed & 0xFFFFu);
-            s += q_data[q_off + d] * u16tof32(f16val);
-        }
-        s *= p.inv_sqrt_hd;
-        scores[si] = s;
-        if (s > max_sc) max_sc = s;
-    }
-
-    // Softmax (two-pass: max-then-exp)
-    float sum_exp = 0.0f;
-    for (int si = 0; si < n_kv; si++) {
-        scores[si] = exp(scores[si] - max_sc);
-        sum_exp += scores[si];
-    }
-    if (sum_exp < 1e-10f) sum_exp = 1e-10f;
-    float inv_sum = 1.0f / sum_exp;
-
-    // Weighted V accumulation
+    // Blocked online softmax. The previous version kept all n_kv scores in
+    // a fixed scores[512]; that only held for SWA layers (window 2048 was
+    // not the binding constraint -- the array was) and, worse, for global
+    // layers win_start == 0 so ANY decode at pos >= 512 wrote past the
+    // array (UB; in practice corrupting the neighbouring acc[] local).
+    // Tiles of 256 keep the tile array bounded for arbitrary context
+    // lengths; acc/l are rescaled whenever the running max increases.
+    const int TILE = 256;
+    float scores[TILE];
     float acc[128];
     for (int d = 0; d < hd; d++) acc[d] = 0.0f;
+    float run_max = -1e20f;
+    float run_sum = 0.0f;
 
-    for (int ti = win_start; ti <= p.pos; ti++) {
-        int si = ti - win_start;
-        float e = scores[si];
-        for (int d = 0; d < hd; d++) {
-            int f16_idx = kv_base + ti * kv_row + kvh * hd + d;
-            uint packed = kv_v_data[f16_idx >> 1];
-            uint f16val = ((f16_idx & 1) != 0) ? (packed >> 16) : (packed & 0xFFFFu);
-            acc[d] += e * u16tof32(f16val);
+    for (int t0 = win_start; t0 <= p.pos; t0 += TILE) {
+        int t1 = min(p.pos, t0 + TILE - 1);
+        int n_tile = t1 - t0 + 1;
+        float tile_max = -1e20f;
+        for (int si = 0; si < n_tile; si++) {
+            int ti = t0 + si;
+            float s = 0.0f;
+            for (int d = 0; d < hd; d++) {
+                int f16_idx = kv_base + ti * kv_row + kvh * hd + d;
+                uint packed = kv_k_data[f16_idx >> 1];
+                uint f16val = ((f16_idx & 1) != 0) ? (packed >> 16) : (packed & 0xFFFFu);
+                s += q_data[q_off + d] * u16tof32(f16val);
+            }
+            s *= p.inv_sqrt_hd;
+            scores[si] = s;
+            if (s > tile_max) tile_max = s;
         }
+        float new_max = max(run_max, tile_max);
+        float rescale = (run_max > -1e19f) ? exp(run_max - new_max) : 0.0f;
+        for (int d = 0; d < hd; d++) acc[d] *= rescale;
+        run_sum *= rescale;
+        for (int si = 0; si < n_tile; si++) {
+            int ti = t0 + si;
+            float e = exp(scores[si] - new_max);
+            run_sum += e;
+            for (int d = 0; d < hd; d++) {
+                int f16_idx = kv_base + ti * kv_row + kvh * hd + d;
+                uint packed = kv_v_data[f16_idx >> 1];
+                uint f16val = ((f16_idx & 1) != 0) ? (packed >> 16) : (packed & 0xFFFFu);
+                acc[d] += e * u16tof32(f16val);
+            }
+        }
+        run_max = new_max;
     }
+
+    if (run_sum < 1e-10f) run_sum = 1e-10f;
+    float inv_sum = 1.0f / run_sum;
 
     // Normalize and write output
     for (int d = 0; d < hd; d++) {

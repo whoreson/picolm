@@ -25,30 +25,45 @@ void main() {
     // win_start == 0 for every non-SWA layer/model (n_swa == 0), which is
     // the pre-SWA, full causal behavior -- strict no-op for those.
     int win_start = (p.n_swa > 0) ? max(0, qi - p.n_swa + 1) : 0;
-    float scores[256]; int valid = 0;
-    float max_sc = -1e20f;
-    for (int ti = win_start; ti < nt; ti++) {
-        // Causal mask: only attend to tokens <= qi
-        if (ti > qi) break;
-        float s = 0.0f;
-        int k_off = ti * kv_stride + kvh * hd;
-        for (int d = 0; d < hd; d++) s += q_data[q_off + d] * kv_k_data[k_off + d];
-        s *= p.inv_sqrt_hd;
-        scores[ti] = s;
-        if (s > max_sc) max_sc = s;
-        valid = ti + 1;
-    }
-    float acc[64];
+    // Blocked online softmax, same pattern as attn_decode_vk.comp: the old
+    // version kept every score in scores[256] indexed by absolute ti (so
+    // any chunk > 256 tokens overflowed) and used acc[64] (hd > 64, e.g.
+    // Glimmer's 128, overflowed). Tiles of 256 bound the score array for
+    // arbitrary chunk sizes; acc is sized for hd <= 128.
+    const int TILE = 256;
+    float scores[TILE];
+    float acc[128];
     for (int d = 0; d < hd; d++) acc[d] = 0.0f;
-    float sum_exp = 0.0f;
-    for (int ti = win_start; ti < valid; ti++) {
-        float e = exp(scores[ti] - max_sc);
-        sum_exp += e;
-        int v_off = ti * kv_stride + kvh * hd;
-        for (int d = 0; d < hd; d++) acc[d] += e * kv_v_data[v_off + d];
+    float run_max = -1e20f;
+    float run_sum = 0.0f;
+    for (int t0 = win_start; t0 <= qi; t0 += TILE) {
+        int t1 = min(qi, t0 + TILE - 1);
+        int n_tile = t1 - t0 + 1;
+        float tile_max = -1e20f;
+        for (int si = 0; si < n_tile; si++) {
+            int ti = t0 + si;
+            float s = 0.0f;
+            int k_off = ti * kv_stride + kvh * hd;
+            for (int d = 0; d < hd; d++) s += q_data[q_off + d] * kv_k_data[k_off + d];
+            s *= p.inv_sqrt_hd;
+            scores[si] = s;
+            if (s > tile_max) tile_max = s;
+        }
+        float new_max = max(run_max, tile_max);
+        float rescale = (run_max > -1e19f) ? exp(run_max - new_max) : 0.0f;
+        for (int d = 0; d < hd; d++) acc[d] *= rescale;
+        run_sum *= rescale;
+        for (int si = 0; si < n_tile; si++) {
+            int ti = t0 + si;
+            float e = exp(scores[si] - new_max);
+            run_sum += e;
+            int v_off = ti * kv_stride + kvh * hd;
+            for (int d = 0; d < hd; d++) acc[d] += e * kv_v_data[v_off + d];
+        }
+        run_max = new_max;
     }
-    if (sum_exp > 0.0f) {
-        float inv = 1.0f / sum_exp;
+    if (run_sum > 0.0f) {
+        float inv = 1.0f / run_sum;
         int o_off = qi * q_stride + h * hd;
         for (int d = 0; d < hd; d++) xb_out[o_off + d] = acc[d] * inv;
     }
