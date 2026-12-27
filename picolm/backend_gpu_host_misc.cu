@@ -936,7 +936,7 @@ attn_decode_dispatch(float *xb_dev, const float *q_dev,
          * a sweep at 8 KV heads gave 48 splits as the best (3k keys 36.3 ->
          * 32.5 us, 6k keys 64.1 -> 52.3 us per layer, against 30). Not
          * re-derived on anything else: whoever enables this kernel on a wider
-         * device (it is F16-KV only) should re-measure. */
+         * device should re-measure. */
         int eff_kv = n_kv_heads * (kv_mul > 12 ? 2 : 1);
         n_splits = (384 + eff_kv - 1) / eff_kv;
         if (n_splits > (total_kv + 15) / 16) n_splits = (total_kv + 15) / 16;
@@ -984,12 +984,17 @@ attn_decode_dispatch(float *xb_dev, const float *q_dev,
     dim3 grid_split((unsigned)n_kv_heads, (unsigned)n_splits, 1);
     if (warp_kernel) {
         gpu_dispatch_print("attn_decode_warp");
-        picolm_gpu_attention_decode_warp_launch(grid_split, ctx->stream,
+        /* 0: no kernel case for this kv_mul/head_dim (attn_decode_warp_ok
+         * should have ruled that out); nothing was launched. */
+        if (!picolm_gpu_attention_decode_warp_launch(grid_split, ctx->stream,
             partial_max, partial_sum, partial_acc,
             q_dev, g_kv_k_dev[device], g_kv_v_dev[device],
             layer_ordinal, pos, n_heads, n_kv_heads, head_dim, max_seq_len,
             kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_splits, chunk_size, n_swa, kv_type,
-            t_start, pos + 1, n_splits, 0, kv_pos_stride_v_bytes, kv_type_v);
+            t_start, pos + 1, n_splits, 0, kv_pos_stride_v_bytes, kv_type_v)) {
+            picolm_gpu_prof_end(_ps_split);
+            return 0;
+        }
     } else
     picolm_gpu_attention_decode_split_kernel<<<grid_split, 256, (unsigned)shared_bytes, ctx->stream>>>(
         partial_max, partial_sum, partial_acc,

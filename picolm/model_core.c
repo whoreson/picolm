@@ -2873,7 +2873,7 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                          * picolm_prefill_ubatch(), which caches on first call. */
                         /* MoE: the experts are streamed once per ubatch. Volta: the
                          * prefill GEMMs dequantise each weight to fp16 once per
-                         * ubatch (picolm_h16_gemm_volta), so dense models gain too
+                         * ubatch (picolm_h16_gemm_volta_t), so dense models gain too
                          * (Qwen3.6-27B 1585 tokens: 473 -> 527 tok/s). */
                         if (c->has_moe || picolm_gpu_device_has_hmma(device)) picolm_prefill_ubatch_set_default(2048);
                         /* Compute KV cache sizes matching CPU allocation */

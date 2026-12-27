@@ -2050,7 +2050,7 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
 
     /* Volta prefill (has_hmma, S >= PICOLM_H16_MIN, default 128): the weights are
      * dequantised to fp16 once per call, the activations converted to fp16, and one
-     * dense tensor-core GEMM (picolm_h16_gemm_volta) does the product. The fused
+     * dense tensor-core GEMM (picolm_h16_gemm_volta_t) does the product. The fused
      * kernels below decode every weight once per 128-token tile. Q4_K/Q5_K/Q6_K/
      * Q8_0/IQ3_S (and the IQ grid types/IQ4_NL for glm4moe experts);
      * PICOLM_H16_GEMM=0 keeps the fused kernels. */
