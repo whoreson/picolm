@@ -1262,8 +1262,105 @@ int qwen_tokenize_should_use(const model_t *m) {
            m->config.is_muse_glimmer || m->from_safetensors;
 }
 
+/* ---- Special-token prefix trie ----
+ *
+ * The old encode_n() scan compared every input position against every
+ * special token with memcmp(): O(text_len * n_spec). Glimmer ships 2048
+ * type-3/4 tokens (mostly <|reserved_token_NNNN|>), so tokenizing the
+ * 967 KB longprompt was ~2e9 memcmp calls -- 6.6 s measured, ~55% of it
+ * inside libc __memcmp (perf), the rest loop overhead in encode_n.
+ * Same class of fix as e44cc9b3f for the SPM tokenizer: index instead of
+ * scanning. A byte trie over the special-token strings makes both
+ * lookups O(walk length): longest match at a position, and "does a
+ * special token start here". Most bytes have no root child, so the
+ * next-special scan is effectively O(text_len).
+ *
+ * Semantics preserved exactly: at a position, the LONGEST special token
+ * wins, and on a length tie the first one in `spec` order wins (the old
+ * `l > slen` test); the next-special scan finds the earliest starting
+ * position, regardless of which token matches there. Empty strings are
+ * skipped: they never won a longest-match, and no GGUF vocab has one. */
+static int spec_trie_ensure_node(qwen_enc_t *enc, int want) {
+    if (want < enc->spec_n_nodes) return 0;
+    int cap = enc->spec_n_nodes ? enc->spec_n_nodes : 1024;
+    while (cap <= want) cap *= 2;
+    struct qwen_spec_node *np = (struct qwen_spec_node *)
+        realloc(enc->spec_nodes, (size_t)cap * sizeof(*np));
+    if (!np) return -1;
+    for (int i = enc->spec_n_nodes; i < cap; i++) { np[i].first_edge = -1; np[i].term_id = -1; }
+    enc->spec_nodes = np;
+    return 0;
+}
+static int spec_trie_ensure_edge(qwen_enc_t *enc, int want) {
+    if (want < enc->spec_n_edges) return 0;
+    int cap = enc->spec_n_edges ? enc->spec_n_edges : 1024;
+    while (cap <= want) cap *= 2;
+    struct qwen_spec_edge *ep = (struct qwen_spec_edge *)
+        realloc(enc->spec_edges, (size_t)cap * sizeof(*ep));
+    if (!ep) return -1;
+    enc->spec_edges = ep;
+    return 0;
+}
+static int spec_trie_child(const qwen_enc_t *enc, int node, unsigned char byte) {
+    for (int e = enc->spec_nodes[node].first_edge; e >= 0; e = enc->spec_edges[e].next)
+        if (enc->spec_edges[e].byte == byte) return enc->spec_edges[e].child;
+    return -1;
+}
+static int spec_trie_build(qwen_enc_t *enc) {
+    for (int b = 0; b < 256; b++) enc->spec_first[b] = -1;
+    enc->spec_n_nodes = 0; enc->spec_n_edges = 0;
+    if (spec_trie_ensure_node(enc, 0) != 0) return -1;
+    enc->spec_n_nodes = 1;
+    for (int si = 0; si < enc->n_spec; si++) {
+        int id = enc->spec[si];
+        int len = enc->vocab_len[id];
+        if (len <= 0) continue;
+        int node = 0;
+        for (int i = 0; i < len; i++) {
+            unsigned char byte = (unsigned char)enc->vocab[id][i];
+            int child = spec_trie_child(enc, node, byte);
+            if (child < 0) {
+                if (spec_trie_ensure_node(enc, enc->spec_n_nodes) != 0) return -1;
+                if (spec_trie_ensure_edge(enc, enc->spec_n_edges) != 0) return -1;
+                child = enc->spec_n_nodes++;
+                enc->spec_edges[enc->spec_n_edges].byte = byte;
+                enc->spec_edges[enc->spec_n_edges].child = child;
+                enc->spec_edges[enc->spec_n_edges].next = enc->spec_nodes[node].first_edge;
+                enc->spec_nodes[node].first_edge = enc->spec_n_edges++;
+                if (node == 0) enc->spec_first[byte] = child;
+            }
+            node = child;
+        }
+        if (enc->spec_nodes[node].term_id < 0) enc->spec_nodes[node].term_id = id;
+    }
+    return 0;
+}
+/* Longest special token starting at s[0..n). Returns its length and
+ * stores its token id in *out_id, or 0 (and *out_id = -1) if none. */
+static int spec_trie_longest(const qwen_enc_t *enc, const char *s, int n, int *out_id) {
+    *out_id = -1;
+    if (!enc->spec_nodes || n <= 0) return 0;
+    int node = enc->spec_first[(unsigned char)s[0]];
+    if (node < 0) return 0;
+    int best_len = 0;
+    for (int i = 0; i < n; i++) {
+        if (i > 0) {
+            node = spec_trie_child(enc, node, (unsigned char)s[i]);
+            if (node < 0) break;
+        }
+        if (enc->spec_nodes[node].term_id >= 0) { best_len = i + 1; *out_id = enc->spec_nodes[node].term_id; }
+    }
+    return best_len;
+}
+/* Does any special token start at s[0..n)? */
+static int spec_trie_any(const qwen_enc_t *enc, const char *s, int n) {
+    int dummy;
+    return spec_trie_longest(enc, s, n, &dummy) > 0;
+}
+
 /* Initialize the Qwen tokenizer from model data */
 int qwen_tokenize_init(qwen_enc_t *enc, const model_t *m) {
+    memset(enc, 0, sizeof(*enc));
     if (!g_maps_ready) build_maps();
 
     enc->pretok_type = m->config.is_muse_glimmer ? QWEN_PRETOK_GPT4O
@@ -1424,10 +1521,19 @@ int qwen_tokenize_init(qwen_enc_t *enc, const model_t *m) {
         }
     }
 
+    /* Index the special tokens for O(walk) matching in encode_n(). */
+    if (spec_trie_build(enc) != 0) {
+        fprintf(stderr, "ERROR: special-token trie build failed (OOM)\n");
+        return -1;
+    }
+
     return 0;
 }
 
 void qwen_tokenize_free(qwen_enc_t *enc) {
+    free(enc->spec_nodes); enc->spec_nodes = NULL;
+    free(enc->spec_edges); enc->spec_edges = NULL;
+    enc->spec_n_nodes = enc->spec_n_edges = 0;
     free(enc->tok_tab); enc->tok_tab = NULL;
     free(enc->mrg_tab); enc->mrg_tab = NULL;
     free(enc->merges); enc->merges = NULL;
@@ -1476,29 +1582,21 @@ int qwen_tokenize_encode_n(qwen_enc_t *enc, const char *text, int text_len, int 
     }
 
     while (pos < n && m2 < cap) {
-        /* Longest special-token match at pos */
-        int sid = -1, slen = 0;
-        for (int i = 0; i < enc->n_spec; i++) {
-            int id = enc->spec[i];
-            int l = enc->vocab_len[id];
-            if (l > slen && pos + l <= n && memcmp(text + pos, enc->vocab[id], l) == 0) {
-                sid = id; slen = l;
-            }
-        }
+        /* Longest special-token match at pos (prefix trie; see
+         * spec_trie_build). */
+        int sid = -1;
+        int slen = spec_trie_longest(enc, text + pos, n - pos, &sid);
         if (sid >= 0) { out[m2++] = sid; pos += slen; continue; }
 
-        /* Ordinary span up to the next special token */
+        /* Ordinary span up to the next special token. The trie walk is
+         * O(1) for bytes with no root child, so this is O(n) overall --
+         * the old O(n * n_spec) memcmp scan was the 6.5 s tokenize cost
+         * on Glimmer (2048 special tokens). */
         int end = n;
         for (int p2 = pos + 1; p2 < n; p2++) {
-            for (int i = 0; i < enc->n_spec; i++) {
-                int id = enc->spec[i];
-                int l = enc->vocab_len[id];
-                if (p2 + l <= n && memcmp(text + p2, enc->vocab[id], l) == 0) {
-                    end = p2; goto found;
-                }
-            }
+            if (enc->spec_nodes && enc->spec_first[(unsigned char)text[p2]] >= 0 &&
+                spec_trie_any(enc, text + p2, n - p2)) { end = p2; break; }
         }
-    found:;
 
         int q = pos;
         while (q < end && m2 < cap) {

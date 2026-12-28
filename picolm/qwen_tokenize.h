@@ -31,6 +31,18 @@ typedef struct {
                                   * b12300: /tokenize maps im_start/im_end and
                                   * the think/tool tags to single IDs even
                                   * for raw text) */
+    /* Special-token prefix trie (built by qwen_tokenize_init from `spec`).
+     * Nodes are indexed 0..spec_n_nodes-1 (0 = root); each node holds a
+     * linked list of outgoing edges (spec_edges, via first_edge/next) and a
+     * term_id (token id of the special token ending here, -1 if none).
+     * spec_first[byte] is the root child for that first byte, -1 if none --
+     * most input bytes miss immediately, so finding the next special token
+     * is O(text * short walk) instead of O(text * n_spec) memcmp calls
+     * (2048 specs x ~1M bytes was ~2e9 memcmp calls, ~6.5 s, for Glimmer). */
+    struct qwen_spec_node { int first_edge; int term_id; } *spec_nodes;
+    struct qwen_spec_edge { unsigned char byte; int child; int next; } *spec_edges;
+    int spec_n_nodes, spec_n_edges;
+    int spec_first[256];
     const char **vocab;
     int *vocab_len;
     int vocab_size;

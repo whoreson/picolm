@@ -3548,10 +3548,20 @@ static void kv_cache_mismatch_debug(const int *ptokens, int cache_start, int min
     } else {
         fprintf(stderr, "\n[server] KV CACHE MISMATCH decoded context (tokens %d..%d):\n", wstart, wend);
         for (int i = wstart; i < wend; i++) {
+            /* tokenizer_decode() returns a pointer into a static buffer
+             * (space_buf / byte_buf) for tokens needing unescaping, so the
+             * second call overwrites the first result. Copy the old text
+             * out before decoding the new one -- otherwise every old_tok
+             * after the first prints the NEW token's text (see the
+             * Fimbulvetr log: old_tok 7345/4231/2515 all printed as the
+             * new prompt's " is"/" now"/" Sunday"). */
+            char obuf[256], nbuf[256];
             const char *old_txt = tokenizer_decode(tokenizer, i > 0 ? srv.last_prompt_tokens[i-1] : -1, srv.last_prompt_tokens[i]);
+            snprintf(obuf, sizeof(obuf), "%s", old_txt ? old_txt : "");
             const char *new_txt = tokenizer_decode(tokenizer, i > 0 ? ptokens[i-1] : -1, ptokens[i]);
+            snprintf(nbuf, sizeof(nbuf), "%s", new_txt ? new_txt : "");
             fprintf(stderr, "[server]   pos %4d: old_tok=%6d \"%s\"  new_tok=%6d \"%s\"\n",
-                    i, srv.last_prompt_tokens[i], old_txt, ptokens[i], new_txt);
+                    i, srv.last_prompt_tokens[i], obuf, ptokens[i], nbuf);
         }
     }
 }
@@ -3882,6 +3892,18 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
                     get_time_ms() - t0, sg.g.n_rules, sg.g.stacks.n);
     }
 
+    /* Client gone during tokenizing? Abandon before touching the KV
+     * cache or prefill -- tokenizing used to take ~7 s on a 277k-token
+     * prompt, long enough for clients to time out and retry while the
+     * server was still working on the dead request. */
+    if (!client_alive(sock)) {
+        fprintf(stderr, "[server] client disconnected during tokenize, abandoning request\n");
+        free(ptokens); free(model_name); free((void *)(uintptr_t)prompt);
+        stop_matcher_free(&sm);
+        server_gbnf_free(&sg);
+        return;
+    }
+
     /* Reject if prompt exceeds context size */
     if (n_prompt > model->config.max_seq_len) {
         fprintf(stderr, "[server] ERROR: prompt too large: %d tokens exceeds context size %d, rejecting\n",
@@ -3960,13 +3982,13 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
 #endif
     }
 
-    /* Save prompt tokens for next request */
-    if (n_prompt > srv.max_last_prompt) {
-        srv.max_last_prompt = n_prompt * 2;
-        srv.last_prompt_tokens = (int *)realloc(srv.last_prompt_tokens, (size_t)srv.max_last_prompt * sizeof(int));
-    }
-    memcpy(srv.last_prompt_tokens, ptokens, (size_t)n_prompt * sizeof(int));
-    srv.last_prompt_len = n_prompt;
+    /* Do NOT save last_prompt_tokens here. It must only ever describe KV
+     * rows the forward pass has actually written; saving the full prompt
+     * before prefill left last_prompt_len claiming n_prompt tokens while
+     * only start_pos..n_processed rows existed if prefill was cancelled
+     * (client disconnect) or the request bailed out in between. The
+     * post-prefill saves below (n_processed) and the generation-end saves
+     * (total_ctx) are the only places that commit the cache bookkeeping. */
 
     int total_prompt_tokens = n_prompt;
     int total_generation_tokens = 0;
@@ -4666,6 +4688,16 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
                     get_time_ms() - t0, sg_llama.g.n_rules, sg_llama.g.stacks.n);
     }
 
+    /* Client gone during tokenizing? Abandon before touching the KV
+     * cache or prefill -- see handle_completion(). */
+    if (!client_alive(sock)) {
+        fprintf(stderr, "[server] client disconnected during tokenize, abandoning request\n");
+        free(ptokens); free(model_name); free((void *)(uintptr_t)prompt);
+        stop_matcher_free(&sm);
+        server_gbnf_free(&sg_llama);
+        return;
+    }
+
     /* Reject if prompt exceeds context size */
     if (n_prompt > model->config.max_seq_len) {
         fprintf(stderr, "[server] ERROR: prompt too large: %d tokens exceeds context size %d, rejecting\n",
@@ -4737,13 +4769,10 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
 #endif
     }
 
-    /* Save prompt tokens for next request */
-    if (n_prompt > srv.max_last_prompt) {
-        srv.max_last_prompt = n_prompt * 2;
-        srv.last_prompt_tokens = (int *)realloc(srv.last_prompt_tokens, (size_t)srv.max_last_prompt * sizeof(int));
-    }
-    memcpy(srv.last_prompt_tokens, ptokens, (size_t)n_prompt * sizeof(int));
-    srv.last_prompt_len = n_prompt;
+    /* Do NOT save last_prompt_tokens here -- see the identical note in
+     * handle_completion(). Only the post-prefill (n_processed) and
+     * generation-end saves may commit cache bookkeeping, and only for
+     * rows the forward pass actually wrote. */
 
     int prompt_only = (n_predict == 0);
     /* Cap n_predict so total context doesn't exceed model limit */
