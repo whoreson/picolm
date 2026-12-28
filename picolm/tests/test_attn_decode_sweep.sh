@@ -26,6 +26,13 @@ for hd in 8 16 24 40 48 72; do run 8 4 $hd 300 0 0 1; run 8 4 $hd 70 0 0 4; done
 for kvm in 1 2 3 4 5 6 7 8; do
   for hd in 64 80 96 128 256; do run $((kvm*2)) 2 $hd 700 0 0 1; run $((kvm*2)) 2 $hd 700 1 0 1; done
 done
+# GQA ratios 9..16 (subgroup-of-8 path, e.g. Muse-Glimmer 32/2=16,
+# GLM-4.5-Air 96/8=12): previously fell back to the reference path.
+for kvm in 9 10 11 12 13 14 15 16; do
+  run $((kvm*2)) 2 128 700 0 0 1; run $((kvm*2)) 2 128 700 1 0 1
+  run $((kvm*2)) 2 128 700 2 0 1; run $((kvm*2)) 2 128 700 0 0 8
+done
+run 32 2 128 4095 0 0 24; run 32 2 128 4095 1 0 24; run 32 2 128 4095 0 2048 24
 # sliding window (incl. window larger than ctx, and tiny windows) and split-KV
 for swa in 1 5 33 64 500 5000; do for kt in 0 1; do run 8 2 128 1500 $kt $swa 1; run 8 2 128 1500 $kt $swa 8; done; done
 # split-KV: more threads than KV heads, various context lengths / chunk edges
