@@ -804,7 +804,8 @@ static inline float attn_hsum256(__m256 v) {
  * more threads than KV heads; partial (m, l, acc) are merged exactly.
  *
  * Supported: AVX-512, or AVX2+FMA+F16C, head_dim % lane-width == 0,
- * head_dim <= 256, kv_mul <= 8. Anything else uses attention_group_ref().
+ * head_dim <= 256, kv_mul <= 16 (in subgroups of <= 8; see ad_chunk()).
+ * Anything else uses attention_group_ref().
  * All KV cache types are supported (non-F16 rows are dequantized to F32
  * with the same routines as the reference AVX-512 path).
  * ================================================================ */
@@ -1052,14 +1053,15 @@ static inline void ad_prefetch_row_l2(const uint8_t *p, size_t bytes) {
 static inline PICOLM_ALWAYS_INLINE
 void ad_chunk_impl(const attn_group_ctx_t *ctx, int kv_h, int t0, int t1,
                    float *m_out, float *l_out, float *acc_out,
-                   const int KVM, const int FAST) {
+                   const int KVM, const int FAST, const int GOFF) {
     const int hd = ctx->head_dim;
     const size_t row_k = ctx->kv_row_size_k, row_v = ctx->kv_row_size_v;
     const size_t hs_k = ctx->kv_head_stride_k, hs_v = ctx->kv_head_stride_v;
     const uint8_t *kbase = ctx->kcache + (size_t)kv_h * hs_k;
     const uint8_t *vbase = ctx->vcache + (size_t)kv_h * hs_v;
-    const int first_qh = kv_h * ctx->kv_mul;
+    const int first_qh = kv_h * ctx->kv_mul + GOFF;
     const int pf = ad_prefetch;
+    float *acc = acc_out + (size_t)GOFF * hd; /* this subgroup's slice */
 
     float qs[8 * 256];
     PICOLM_ALIGNED(64) float s[8][AD_B];
@@ -1073,7 +1075,7 @@ void ad_chunk_impl(const attn_group_ctx_t *ctx, int kv_h, int t0, int t1,
         for (int d = 0; d < hd; d++) qs[g * hd + d] = q[d] * qscale;
         m[g] = -1e30f; l[g] = 0.0f;
     }
-    memset(acc_out, 0, (size_t)KVM * hd * sizeof(float));
+    memset(acc, 0, (size_t)KVM * hd * sizeof(float));
 
     for (int t = t0; t < t1; t += AD_B) {
         const int n = (t1 - t < AD_B) ? (t1 - t) : AD_B;
@@ -1135,7 +1137,7 @@ void ad_chunk_impl(const attn_group_ctx_t *ctx, int kv_h, int t0, int t1,
         for (int d = 0; d < hd; d += AD_W) {
             adv a0[8], a1[8];
             ATTN_UNROLL8 for (int g = 0; g < KVM; g++) {
-                a0[g] = AD_MUL(AD_LOAD(acc_out + g * hd + d), AD_SET1(corr[g]));
+                a0[g] = AD_MUL(AD_LOAD(acc + g * hd + d), AD_SET1(corr[g]));
                 a1[g] = AD_ZERO();
             }
             int j = 0;
@@ -1158,24 +1160,45 @@ void ad_chunk_impl(const attn_group_ctx_t *ctx, int kv_h, int t0, int t1,
                               : AD_LOAD(vbuf + (size_t)j * hd + d);
                 ATTN_UNROLL8 for (int g = 0; g < KVM; g++) a0[g] = AD_FMA(AD_SET1(s[g][j]), v0, a0[g]);
             }
-            ATTN_UNROLL8 for (int g = 0; g < KVM; g++) AD_STORE(acc_out + g * hd + d, AD_ADD(a0[g], a1[g]));
+            ATTN_UNROLL8 for (int g = 0; g < KVM; g++) AD_STORE(acc + g * hd + d, AD_ADD(a0[g], a1[g]));
         }
     }
-    ATTN_UNROLL8 for (int g = 0; g < KVM; g++) { m_out[g] = m[g]; l_out[g] = l[g]; }
+    ATTN_UNROLL8 for (int g = 0; g < KVM; g++) { m_out[GOFF + g] = m[g]; l_out[GOFF + g] = l[g]; }
 }
 
 static void ad_chunk(const attn_group_ctx_t *ctx, int kv_h, int t0, int t1,
                      float *m, float *l, float *acc) {
     const int fast = (ctx->kv_type_k == KV_CACHE_F16 && ctx->kv_type_v == KV_CACHE_F16);
+    /* kv_mul > 8 (e.g. Muse-Glimmer: 32 Q heads / 2 KV heads = 16): process
+     * in subgroups of <= 8 Q heads, re-scanning the KV range per subgroup.
+     * Keeping <= 8 accumulator vectors in flight bounds ZMM register
+     * pressure (16 groups would need 32 accumulators and spill); the
+     * extra KV pass is cheap next to the per-position scalar expf/dequant
+     * of attention_group_ref() this path replaces. */
+    if (ctx->kv_mul > 8) {
+        if (fast) { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, 8, 1, 0); }
+        else      { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, 8, 0, 0); }
+        switch (ctx->kv_mul - 8) {
+            case 1: if (fast) { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, 1, 1, 8); } else { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, 1, 0, 8); } break;
+            case 2: if (fast) { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, 2, 1, 8); } else { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, 2, 0, 8); } break;
+            case 4: if (fast) { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, 4, 1, 8); } else { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, 4, 0, 8); } break;
+            case 8: if (fast) { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, 8, 1, 8); } else { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, 8, 0, 8); } break;
+            default:
+                if (fast) { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, ctx->kv_mul - 8, 1, 8); }
+                else      { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, ctx->kv_mul - 8, 0, 8); }
+                break;
+        }
+        return;
+    }
 #define AD_CASE(K) case K: { \
-        if (fast) { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, K, 1); } \
-        else      { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, K, 0); } \
+        if (fast) { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, K, 1, 0); } \
+        else      { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, K, 0, 0); } \
         return; }
     switch (ctx->kv_mul) {
         AD_CASE(1) AD_CASE(2) AD_CASE(4) AD_CASE(8)
         default:
-            if (fast) { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, ctx->kv_mul, 1); }
-            else      { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, ctx->kv_mul, 0); }
+            if (fast) { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, ctx->kv_mul, 1, 0); }
+            else      { ad_chunk_impl(ctx, kv_h, t0, t1, m, l, acc, ctx->kv_mul, 0, 0); }
     }
 #undef AD_CASE
 }
@@ -1188,7 +1211,7 @@ static void ad_env_register(void);
 static inline int ad_supported(const attn_group_ctx_t *ctx) {
     ad_env_register();
     return !ad_use_ref && ctx->head_dim % AD_W == 0 && ctx->head_dim <= 256 &&
-           ctx->kv_mul >= 1 && ctx->kv_mul <= 8;
+           ctx->kv_mul >= 1 && ctx->kv_mul <= 16;
 }
 
 static inline int ad_t_start(const attn_group_ctx_t *ctx) {
@@ -1198,7 +1221,7 @@ static inline int ad_t_start(const attn_group_ctx_t *ctx) {
 
 /* Single-chunk path for one KV head (no split): normalize and write xb. */
 static void ad_group_full(int kv_h, const attn_group_ctx_t *ctx) {
-    float m[8], l[8], acc[8 * 256];
+    float m[16], l[16], acc[16 * 256];
     ad_chunk(ctx, kv_h, ad_t_start(ctx), ctx->pos + 1, m, l, acc);
     const int hd = ctx->head_dim;
     for (int g = 0; g < ctx->kv_mul; g++) {
@@ -1211,7 +1234,7 @@ static void ad_group_full(int kv_h, const attn_group_ctx_t *ctx) {
 typedef struct {
     const attn_group_ctx_t *g;
     int S, t_start, chunk_len;
-    float *scratch; size_t stride;    /* per-task: m[8] l[8] acc[kv_mul*hd] */
+    float *scratch; size_t stride;    /* per-task: m[kv_mul] l[kv_mul] acc[kv_mul*hd] */
 } ad_split_ctx_t;
 
 static void ad_split_task(int idx, void *p) {
@@ -1221,8 +1244,8 @@ static void ad_split_task(int idx, void *p) {
     int t0 = sc->t_start + c * sc->chunk_len;
     int t1 = t0 + sc->chunk_len; if (t1 > ctx->pos + 1) t1 = ctx->pos + 1;
     float *base = sc->scratch + (size_t)idx * sc->stride;
-    if (t0 >= t1) { for (int g = 0; g < 8; g++) { base[g] = -1e30f; base[8 + g] = 0.0f; } return; }
-    ad_chunk(ctx, kv_h, t0, t1, base, base + 8, base + 16);
+    if (t0 >= t1) { for (int g = 0; g < ctx->kv_mul; g++) { base[g] = -1e30f; base[ctx->kv_mul + g] = 0.0f; } return; }
+    ad_chunk(ctx, kv_h, t0, t1, base, base + ctx->kv_mul, base + 2 * ctx->kv_mul);
 }
 
 static PICOLM_TLS float *ad_scratch = NULL;
@@ -1254,7 +1277,7 @@ void attention_decode(attn_group_ctx_t *ctx) {
             chunk = (chunk + AD_B - 1) / AD_B * AD_B;
             S = (len + chunk - 1) / chunk;      /* drop empty trailing chunks */
             if (S >= 2) {
-                size_t stride = 16 + (size_t)kvm * hd;
+                size_t stride = 2 * (size_t)kvm + (size_t)kvm * hd;
                 size_t need = stride * (size_t)nk * S;
                 if (need > ad_scratch_cap) {
                     free(ad_scratch);
@@ -1276,10 +1299,10 @@ void attention_decode(attn_group_ctx_t *ctx) {
                             memset(o, 0, (size_t)hd * sizeof(float));
                             for (int c = 0; c < S; c++) {
                                 const float *b = ad_scratch + (size_t)(kv_h * S + c) * stride;
-                                if (b[8 + g] == 0.0f) continue;      /* empty chunk */
+                                if (b[kvm + g] == 0.0f) continue;      /* empty chunk */
                                 float w = exp2f(b[g] - M);
-                                L += w * b[8 + g];
-                                const float *a = b + 16 + (size_t)g * hd;
+                                L += w * b[kvm + g];
+                                const float *a = b + 2 * kvm + (size_t)g * hd;
                                 for (int d = 0; d < hd; d++) o[d] += w * a[d];
                             }
                             float inv = 1.0f / L;
