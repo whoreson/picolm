@@ -86,6 +86,29 @@ static void test_spans(const kvs_plan_t *p)
     }
 }
 
+/* SWA: spans cover [win_lo,n) only, no wave below win_lo, and cold_waves_window agrees with spans */
+static void test_spans_window(const kvs_plan_t *p)
+{
+    static kvs_span_t sp[KVS_MAX_SPANS];
+    int it;
+    if (!p->streaming) return;
+    for (it = 0; it < 12; it++) {
+        int n = rr(1, p->max_seq), W = (int[]){512, 1024, 2048, 4096}[rr(0, 3)];
+        int win_lo = n > W ? n - W : 0, c, i, t = -1, waves = 0;
+        c = kvs_spans_window(p, n, win_lo, sp, KVS_MAX_SPANS);
+        CHECK(c > 0, "window spans empty n=%d win_lo=%d", n, win_lo);
+        for (i = 0; i < c; i++) {
+            CHECK(sp[i].t_lo >= win_lo - KVS_PAGE, "span starts below window: %d win_lo=%d", sp[i].t_lo, win_lo);
+            CHECK(sp[i].t_lo < sp[i].t_hi && sp[i].t_hi <= n, "bad window span");
+            if (sp[i].kind == KVS_WAVE) { waves++; CHECK(sp[i].t_lo >= win_lo - KVS_PAGE, "wave below window"); }
+            if (i > 0) CHECK(sp[i].t_lo >= sp[i - 1].t_hi, "spans overlap");
+            t = sp[i].t_hi;
+        }
+        CHECK(t == n, "window spans end %d != n %d", t, n);
+        CHECK(waves == kvs_cold_waves_window(p, n, win_lo), "cold_waves_window mismatch");
+    }
+}
+
 static void test_writes(const kvs_plan_t *p, int ubatch)
 {
     kvs_run_t runs[16]; int slots[64], it;
@@ -144,9 +167,11 @@ static int run_async(kvs_plan_t *p, int broken, int *violations)
         for (pass = 0; pass < npass; pass++) {
             int layer, nn = n + pass * rr(1, 600);
             if (nn > p->max_seq) nn = p->max_seq;
-            kvs_sched_begin_pass(&sc, 0, n_attn, nn);
             for (layer = 0; layer < n_attn; layer++) {
-                int c = kvs_sched_layer(&sc, layer, ops, 4096), i;
+                /* alternate full-history and SWA windows (2048) to exercise per-layer win_lo */
+                int win_lo = (layer % 2 == 0 && nn > 2048) ? nn - 2048 : 0;
+                kvs_sched_begin_pass(&sc, layer, 1, nn, win_lo);
+                int c = kvs_sched_layer(&sc, layer, win_lo, ops, 4096), i;
                 tc += rd(0.0, 3.0);                                  /* SSM / FFN layers between attention layers */
                 for (i = 0; i < c; i++) {
                     kvs_op_t *o = &ops[i];
@@ -197,7 +222,7 @@ int main(int argc, char **argv)
         kvs_plan_t p; int ubatch, viol = 0, r;
         make_plan(&p, &ubatch);
         if (p.max_seq < 0) continue;
-        if (!mutate) { test_spans(&p); test_writes(&p, ubatch); }
+        if (!mutate) { test_spans(&p); test_spans_window(&p); test_writes(&p, ubatch); }
         if (p.streaming) {
             r = run_async(&p, mutate, &viol);
             if (r >= 0) { async_runs++; if (r > 0) async_with_waves++; if (viol) async_bad++; }

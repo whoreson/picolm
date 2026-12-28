@@ -259,15 +259,17 @@ static void picolm_gpu_kv_quant_store_kernel(MockCfg c, uint8_t *dst, const floa
 }
 
 static int g_use_warp = 0;
+static int g_n_swa = 0;   /* SWA window for the current scenario (0 = full attention) */
 static int attn_decode_warp_ok(int, int, int, int) { return g_use_warp; }
 
 static void mock_decode_partials(float *pmax, float *psum, float *pacc, const float *q, const uint8_t *kb, const uint8_t *vb,
-    int ord, int n_heads, int n_kv, int hd, int max_seq, size_t kps, size_t khs, size_t vhs, int n_splits, int chunk, int kt,
+    int ord, int pos, int n_heads, int n_kv, int hd, int max_seq, size_t kps, size_t khs, size_t vhs, int n_splits, int chunk, int n_swa, int kt,
     int t_lo, int t_hi, int total, int off, size_t vps, int vt)
 {
     const int kv_mul = n_heads / n_kv;
     for (int kh = 0; kh < n_kv; kh++) for (int sp = 0; sp < n_splits; sp++) {
-        const int t0 = t_lo + sp * chunk, t1 = std::min(t0 + chunk, t_hi);
+        int t0 = t_lo + sp * chunk, t1 = std::min(t0 + chunk, t_hi);
+        if (n_swa > 0) { int win = pos - n_swa + 1; if (t0 < win) t0 = win; }
         for (int g = 0; g < kv_mul; g++) {
             const float *qh = q + (size_t)(kh * kv_mul + g) * hd;
             double m = -1e30, l = 0; std::vector<double> acc(hd, 0.0);
@@ -285,21 +287,20 @@ static void mock_decode_partials(float *pmax, float *psum, float *pacc, const fl
     }
 }
 static int picolm_gpu_attention_decode_warp_launch(dim3 grid, gpuStream_t stream, float *pmax, float *psum, float *pacc, const float *q,
-    const uint16_t *kv_k, const uint16_t *kv_v, int ord, int, int n_heads, int n_kv, int hd, int max_seq, size_t kps, size_t khs,
+    const uint16_t *kv_k, const uint16_t *kv_v, int ord, int pos, int n_heads, int n_kv, int hd, int max_seq, size_t kps, size_t khs,
     size_t vhs, int n_splits, int chunk, int n_swa, int kt, int t_lo, int t_hi, int total, int off, size_t vps, int vt)
 {
-    if (n_swa) return 0;
     const uint8_t *kb = (const uint8_t *)kv_k, *vb = (const uint8_t *)kv_v;
     (void)grid;
-    MOp o; o.run = [=] { mock_decode_partials(pmax, psum, pacc, q, kb, vb, ord, n_heads, n_kv, hd, max_seq, kps, khs, vhs, n_splits, chunk, kt, t_lo, t_hi, total, off, vps, vt); };
+    MOp o; o.run = [=] { mock_decode_partials(pmax, psum, pacc, q, kb, vb, ord, pos, n_heads, n_kv, hd, max_seq, kps, khs, vhs, n_splits, chunk, n_swa, kt, t_lo, t_hi, total, off, vps, vt); };
     g_streams[(size_t)stream].push_back(std::move(o)); return 1;
 }
 static void picolm_gpu_attention_decode_split_kernel(MockCfg c, float *pmax, float *psum, float *pacc, const float *q, const uint16_t *kv_k,
-    const uint16_t *kv_v, int ord, int, int n_heads, int n_kv, int hd, int max_seq, size_t kps, size_t khs, size_t vhs, int n_splits,
-    int chunk, int, int kt, int t_lo, int t_hi, int total, int off, size_t vps, int vt)
+    const uint16_t *kv_v, int ord, int pos, int n_heads, int n_kv, int hd, int max_seq, size_t kps, size_t khs, size_t vhs, int n_splits,
+    int chunk, int n_swa, int kt, int t_lo, int t_hi, int total, int off, size_t vps, int vt)
 {
     const uint8_t *kb = (const uint8_t *)kv_k, *vb = (const uint8_t *)kv_v;
-    MOp o; o.run = [=] { mock_decode_partials(pmax, psum, pacc, q, kb, vb, ord, n_heads, n_kv, hd, max_seq, kps, khs, vhs, n_splits, chunk, kt, t_lo, t_hi, total, off, vps, vt); };
+    MOp o; o.run = [=] { mock_decode_partials(pmax, psum, pacc, q, kb, vb, ord, pos, n_heads, n_kv, hd, max_seq, kps, khs, vhs, n_splits, chunk, n_swa, kt, t_lo, t_hi, total, off, vps, vt); };
     g_streams[(size_t)c.stream].push_back(std::move(o));
 }
 static void picolm_gpu_attention_decode_merge_kernel(MockCfg c, float *xb, const float *pmax, const float *psum, const float *pacc,
@@ -324,7 +325,7 @@ static int picolm_gpu_attention_prefill_fa3_launch_ex(gpuStream_t stream, float 
     int n_swa, int kt, int vt, int span_lo, int span_hi, float *wstate, int wflags)
 {
     (void)ord; (void)max_seq;
-    if (n_swa || span_lo < 0 || span_lo % 64) return 0;
+    if (span_lo < 0 || span_lo % 64) return 0;
     const uint8_t *kb = (const uint8_t *)kv_k, *vb = (const uint8_t *)kv_v;     /* span pointers: key span_lo is row 0 */
     MOp o; o.run = [=] {
         const int kv_mul = n_heads / n_kv;
@@ -334,7 +335,7 @@ static int picolm_gpu_attention_prefill_fa3_launch_ex(gpuStream_t stream, float 
             double m = -1e30, l = 0; std::vector<double> acc(hd, 0.0);
             if (wflags & 1) { for (int d = 0; d < hd; d++) acc[d] = st[d]; m = st[hd]; l = st[hd + 1]; }
             const float *qh = q + ((size_t)t * n_heads + h) * hd;
-            for (int key = span_lo; key < std::min(span_hi, qpos + 1); key++) {
+            for (int key = std::max(span_lo, n_swa > 0 ? qpos - n_swa + 1 : span_lo); key < std::min(span_hi, qpos + 1); key++) {
                 const uint8_t *kr = kb + (size_t)(key - span_lo) * kps + (size_t)kh * khs, *vr = vb + (size_t)(key - span_lo) * vps + (size_t)kh * vhs;
                 double s = 0; for (int d = 0; d < hd; d++) s += (double)qh[d] * load_el(kr, kt, d); s /= std::sqrt((double)hd);
                 const double mn = std::max(m, s), r = std::exp(m - mn), w = std::exp(s - mn);
@@ -373,7 +374,7 @@ static void ref_attention(int ord, int qpos, const float *q, float *out)
     const int kv_mul = M.n_heads / M.n_kv;
     for (int h = 0; h < M.n_heads; h++) {
         const int kh = h / kv_mul; double m = -1e30, l = 0; std::vector<double> acc(M.hd, 0.0);
-        for (int t = 0; t <= qpos; t++) {
+        for (int t = g_n_swa > 0 ? std::max(0, qpos - g_n_swa + 1) : 0; t <= qpos; t++) {
             double s = 0; for (int d = 0; d < M.hd; d++) s += (double)q[(size_t)h * M.hd + d] * M.tk[ord][(size_t)t * M.kv_dim + kh * M.hd + d];
             s /= std::sqrt((double)M.hd);
             const double mn = std::max(m, s), r = std::exp(m - mn), w = std::exp(s - mn);
@@ -427,8 +428,8 @@ static void forward_pass(int start, int n, const char *what, bool defer = false)
           for (int i = 0; i < 5 && n > 3; i++) sel.push_back((int)(M.rng() % (unsigned)n));
           for (int t : sel) ref_attention(o, start + t, &b.q[(size_t)t * M.n_heads * M.hd], &b.exp[(size_t)t * M.n_heads * M.hd]); }
         int ok;
-        if (n == 1) ok = kvs_attn_decode(b.out.data(), b.q.data(), o, start, M.n_heads, M.n_kv, M.hd, M.max_seq, &g_ctx, 0, 0, M.kps, M.khs, M.vps, M.vhs, M.kt, M.vt);
-        else        ok = kvs_attn_prefill(b.out.data(), b.q.data(), o, start, n, M.n_heads, M.n_kv, M.hd, M.max_seq, &g_ctx, 0, 0, M.kps, M.khs, M.vps, M.vhs, M.kt, M.vt);
+        if (n == 1) ok = kvs_attn_decode(b.out.data(), b.q.data(), o, start, M.n_heads, M.n_kv, M.hd, M.max_seq, &g_ctx, 0, g_n_swa, M.kps, M.khs, M.vps, M.vhs, M.kt, M.vt);
+        else        ok = kvs_attn_prefill(b.out.data(), b.q.data(), o, start, n, M.n_heads, M.n_kv, M.hd, M.max_seq, &g_ctx, 0, g_n_swa, M.kps, M.khs, M.vps, M.vhs, M.kt, M.vt);
         if (!ok) { printf("FAIL %s: attention refused (layer %d)\n", what, o); M.fails++; return; }
     }
     g_pending.push_back(Pending{what, start, n, std::move(pb)});
@@ -667,6 +668,10 @@ int main()
         run_scenario("int8 K + f16 V mixed",       1, 0, 768,  256, 3, 512,  seed, 0);
         run_scenario("f16 K + int8 V mixed, warp", 0, 1, 256,  512, 4, 1024, seed, 1);
         run_scenario("int8/int8 big waves",        1, 1, 1024, 512, 2, 1024, seed, 0);
+        g_n_swa = 512;  /* SWA window (Glimmer-style): prefill + decode, R < window and R > window */
+        run_scenario("SWA W=512 f16/f16",        0, 0, 256,  512, 3, 1024, seed, 1);
+        run_scenario("SWA W=512 f16/f16 R=1024",  0, 0, 1024, 512, 3, 1024, seed, 0);
+        g_n_swa = 0;
     }
     /* host-mirror pinning paths: driver refuses the whole unaligned range -> chunked aligned fallback; and a
      * mirror that is already page-locked (cudaMallocHost) -> no registration at all */

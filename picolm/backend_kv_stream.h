@@ -85,16 +85,28 @@ static int kvs_tail_first_page(const kvs_plan_t *p, int n)
 
 /* Decompose keys [0,n) into spans in ascending order: resident, cold waves, tail (<=2 runs: the circular tail
  * splits where the slot index wraps). Returns the span count (<0 on overflow). */
+static int kvs_spans_window(const kvs_plan_t *p, int n, int win_lo, kvs_span_t *out, int cap);
 static int kvs_spans(const kvs_plan_t *p, int n, kvs_span_t *out, int cap)
+{
+    return kvs_spans_window(p, n, 0, out, cap);
+}
+
+/* Window-aware decomposition: only keys in [win_lo, n) may be read. win_lo must be exact (callers floor it
+ * to a multiple of 64 for FA3 prefill, where FA3 masks keys below the true window start; decode kernels
+ * read exactly [t_lo, t_hi), so flooring there would drop keys). Resident/wave/tail spans all start at
+ * or above win_lo, so SWA layers never stream cold waves for keys already outside their window. */
+static int kvs_spans_window(const kvs_plan_t *p, int n, int win_lo, kvs_span_t *out, int cap)
 {
     int c = 0, tf, t0, res_end;
     if (n <= 0) return 0;
-    if (!p->streaming) { out[0].kind = KVS_RES; out[0].t_lo = 0; out[0].t_hi = n; out[0].tail_slot = -1; return 1; }
+    if (!p->streaming) { out[0].kind = KVS_RES; out[0].t_lo = win_lo > 0 ? win_lo : 0; out[0].t_hi = n; out[0].tail_slot = -1; return 1; }
+    if (win_lo < 0) win_lo = 0;
+    if (win_lo > n) win_lo = n;
     res_end = n < p->R ? n : p->R;
-    if (res_end > 0) { out[c].kind = KVS_RES; out[c].t_lo = 0; out[c].t_hi = res_end; out[c].tail_slot = -1; c++; }
+    if (res_end > win_lo) { out[c].kind = KVS_RES; out[c].t_lo = win_lo; out[c].t_hi = res_end; out[c].tail_slot = -1; c++; }
     if (n <= p->R) return c;
     tf = kvs_tail_first_page(p, n);
-    t0 = p->R;
+    t0 = p->R > win_lo ? p->R : win_lo;
     while (t0 < tf * KVS_PAGE) {                                  /* cold waves */
         int t1 = t0 + p->W_pages * KVS_PAGE; if (t1 > tf * KVS_PAGE) t1 = tf * KVS_PAGE;
         if (c >= cap) return -1;
@@ -102,6 +114,7 @@ static int kvs_spans(const kvs_plan_t *p, int n, kvs_span_t *out, int cap)
     }
     {                                                             /* tail: break where (page % T_pages) wraps */
         int pg = tf, last = (n - 1) / KVS_PAGE;
+        if (pg < win_lo / KVS_PAGE) pg = win_lo / KVS_PAGE;      /* window starts mid-tail: page-aligned, kernels mask keys below win_lo */
         while (pg <= last) {
             int slot = pg % p->T_pages, run = p->T_pages - slot, e = pg + run - 1;
             if (e > last) e = last;
@@ -165,43 +178,60 @@ typedef struct {
 typedef struct {
     const kvs_plan_t *plan;
     long k_copy, k_kern;        /* next wave to copy / to launch a kernel for */
-    long pass_end;              /* one past the last wave of the current pass */
+    long pass_end;              /* one past the last wave of the current layer */
+    long layer_start;           /* k_kern at entry of the current layer */
     int  pass_n, first_ord, n_ords;
+    int  cur_win_lo;            /* window start for the layer currently being scheduled */
     int  broken_no_free_fence;  /* TEST ONLY: mutation that drops FREE(k-S) so the test can prove it detects it */
 } kvs_sched_t;
 
 static void kvs_sched_init(kvs_sched_t *s, const kvs_plan_t *p)
 {
     s->plan = p; s->k_copy = s->k_kern = s->pass_end = 0; s->pass_n = 0; s->first_ord = s->n_ords = 0;
+    s->cur_win_lo = 0;
     s->broken_no_free_fence = 0;
 }
 
 /* waves per layer for keys [0,n) */
+static int kvs_cold_waves_window(const kvs_plan_t *p, int n, int win_lo);
 static int kvs_cold_waves(const kvs_plan_t *p, int n)
 {
-    kvs_span_t sp[KVS_MAX_SPANS]; int c = kvs_spans(p, n, sp, KVS_MAX_SPANS), i, w = 0;
+    return kvs_cold_waves_window(p, n, 0);
+}
+
+/* waves per layer for keys [win_lo,n) (win_lo floored to 64 by kvs_spans_window) */
+static int kvs_cold_waves_window(const kvs_plan_t *p, int n, int win_lo)
+{
+    kvs_span_t sp[KVS_MAX_SPANS]; int c = kvs_spans_window(p, n, win_lo, sp, KVS_MAX_SPANS), i, w = 0;
     for (i = 0; i < c; i++) if (sp[i].kind == KVS_WAVE) w++;
     return w;
 }
 
-/* A pass = one decode token or one prefill ubatch: n_ords attention layers starting at first_ord, each
- * attending keys [0,n). */
-static void kvs_sched_begin_pass(kvs_sched_t *s, int first_ord, int n_ords, int n)
+/* A pass = one decode token or one prefill ubatch. Scheduling is per layer: kvs_sched_begin_pass is called
+ * once per attention layer (with that layer's win_lo) before kvs_sched_layer for it, so SWA layers (few/no
+ * cold waves) and full-attention layers share the same global wave numbering without a uniform per-layer
+ * wave count. k_copy/k_kern are never reset mid-pass except that begin_pass sets k_copy = k_kern, which
+ * is a no-op because the previous layer's pump already issued every copy its kernels unblocked. */
+static void kvs_sched_begin_pass(kvs_sched_t *s, int first_ord, int n_ords, int n, int win_lo)
 {
     s->first_ord = first_ord; s->n_ords = n_ords; s->pass_n = n;
+    s->cur_win_lo = win_lo;
     s->k_copy = s->k_kern;                           /* everything before was fully issued */
-    s->pass_end = s->k_kern + (long)kvs_cold_waves(s->plan, n) * n_ords;
+    s->layer_start = s->k_kern;
+    s->pass_end = s->k_kern + (long)kvs_cold_waves_window(s->plan, n, win_lo);
 }
 
 static int kvs_wave_info(const kvs_sched_t *s, long k, int *ord, int *t_lo, int *t_hi)
 {
-    kvs_span_t sp[KVS_MAX_SPANS]; int c, i, per, w = 0;
-    long base = s->pass_end - (long)kvs_cold_waves(s->plan, s->pass_n) * s->n_ords;
-    per = kvs_cold_waves(s->plan, s->pass_n);
-    if (per <= 0 || k < base || k >= s->pass_end) return 0;
-    *ord = s->first_ord + (int)((k - base) / per);
-    c = kvs_spans(s->plan, s->pass_n, sp, KVS_MAX_SPANS);
-    for (i = 0; i < c; i++) if (sp[i].kind == KVS_WAVE) { if (w == (int)((k - base) % per)) { *t_lo = sp[i].t_lo; *t_hi = sp[i].t_hi; return 1; } w++; }
+    kvs_span_t sp[KVS_MAX_SPANS]; int c, i;
+    long idx = k - s->layer_start;
+    if (idx < 0 || k >= s->pass_end) return 0;
+    *ord = s->first_ord;
+    c = kvs_spans_window(s->plan, s->pass_n, s->cur_win_lo, sp, KVS_MAX_SPANS);
+    for (i = 0; i < c; i++) if (sp[i].kind == KVS_WAVE) {
+        if (idx == 0) { *t_lo = sp[i].t_lo; *t_hi = sp[i].t_hi; return 1; }
+        idx--;
+    }
     return 0;
 }
 
@@ -225,9 +255,10 @@ static int kvs_sched_pump(kvs_sched_t *s, kvs_op_t *ops, int cap)
  * attention. Appends: (copies already due) + one KERNEL per wave of this layer, each followed by the copies it
  * unblocks. After the last wave of layer L the pump has already enqueued the first S waves of layer L+1, so
  * those copies overlap the SSM/FFN layers that the model enqueues next (the hybrid-model overlap). */
-static int kvs_sched_layer(kvs_sched_t *s, int ord, kvs_op_t *ops, int cap)
+static int kvs_sched_layer(kvs_sched_t *s, int ord, int win_lo, kvs_op_t *ops, int cap)
 {
-    int c = 0, per = kvs_cold_waves(s->plan, s->pass_n), j;
+    int c = 0, per = kvs_cold_waves_window(s->plan, s->pass_n, win_lo), j;
+    s->cur_win_lo = win_lo;
     (void)ord;
     c += kvs_sched_pump(s, ops + c, cap - c);
     for (j = 0; j < per && c < cap; j++) {

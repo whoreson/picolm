@@ -2941,9 +2941,9 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                                         "Windows may silently spill buffers into system memory (slow). Use =auto, or less.\n",
                                                 kvs_env, fb / 1048576.0);
                                 }
-                                if (swa_layer) {
-                                    fprintf(stderr, "INFO: KV streaming off: model has sliding-window attention layers\n");
-                                } else if (auto_fits) {
+                                if (swa_layer)
+                                    fprintf(stderr, "INFO: KV streaming: SWA layers stream only their window (see backend_kv_stream.h)\n");
+                                if (auto_fits) {
                                     fprintf(stderr, "INFO: KV streaming not needed: the whole KV cache (%zu MB) fits in free VRAM (%.0f MiB)\n",
                                             (total_k + total_v) >> 20, fb / 1048576.0);
                                 } else if (budget == 0) {

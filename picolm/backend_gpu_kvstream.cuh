@@ -696,7 +696,7 @@ typedef int (*kvs_launch_fn)(void *u, const kvs_span_t *sp, int idx, int n_launc
 
 static void kvs_span_ptrs(kvs_state_t *st, int ord, const kvs_span_t *sp, int ring_slot, const uint8_t **kp, const uint8_t **vp)
 {
-    if (sp->kind == KVS_RES)       { *kp = kvs_res_row(st, 1, ord, 0);  *vp = kvs_res_row(st, 0, ord, 0); }
+    if (sp->kind == KVS_RES)       { *kp = kvs_res_row(st, 1, ord, sp->t_lo);  *vp = kvs_res_row(st, 0, ord, sp->t_lo); }
     else if (sp->kind == KVS_TAIL) { *kp = kvs_tail_row(st, 1, ord, sp->tail_slot * KVS_PAGE); *vp = kvs_tail_row(st, 0, ord, sp->tail_slot * KVS_PAGE); }
     else                           { *kp = st->ring_k[ring_slot]; *vp = st->ring_v[ring_slot]; }
 }
@@ -752,24 +752,26 @@ static void kvs_exec_copy(gpu_device_ctx_t *ctx, kvs_state_t *st, const kvs_op_t
 
 /* Runs attention for layer `ord` over keys [0,n): resident span, ring waves (with the copies the schedule says
  * are due), tail spans. `fn` launches the actual kernel for one span. Returns 1 on success. */
-static int kvs_layer(gpu_device_ctx_t *ctx, kvs_state_t *st, int device, int ord, int n, kvs_launch_fn fn, void *u,
+static int kvs_layer(gpu_device_ctx_t *ctx, kvs_state_t *st, int device, int ord, int n, int win_lo, kvs_launch_fn fn, void *u,
                      kvs_span_t *sp, int ns)
 {
     const kvs_plan_t *p = &st->plan;
     static kvs_op_t ops[4096];
     (void)device;
     if (ord < 0 || ord >= st->n_ord) return 0;
-    if (!st->pass_active || ord <= st->last_ord || n != st->pass_n) {
-        if (ord != 0) KVS_FAIL("attention pass began at layer ordinal %d (expected 0); streaming needs every attention layer in order", ord);
+    if (ord == 0) {
         if (st->pageable) { const double t0 = kvs_now_ms(); kvs_wk_idle(st, 0, 1); st->ms_drain += kvs_now_ms() - t0; }   /* waves of this pass read rows written back by EARLIER passes */
         kvs_stats_tick(st);
         if (st->stats) {
             if (st->pass_ev_valid) { float ms = 0; gpuEventSynchronize(st->pass_eb); if (gpuEventElapsedTime(&ms, st->pass_ea, st->pass_eb) == gpuSuccess) { st->ms_gpu_span += ms; st->n_gpu_span++; } else gpuGetLastError(); st->pass_ev_valid = 0; }
             gpuEventRecord(st->pass_ea, ctx->stream);
         }
-        kvs_sched_begin_pass(&st->sched, 0, st->n_ord, n);
-        st->pass_active = 1; st->pass_n = n;
     }
+    /* Per-layer scheduling: this layer's win_lo (0 = full history) sets its wave count. begin_pass
+     * resets k_copy = k_kern, which is a no-op because the previous layer's pump already issued
+     * every copy its kernels unblocked. */
+    kvs_sched_begin_pass(&st->sched, ord, 1, n, win_lo);
+    st->pass_active = 1; st->pass_n = n;
     if (st->pageable && ((kvs_wk_t *)st->wk)->err) KVS_FAIL("a host<->device copy thread failed (see earlier CUDA errors)");
     st->last_ord = ord;
     kvs_ensure(ctx, st, ord, n);
@@ -777,7 +779,7 @@ static int kvs_layer(gpu_device_ctx_t *ctx, kvs_state_t *st, int device, int ord
     int nwave = 0, first_wave = 0, res_idx = -1;
     for (int i = 0; i < ns; i++) { if (sp[i].kind == KVS_RES) res_idx = i; if (sp[i].kind == KVS_WAVE) { if (!nwave) first_wave = i; nwave++; } }
     if (2 * nwave + p->S + 4 > 4096) KVS_FAIL("%d waves per layer is more than the schedule buffer holds; raise PICOLM_KV_STREAM_WAVE", nwave);
-    const int no = kvs_sched_layer(&st->sched, ord, ops, 4096);
+    const int no = kvs_sched_layer(&st->sched, ord, win_lo, ops, 4096);
     int launched = 0, res_done = res_idx < 0, ki = 0;
     for (int i = 0; i < no; i++) {
         const kvs_op_t *o = &ops[i];
@@ -818,7 +820,7 @@ static int kvs_layer(gpu_device_ctx_t *ctx, kvs_state_t *st, int device, int ord
 /* ---------------------------------------------------------------- decode */
 typedef struct {
     gpu_device_ctx_t *ctx; float *pmax, *psum, *pacc; const float *q;
-    int ord, pos, n_heads, n_kv, hd, max_seq, kt, vt, warp, total;
+    int ord, pos, n_heads, n_kv, hd, max_seq, kt, vt, warp, total, n_swa;
     size_t kps, khs, vps, vhs; size_t shared_bytes;
     int cnt[KVS_MAX_SPANS], off[KVS_MAX_SPANS], chunk[KVS_MAX_SPANS];
 } kvs_dec_t;
@@ -835,12 +837,12 @@ static int kvs_dec_launch(void *uu, const kvs_span_t *sp, int idx, int n_launch,
     if (d->warp) {
         if (!picolm_gpu_attention_decode_warp_launch(grid, d->ctx->stream, d->pmax, d->psum, d->pacc, d->q,
                 (const uint16_t *)kb, (const uint16_t *)vb, d->ord, d->pos, d->n_heads, d->n_kv, d->hd, d->max_seq,
-                d->kps, d->khs, d->vhs, d->cnt[idx], d->chunk[idx], 0, d->kt, sp->t_lo, sp->t_hi, d->total, d->off[idx], d->vps, d->vt))
+                d->kps, d->khs, d->vhs, d->cnt[idx], d->chunk[idx], d->n_swa, d->kt, sp->t_lo, sp->t_hi, d->total, d->off[idx], d->vps, d->vt))
             KVS_FAIL("warp decode kernel refused its shape in streaming mode");
     } else {
         picolm_gpu_attention_decode_split_kernel<<<grid, 256, (unsigned)d->shared_bytes, d->ctx->stream>>>(
             d->pmax, d->psum, d->pacc, d->q, (const uint16_t *)kb, (const uint16_t *)vb, d->ord, d->pos, d->n_heads, d->n_kv,
-            d->hd, d->max_seq, d->kps, d->khs, d->vhs, d->cnt[idx], d->chunk[idx], 0, d->kt, sp->t_lo, sp->t_hi, d->total,
+            d->hd, d->max_seq, d->kps, d->khs, d->vhs, d->cnt[idx], d->chunk[idx], d->n_swa, d->kt, sp->t_lo, sp->t_hi, d->total,
             d->off[idx], d->vps, d->vt);
     }
     picolm_gpu_prof_end(ps);
@@ -853,30 +855,32 @@ static int kvs_attn_decode(float *xb_dev, const float *q_dev, int ord, int pos, 
 {
     kvs_state_t *st = &g_kvs[device];
     (void)max_seq_len;
-    if (n_swa > 0) KVS_FAIL("sliding-window attention layer reached streamed KV (unsupported)");
     if (kps != st->row_k || vps != st->row_v) KVS_FAIL("kv strides %zu/%zu != planned rows %zu/%zu", kps, vps, st->row_k, st->row_v);
     static int no_gpu_attn = -1;
     if (no_gpu_attn < 0) no_gpu_attn = getenv("PICOLM_ATTN_DECODE_CPU") ? 1 : 0;
     if (no_gpu_attn) KVS_FAIL("PICOLM_ATTN_DECODE_CPU cannot be combined with KV streaming");
 
     const int n = pos + 1, kv_mul = n_heads / n_kv_heads;
+    const int win_lo = n_swa > 0 ? (n - n_swa > 0 ? n - n_swa : 0) : 0;   /* SWA: only keys >= win_lo are read */
     static kvs_span_t sp[KVS_MAX_SPANS];
-    const int ns = kvs_spans(&st->plan, n, sp, KVS_MAX_SPANS);
+    const int ns = kvs_spans_window(&st->plan, n, win_lo, sp, KVS_MAX_SPANS);
     if (ns <= 0 || ns > ATTN_DECODE_MAX_SPLITS) KVS_FAIL("%d spans for %d keys (max %d)", ns, n, ATTN_DECODE_MAX_SPLITS);
 
     static kvs_dec_t d;
     d.ctx = ctx; d.q = q_dev; d.ord = ord; d.pos = pos; d.n_heads = n_heads; d.n_kv = n_kv_heads; d.hd = head_dim;
     d.max_seq = st->max_seq; d.kt = kt; d.vt = vt; d.kps = kps; d.khs = khs; d.vps = vps; d.vhs = vhs;
+    d.n_swa = n_swa;
     d.warp = attn_decode_warp_ok(head_dim, kv_mul, kt, vt);
 
     /* split budget: the same total the whole-history launch would use, shared out by span length */
-    int target = d.warp ? (384 + n_kv_heads - 1) / n_kv_heads : (n + ATTN_DECODE_TARGET_CHUNK - 1) / ATTN_DECODE_TARGET_CHUNK;
+    const int eff_n = n - win_lo;   /* SWA: only the window length is live */
+    int target = d.warp ? (384 + n_kv_heads - 1) / n_kv_heads : (eff_n + ATTN_DECODE_TARGET_CHUNK - 1) / ATTN_DECODE_TARGET_CHUNK;
     if (target > ATTN_DECODE_MAX_SPLITS) target = ATTN_DECODE_MAX_SPLITS;
     if (target < ns) target = ns;
     int total = 0;
     for (int i = 0; i < ns; i++) {
         const int len = sp[i].t_hi - sp[i].t_lo;
-        int c = (int)((long long)target * len / n); if (c < 1) c = 1;
+        int c = (int)((long long)target * len / eff_n); if (c < 1) c = 1;
         const int cmax = (len + 15) / 16; if (c > cmax) c = cmax;       /* keep >= 16 keys per split */
         d.cnt[i] = c; total += c;
     }
@@ -898,7 +902,7 @@ static int kvs_attn_decode(float *xb_dev, const float *q_dev, int ord, int pos, 
     const double th0 = st->stats ? kvs_now_ms() : 0.0;
     const int ps_layer = picolm_gpu_prof_slot("kvs decode attn layer (stream time)");
     picolm_gpu_prof_begin(device);
-    if (!kvs_layer(ctx, st, device, ord, n, kvs_dec_launch, &d, sp, ns)) return 0;
+    if (!kvs_layer(ctx, st, device, ord, n, win_lo, kvs_dec_launch, &d, sp, ns)) return 0;
 
     /* merge across ALL spans */
     const int ps_merge = picolm_gpu_prof_slot("kvs decode merge");
@@ -917,7 +921,7 @@ static int kvs_attn_decode(float *xb_dev, const float *q_dev, int ord, int pos, 
 /* ---------------------------------------------------------------- prefill (FA3, chained spans) */
 typedef struct {
     gpu_device_ctx_t *ctx; float *out; const float *q; float *wstate;
-    int ord, start_pos, n_tokens, n_heads, n_kv, hd, max_seq, kt, vt;
+    int ord, start_pos, n_tokens, n_heads, n_kv, hd, max_seq, kt, vt, n_swa;
     size_t kps, khs, vps, vhs;
 } kvs_pf_t;
 
@@ -926,7 +930,7 @@ static int kvs_pf_launch(void *uu, const kvs_span_t *sp, int idx, int n_launch, 
     kvs_pf_t *d = (kvs_pf_t *)uu;
     const int flags = n_launch == 1 ? 0 : ((idx > 0 ? 1 : 0) | (idx < n_launch - 1 ? 2 : 0));
     if (!picolm_gpu_attention_prefill_fa3_launch_ex(d->ctx->stream, d->out, d->q, kp, vp, d->ord, d->start_pos, d->n_tokens,
-            d->n_heads, d->n_kv, d->hd, d->max_seq, d->kps, d->khs, d->vps, d->vhs, 0, d->kt, d->vt,
+            d->n_heads, d->n_kv, d->hd, d->max_seq, d->kps, d->khs, d->vps, d->vhs, d->n_swa, d->kt, d->vt,
             sp->t_lo, sp->t_hi, d->wstate, flags))
         KVS_FAIL("FA3 refused a streamed span (hd=%d kt=%d vt=%d); set PICOLM_FA3_DEBUG=1 for the reason", d->hd, d->kt, d->vt);
     return 1;
@@ -938,16 +942,19 @@ static int kvs_attn_prefill(float *xb_out_dev, const float *q_dev, int ord, int 
 {
     kvs_state_t *st = &g_kvs[device];
     (void)max_seq_len;
-    if (n_swa > 0) KVS_FAIL("sliding-window attention layer reached streamed KV (unsupported)");
     if (kps != st->row_k || vps != st->row_v) KVS_FAIL("kv strides %zu/%zu != planned rows %zu/%zu", kps, vps, st->row_k, st->row_v);
     const int n = start_pos + n_tokens;
+    /* SWA: keys below start_pos - n_swa + 1 are outside every query row's window (FA3 masks them per row).
+     * Floor to a multiple of 64: FA3 requires span_lo % 64 == 0; the extra keys are masked. */
+    int win_lo = n_swa > 0 ? (start_pos - n_swa + 1 > 0 ? start_pos - n_swa + 1 : 0) : 0;
+    win_lo = (win_lo / 64) * 64;
     static kvs_span_t sp[KVS_MAX_SPANS];
-    const int ns = kvs_spans(&st->plan, n, sp, KVS_MAX_SPANS);
+    const int ns = kvs_spans_window(&st->plan, n, win_lo, sp, KVS_MAX_SPANS);
     if (ns <= 0) return 0;
 
     static kvs_pf_t d;
     d.ctx = ctx; d.out = xb_out_dev; d.q = q_dev; d.ord = ord; d.start_pos = start_pos; d.n_tokens = n_tokens;
-    d.n_heads = n_heads; d.n_kv = n_kv_heads; d.hd = head_dim; d.max_seq = st->max_seq; d.kt = kt; d.vt = vt;
+    d.n_heads = n_heads; d.n_kv = n_kv_heads; d.hd = head_dim; d.max_seq = st->max_seq; d.kt = kt; d.vt = vt; d.n_swa = n_swa;
     d.kps = kps; d.khs = khs; d.vps = vps; d.vhs = vhs; d.wstate = NULL;
     if (ns > 1) {
         const size_t need = (size_t)n_tokens * n_heads * (head_dim + 2) * sizeof(float);
@@ -957,7 +964,7 @@ static int kvs_attn_prefill(float *xb_out_dev, const float *q_dev, int ord, int 
     const double th0 = st->stats ? kvs_now_ms() : 0.0;
     const int ps_layer = picolm_gpu_prof_slot("kvs prefill attn layer (stream time)");
     picolm_gpu_prof_begin(device);
-    if (!kvs_layer(ctx, st, device, ord, n, kvs_pf_launch, &d, sp, ns)) return 0;
+    if (!kvs_layer(ctx, st, device, ord, n, win_lo, kvs_pf_launch, &d, sp, ns)) return 0;
     picolm_gpu_prof_end(ps_layer);
     if (st->stats) st->ms_host_layer += kvs_now_ms() - th0;
     gpu_dispatch_print("attn_prefill_stream_fa3");
