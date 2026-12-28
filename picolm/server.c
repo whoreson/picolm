@@ -2012,6 +2012,579 @@ static int build_slot_path(char *out, int out_len, const char *filename) {
     return 0;
 }
 
+/* ---- Slot save/restore: one implementation, used by both /slots and
+ * completion requests ----
+ * handle_slots_post() and the completion handlers all go through
+ * slot_save_file() / slot_restore_file() below, so a file written by a
+ * completion request restores exactly as one written by /slots (and
+ * vice versa): kvcache_save_ex() / kvcache_load() plus the appended SSM
+ * checkpoint section. The server is single-threaded, so
+ * restore-before-prefill + save-after-generation in one handler invocation
+ * is atomic with respect to other requests. */
+
+/* Parse "kv_cache_file" from a request body. Returns 1 and fills `out`
+ * (full path inside --slot-save-path) if present, 0 if absent, -1 if present
+ * but not a plain filename / no --slot-save-path configured. */
+static int kv_cache_file_parse(cJSON *req, char *out, size_t out_sz) {
+    cJSON *it = cJSON_GetObjectItem(req, "kv_cache_file");
+    if (!it) return 0;
+    if (!cJSON_IsString(it) || !it->valuestring[0] || !*srv.slot_save_path) return -1;
+    return build_slot_path(out, out_sz, it->valuestring) == 0 ? 1 : -1;
+}
+
+static int slot_append_checkpoints(const char *full_path, int *out_errno);
+static void slot_load_checkpoints(const char *full_path);
+
+/* Restore the KV cache from `full_path`, exactly as /slots?action=restore
+ * does: kvcache_load(), upload the host mirror to the GPU, clear
+ * in-memory checkpoints, adopt the saved token list as
+ * srv.last_prompt_tokens, then load the SSM checkpoints appended by
+ * slot_save_file(). Returns the number of restored positions, or <= 0
+ * on failure (srv state untouched on load failure). A missing file
+ * returns -2: there is no cache to restore yet, so the caller proceeds
+ * with a fresh prefill and the save at the end of the request creates
+ * the file. *out_ms covers kvcache_load() only, as in HEAD. */
+static int slot_restore_file(const char *full_path, double *out_ms) {
+    {
+        FILE *probe = fopen(full_path, "rb");
+        if (!probe) {
+            return (errno == ENOENT) ? -2 : -1;
+        }
+        fclose(probe);
+    }
+    int *restored_tokens = NULL;
+    double t0 = get_time_ms();
+    int n_restored = kvcache_load(&srv.model, full_path, &restored_tokens);
+    if (out_ms) *out_ms = get_time_ms() - t0;
+    if (n_restored <= 0) {
+        free(restored_tokens);
+        return n_restored;
+    }
+    srv.kv_pos = n_restored;
+#ifdef PICOLM_GPU
+    {
+        model_t *model = &srv.model;
+        int gpu_dev = model->gpu.device;
+        if (model->gpu.kv_active && gpu_dev >= 0) {
+            const model_config_t *c = &model->config;
+            for (int l = 0; l < c->n_layers; l++) {
+                if (!model->weights.layers[l].is_attn_layer) continue;
+                int ao = model->state.kv_layer_ordinal[l];
+                const void *k_rows = (const void *)(model->state.key_cache +
+                    (size_t)ao * c->max_seq_len * model->state.kv_row_size_k);
+                const void *v_rows = (const void *)(model->state.val_cache +
+                    (size_t)ao * c->max_seq_len * model->state.kv_row_size_v);
+                picolm_gpu_kv_upload_layer(1, ao, n_restored,
+                    k_rows, c->n_kv_heads, c->head_dim, c->max_seq_len, gpu_dev);
+                picolm_gpu_kv_upload_layer(0, ao, n_restored,
+                    v_rows, c->n_kv_heads, c->head_dim, c->max_seq_len, gpu_dev);
+            }
+            picolm_gpu_sync(gpu_dev);
+            picolm_ssm_state_sync_to_device(model, gpu_dev);
+        }
+    }
+#endif
+    checkpoint_clear();
+    if (restored_tokens) {
+        if (n_restored > srv.max_last_prompt) {
+            srv.max_last_prompt = n_restored * 2;
+            srv.last_prompt_tokens = (int *)realloc(srv.last_prompt_tokens,
+                (size_t)srv.max_last_prompt * sizeof(int));
+        }
+        memcpy(srv.last_prompt_tokens, restored_tokens, (size_t)n_restored * sizeof(int));
+        srv.last_prompt_len = n_restored;
+        free(restored_tokens);
+    } else {
+        srv.last_prompt_len = 0;
+    }
+    slot_load_checkpoints(full_path);
+    return n_restored;
+}
+
+/* Save the current KV cache to `full_path`, exactly as /slots?action=save
+ * does: flush the GPU KV cache to the host mirror first, then
+ * kvcache_save_ex() over srv.kv_pos / srv.last_prompt_tokens, then append
+ * the SSM checkpoints (slot_append_checkpoints()). Returns 0 on success;
+ * -1 = kvcache_save_ex failed (*out_errno = save errno), -2 = host mirror
+ * alloc failed, -3 = GPU KV download failed, -4 = checkpoint append
+ * failed (*out_errno = errno). *out_save_pos / *out_ms are set on success
+ * (t_ms covers kvcache_save_ex only, as in HEAD). Failures are also
+ * logged to stderr. */
+static int slot_save_file(const char *full_path, int *out_save_pos, int *out_errno, double *out_ms) {
+    double t0;
+#ifdef PICOLM_GPU
+    if (srv.model.gpu.kv_active && srv.model.gpu.device >= 0 && srv.kv_pos > 0) {
+        model_t *model = &srv.model;
+        const int gpu_dev = model->gpu.device;
+        int n_attn_ord = model->gpu.gpu_kv_layers;
+        if (n_attn_ord <= 0) n_attn_ord = picolm_count_attn_layers(model);
+        if (!kv_mirror_ensure(model)) {
+            fprintf(stderr, "[server] slot_save_file: cannot allocate the host KV mirror to save %s\n", full_path);
+            return -2;
+        }
+        if (!picolm_gpu_kv_flush_to_cpu(model->state.key_cache, model->state.val_cache,
+                                        n_attn_ord, model->config.max_seq_len, srv.kv_pos,
+                                        model->state.kv_row_size_k, model->state.kv_row_size_v,
+                                        gpu_dev)) {
+            fprintf(stderr, "[server] slot_save_file: failed to download the GPU KV cache before saving %s\n", full_path);
+            return -3;
+        }
+    }
+#endif
+    t0 = get_time_ms();
+    int save_pos = srv.kv_pos;
+    if (save_pos > srv.last_prompt_len) save_pos = srv.last_prompt_len;
+    int save_errno = 0;
+    if (kvcache_save_ex(&srv.model, full_path, save_pos, srv.last_prompt_tokens, &save_errno) != 0) {
+        fprintf(stderr, "[server] slot_save_file: save to %s failed (errno=%d: %s)\n",
+                full_path, save_errno, strerror(save_errno));
+        if (out_errno) *out_errno = save_errno;
+        return -1;
+    }
+    if (out_ms) *out_ms = get_time_ms() - t0;
+    if (out_save_pos) *out_save_pos = save_pos;
+    {
+        int append_errno = 0;
+        if (slot_append_checkpoints(full_path, &append_errno) != 0) {
+            fprintf(stderr, "[server] slot_save_file: checkpoint append to %s failed (errno=%d: %s)\n",
+                    full_path, append_errno, strerror(append_errno));
+            if (out_errno) *out_errno = append_errno;
+            return -4;
+        }
+    }
+    return 0;
+}
+
+/* Append the in-memory SSM checkpoints to a slot file, after the main
+ * KV/SSM data written by kvcache_save_ex(). Includes the rolling
+ * checkpoint if active, written after the linked-list checkpoints
+ * since it is typically the most recent. Returns 0 on success (or when
+ * there is nothing to append), -1 on a failed write (*out_errno = errno).
+ * This is the checkpoint half of /slots?action=save; slot_save_file()
+ * below calls it, so files written by completion requests get the same
+ * checkpoint section as files written by /slots. */
+static int slot_append_checkpoints(const char *full_path, int *out_errno) {
+    int n_cps = checkpoint_count();
+    int has_rolling = (srv.rolling_checkpoint_valid && srv.rolling_checkpoint_data != NULL);
+    if ((n_cps > 0 || has_rolling) && srv.checkpoint_snapshot_size > 0) {
+        /* Open file for appending */
+#ifdef _WIN32
+        int fd = _open(full_path, _O_WRONLY | _O_APPEND | _O_BINARY);
+#else
+        int fd = open(full_path, O_WRONLY | O_APPEND);
+#endif
+        if (fd >= 0) {
+            /* Checkpoint header: 2 uint32_t = [CHECKPOINT_MAGIC, count] */
+            uint32_t cp_magic = 0x43505350; /* "CSPS" backwards */
+            /* Dedup: skip rolling if its position already exists in the linked list */
+            int rolling_written = has_rolling && !checkpoint_exists(srv.rolling_checkpoint_n_tokens);
+            uint32_t cp_count = (uint32_t)(n_cps + rolling_written);
+            /* Every write is checked. These used to ignore their return
+             * values, so a slot file that ran out of space at this point
+             * was reported as fully saved while being truncated: the
+             * reader then loaded a half-written checkpoint set. */
+            int cp_ok = 1;
+#ifdef _WIN32
+            if (_write(fd, (char *)&cp_magic, sizeof(cp_magic)) != (int)sizeof(cp_magic) ||
+                _write(fd, (char *)&cp_count, sizeof(cp_count)) != (int)sizeof(cp_count)) cp_ok = 0;
+#else
+            if (write(fd, &cp_magic, sizeof(cp_magic)) != (ssize_t)sizeof(cp_magic) ||
+                write(fd, &cp_count, sizeof(cp_count)) != (ssize_t)sizeof(cp_count)) cp_ok = 0;
+#endif
+            /* Write each linked-list checkpoint: [n_tokens (uint32_t), data (bytes)] */
+            picolm_checkpoint_t *cp = srv.checkpoints;
+            while (cp && cp_ok) {
+                uint32_t cp_n = (uint32_t)cp->n_tokens;
+#ifdef _WIN32
+                if (_write(fd, (char *)&cp_n, sizeof(cp_n)) != (int)sizeof(cp_n)) cp_ok = 0;
+                if (cp_ok && _write(fd, (char *)cp->data, (unsigned)srv.checkpoint_snapshot_size)
+                             != (int)srv.checkpoint_snapshot_size) cp_ok = 0;
+#else
+                if (write(fd, &cp_n, sizeof(cp_n)) != (ssize_t)sizeof(cp_n)) cp_ok = 0;
+                if (cp_ok && write(fd, cp->data, srv.checkpoint_snapshot_size)
+                             != (ssize_t)srv.checkpoint_snapshot_size) cp_ok = 0;
+#endif
+                cp = cp->next;
+            }
+            /* Write rolling checkpoint after linked-list ones (already deduped above) */
+            if (rolling_written && cp_ok) {
+                uint32_t cp_n = (uint32_t)srv.rolling_checkpoint_n_tokens;
+#ifdef _WIN32
+                if (_write(fd, (char *)&cp_n, sizeof(cp_n)) != (int)sizeof(cp_n)) cp_ok = 0;
+                if (cp_ok && _write(fd, (char *)srv.rolling_checkpoint_data, (unsigned)srv.checkpoint_snapshot_size)
+                             != (int)srv.checkpoint_snapshot_size) cp_ok = 0;
+#else
+                if (write(fd, &cp_n, sizeof(cp_n)) != (ssize_t)sizeof(cp_n)) cp_ok = 0;
+                if (cp_ok && write(fd, srv.rolling_checkpoint_data, srv.checkpoint_snapshot_size)
+                             != (ssize_t)srv.checkpoint_snapshot_size) cp_ok = 0;
+#endif
+            }
+            int cp_errno = cp_ok ? 0 : errno;
+#ifdef _WIN32
+            _close(fd);
+#else
+            close(fd);
+#endif
+            if (!cp_ok) {
+                fprintf(stderr, "\n[server] WARNING: checkpoint append to %s failed "
+                                "(errno=%d: %s); the slot file is incomplete\n",
+                        full_path, cp_errno, strerror(cp_errno));
+                if (out_errno) *out_errno = cp_errno;
+                return -1;
+            }
+            fprintf(stderr, "\n[server] Saved %d SSM checkpoints (%.1f MB total)\n",
+                    n_cps + rolling_written, (double)(n_cps + rolling_written) * (double)srv.checkpoint_snapshot_size / (1024*1024));
+        } else {
+            int e = errno;
+            fprintf(stderr, "\n[server] WARNING: cannot open %s for checkpoint append "
+                            "(errno=%d: %s); the slot file is incomplete\n",
+                    full_path, e, strerror(e));
+            if (out_errno) *out_errno = e;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Load the SSM checkpoints appended to a slot file by
+ * slot_append_checkpoints(), after kvcache_load() has restored the
+ * KV/SSM state. This is the checkpoint half of /slots?action=restore;
+ * slot_restore_file() below calls it, so a file written by a completion
+ * request restores its intermediate checkpoints exactly as one written
+ * by /slots does. */
+static void slot_load_checkpoints(const char *full_path) {
+    if (srv.checkpoint_snapshot_size > 0) {
+        /* Seek to end of file and look for checkpoint data */
+#ifdef _WIN32
+        int fd = _open(full_path, _O_RDONLY | _O_BINARY);
+#else
+        int fd = open(full_path, O_RDONLY);
+#endif
+        if (fd >= 0) {
+            /* Read the main header to determine file size of KV data.
+             *
+             * v4 writes 13 words, v5 appends a 14th = GLM-5 state blob
+             * size.  This used to read only 13 words unconditionally, so
+             * for GLM-5 (v5) files the blob size was never seen and the
+             * checkpoint section was located 240+ MB too early -- right
+             * inside the MLA/KDA state blob.  The magic check then failed
+             * ("No SSM checkpoint section found ... magic=0x3CA01E46"),
+             * or, worse, could have matched by chance and restored a
+             * snapshot taken from the middle of the state blob.  Read the
+             * full 14 words and derive sizeof(header) from the version.
+             */
+            uint32_t header[16];
+            memset(header, 0, sizeof(header));
+#ifdef _WIN32
+            ssize_t hdr_read = (ssize_t)_read(fd, (char *)header, 13 * sizeof(uint32_t));
+#else
+            ssize_t hdr_read = read(fd, header, 13 * sizeof(uint32_t));
+#endif
+            if (hdr_read == (ssize_t)(13 * sizeof(uint32_t)) &&
+                (header[0] & 0xF) >= 5) {
+                /* v5 has a 14th word: the GLM-5 state blob size (uint32_t,
+                 * may be truncated). v6 has a 15th word: high 32 bits. */
+#ifdef _WIN32
+                ssize_t extra = (ssize_t)_read(fd, (char *)&header[13], sizeof(uint32_t));
+#else
+                ssize_t extra = read(fd, &header[13], sizeof(uint32_t));
+#endif
+                if (extra == (ssize_t)sizeof(uint32_t)) {
+                    hdr_read = 14 * sizeof(uint32_t);
+                    uint32_t ver = header[0] & 0xF;
+                    if (ver >= 6) {
+#ifdef _WIN32
+                        ssize_t extra2 = (ssize_t)_read(fd, (char *)&header[14], sizeof(uint32_t));
+#else
+                        ssize_t extra2 = read(fd, &header[14], sizeof(uint32_t));
+#endif
+                        if (extra2 == (ssize_t)sizeof(uint32_t)) {
+                            hdr_read = 15 * sizeof(uint32_t);
+                        }
+                    }
+                    /* v7 adds a 16th word: the generic recurrent blob size
+                     * (DeepSeek-V4.1's rings). Not reading it leaves
+                     * header[15] at 0, so the blob is left out of kv_end
+                     * and the checkpoint seek lands inside it. */
+                    if (ver >= 7) {
+#ifdef _WIN32
+                        ssize_t extra3 = (ssize_t)_read(fd, (char *)&header[15], sizeof(uint32_t));
+#else
+                        ssize_t extra3 = read(fd, &header[15], sizeof(uint32_t));
+#endif
+                        if (extra3 == (ssize_t)sizeof(uint32_t)) {
+                            hdr_read = 16 * sizeof(uint32_t);
+                        }
+                    }
+                } else {
+                    header[13] = 0;
+                }
+            }
+            if (hdr_read >= (ssize_t)(13 * sizeof(uint32_t))) {
+                uint32_t ver = header[0] & 0xF;
+                /* Number of header words actually present on disk.
+                 * v4: 13, v5: 14, v6: 15, v7: 16.
+                 *
+                 * This MUST track model_kv_cache.c's header_words, or every
+                 * offset below is wrong by whole words and the checkpoint
+                 * magic lands in the middle of the payload -- reported as
+                 * "No SSM checkpoint section found ... magic=<garbage>",
+                 * which reads like a corrupt file and is a reader bug. */
+                off_t hdr_bytes = (off_t)((ver >= 7 ? 16 : (ver >= 6 ? 15 : (ver >= 5 ? 14 : 13)))
+                                          * sizeof(uint32_t));
+                int file_n_pos = (int)header[1];
+                int file_layers = (int)header[2];
+                int file_n_kv_heads = (int)header[3];
+                int file_head_dim = (int)header[4];
+                int kv_type_k = (int)header[5];
+                int kv_type_v = (int)header[6];
+
+                /* Calculate where KV data ends */
+                off_t kv_end = hdr_bytes;
+                if (ver >= 4) {
+                    /* Token sequence */
+                    if (file_n_pos > 0) {
+                        kv_end += (off_t)file_n_pos * (off_t)sizeof(uint32_t);
+                    }
+                    /* Layer bitmap */
+                    kv_end += (off_t)file_layers;
+                }
+
+                /* KV data. The FILE says how many layers carry a generic
+                 * GQA K/V in header[11] (kv_layer_count), so use that
+                 * rather than re-counting the bitmap: several
+                 * architectures zero their row sizes (DeepSeek-V3 MLA,
+                 * DeepSeek-V4.1 raw ring + CSA/HCA) while the generic
+                 * layer map can still be populated, and a reader that
+                 * re-derived the count from the bitmap would then skip
+                 * bytes the writer never wrote and land the checkpoint
+                 * seek in the middle of the payload. header[11] is written
+                 * by kvcache_save_ex() from s->kv_layer_count, i.e. it
+                 * describes exactly what follows, for every architecture. */
+                int n_gqa_elements = file_n_kv_heads * file_head_dim;
+                size_t pos_stride_k = kv_stride_from_type(kv_type_k, n_gqa_elements);
+                size_t pos_stride_v = kv_stride_from_type(kv_type_v, n_gqa_elements);
+                int attn_layers = file_layers;
+                if (ver >= 4) {
+                    attn_layers = (int)header[11];
+                    if (attn_layers < 0 || attn_layers > file_layers) {
+                        fprintf(stderr, "\n[server] slot file declares %d kv layers "
+                                        "for %d layers; ignoring and using the bitmap\n",
+                                attn_layers, file_layers);
+                        attn_layers = -1;
+                    }
+                }
+                if (attn_layers < 0) {
+                    uint8_t *layer_map = (uint8_t *)alloca(file_layers);
+#ifdef _WIN32
+                    _lseeki64(fd, hdr_bytes + (file_n_pos > 0 ? (off_t)file_n_pos * (off_t)sizeof(uint32_t) : 0), SEEK_SET);
+#else
+                    lseek(fd, hdr_bytes + (file_n_pos > 0 ? (off_t)file_n_pos * (off_t)sizeof(uint32_t) : 0), SEEK_SET);
+#endif
+#ifdef _WIN32
+                    _read(fd, (char *)layer_map, (unsigned)file_layers);
+#else
+                    read(fd, layer_map, file_layers);
+#endif
+                    attn_layers = 0;
+                    for (int l = 0; l < file_layers; l++)
+                        if (layer_map[l]) attn_layers++;
+                }
+                /* Reset file position to beginning (we lseek'd for bitmap read) */
+#ifdef _WIN32
+                _lseeki64(fd, 0, SEEK_SET);
+#else
+                lseek(fd, 0, SEEK_SET);
+#endif
+                kv_end += (off_t)attn_layers * file_n_pos * (off_t)(pos_stride_k + pos_stride_v);
+
+                /* SSM state (v4 only) */
+                if (ver >= 4) {
+                    int has_ssm = (int)header[9];
+                    uint32_t ssm_sz = header[10];
+                    if (has_ssm && ssm_sz > 0) {
+                        kv_end += (off_t)ssm_sz;
+                    }
+                }
+                /* GLM-5 state blob (v5/v6): MLA latent caches + KDA states.
+                 * kvcache_save() streams this after the SSM state and
+                 * before the checkpoint section, so it MUST be included
+                 * here or every checkpoint lookup seeks into the middle of
+                 * the blob.  GLM-5 reports has_ssm=0, so the SSM branch
+                 * above does not cover it.
+                 * v5 stores a truncated uint32_t; v6 stores lo+hi. */
+                if (ver >= 5) {
+                    size_t glm5_sz;
+                    if (ver >= 6) {
+                        glm5_sz = (size_t)header[13] | ((size_t)header[14] << 32);
+                    } else {
+                        /* v5: the stored value may be truncated. Compute
+                         * the expected size from n_pos and use it if the
+                         * file value looks truncated (smaller than expected). */
+                        glm5_sz = (size_t)header[13];
+                        if (srv.model.config.is_glm5) {
+                            size_t expect = model_glm5_snapshot_size(&srv.model, file_n_pos);
+                            if (glm5_sz < expect && expect > 0) {
+                                glm5_sz = expect;
+                            }
+                        }
+                    }
+                    if (glm5_sz > 0) {
+                        kv_end += (off_t)glm5_sz;
+                    }
+                }
+                /* Recurrent state blob (v7): DeepSeek-V4.1's raw key ring,
+                 * compressor rings and Engram ring. kvcache_save_ex()
+                 * streams it after the GLM-5 section and before the
+                 * checkpoint section, so leaving it out of kv_end seeks the
+                 * checkpoint reader into the middle of the blob. A V4.1
+                 * model reports has_ssm=0 and has no GLM-5 state, so
+                 * neither branch above covers it. */
+                if (ver >= 7) {
+                    const uint32_t rec_sz = header[15];
+                    if (rec_sz > 0) kv_end += (off_t)rec_sz;
+                }
+
+                /* Sanity-check the offset we are about to seek to. If it
+                 * lands outside the file, the stride computation above is
+                 * wrong for this format -- say so with the numbers instead
+                 * of reporting a bogus magic value, which is what made the
+                 * TQ4 case look like a corrupt file rather than a reader
+                 * bug. */
+                {
+                    off_t fsz = 0;
+#ifdef _WIN32
+                    fsz = _lseeki64(fd, 0, SEEK_END);
+#else
+                    fsz = lseek(fd, 0, SEEK_END);
+#endif
+                    if (fsz > 0 && (kv_end < 0 || kv_end + 8 > fsz)) {
+                        fprintf(stderr, "\n[server] checkpoint section offset %lld is "
+                                        "outside the file (%lld bytes) -- the KV row stride "
+                                        "for kv_type k=%d v=%d looks wrong\n",
+                                (long long)kv_end, (long long)fsz,
+                                (int)header[5], (int)header[6]);
+                    }
+                }
+
+                /* Seek to end of KV data and try to read checkpoint magic */
+#ifdef _WIN32
+                _lseeki64(fd, kv_end, SEEK_SET);
+#else
+                lseek(fd, kv_end, SEEK_SET);
+#endif
+                uint32_t cp_magic;
+#ifdef _WIN32
+                ssize_t mr = (ssize_t)_read(fd, (char *)&cp_magic, sizeof(cp_magic));
+#else
+                ssize_t mr = read(fd, &cp_magic, sizeof(cp_magic));
+#endif
+                if (mr == (ssize_t)sizeof(cp_magic) && cp_magic == 0x43505350) {
+                    uint32_t cp_count;
+#ifdef _WIN32
+                    _read(fd, (char *)&cp_count, sizeof(cp_count));
+#else
+                    read(fd, &cp_count, sizeof(cp_count));
+#endif
+                    if (cp_count > 0 && cp_count <= 1024) {
+                        /* Load checkpoints into linked list */
+                        for (uint32_t i = 0; i < cp_count; i++) {
+                            uint32_t cp_n;
+#ifdef _WIN32
+                            _read(fd, (char *)&cp_n, sizeof(cp_n));
+#else
+                            read(fd, &cp_n, sizeof(cp_n));
+#endif
+                            if (cp_n > 0) {
+                                picolm_checkpoint_t *cp = (picolm_checkpoint_t *)calloc(1, sizeof(*cp));
+                                if (cp) {
+                                    cp->n_tokens = (int)cp_n;
+                                    cp->data = (uint8_t *)malloc(srv.checkpoint_snapshot_size);
+                                    if (cp->data) {
+#ifdef _WIN32
+                                        _read(fd, (char *)cp->data, (unsigned)srv.checkpoint_snapshot_size);
+#else
+                                        read(fd, cp->data, srv.checkpoint_snapshot_size);
+#endif
+                                        /* Insert in sorted order */
+                                        picolm_checkpoint_t *prev = NULL;
+                                        picolm_checkpoint_t *cur = srv.checkpoints;
+                                        while (cur && cur->n_tokens < cp->n_tokens) {
+                                            prev = cur;
+                                            cur = cur->next;
+                                        }
+                                        if (prev) prev->next = cp;
+                                        else srv.checkpoints = cp;
+                                        cp->next = cur;
+                                    } else {
+                                        free(cp);
+                                    }
+                                }
+                            } else {
+                                /* Skip data for invalid checkpoint */
+#ifdef _WIN32
+                                uint8_t *skip_buf = (uint8_t *)alloca(srv.checkpoint_snapshot_size > 4096 ? 4096 : srv.checkpoint_snapshot_size);
+                                size_t skip = srv.checkpoint_snapshot_size;
+                                while (skip > 0) {
+                                    size_t chunk = skip < 4096 ? skip : 4096;
+                                    _read(fd, (char *)skip_buf, (unsigned)chunk);
+                                    skip -= chunk;
+                                }
+#else
+                                uint8_t *skip_buf = (uint8_t *)alloca(srv.checkpoint_snapshot_size > 4096 ? 4096 : srv.checkpoint_snapshot_size);
+                                size_t skip = srv.checkpoint_snapshot_size;
+                                while (skip > 0) {
+                                    size_t chunk = skip < 4096 ? skip : 4096;
+                                    read(fd, skip_buf, chunk);
+                                    skip -= chunk;
+                                }
+#endif
+                            }
+                        }
+                        fprintf(stderr, "\n[server] Restored %d SSM checkpoints: ", cp_count);
+                        picolm_checkpoint_t *ecp = srv.checkpoints;
+                        while (ecp) {
+                            fprintf(stderr, "%d ", ecp->n_tokens);
+                            ecp = ecp->next;
+                        }
+                        fprintf(stderr, "\n");
+                    } else {
+                        /* cp_count == 0 or cp_count > 1024: skip the data */
+                        if (cp_count > 1024) {
+                            fprintf(stderr, "\n[server] SKIPPING %u SSM checkpoints "
+                                    "(exceeds limit of 1024); increase the limit if needed\n",
+                                    cp_count);
+                        }
+                        /* Each checkpoint entry: 4 bytes (n_tokens) + checkpoint_snapshot_size bytes */
+                        size_t entry_sz = 4 + srv.checkpoint_snapshot_size;
+                        uint8_t *skip_buf = (uint8_t *)alloca(entry_sz < 4096 ? 4096 : entry_sz);
+                        for (uint32_t i = 0; i < cp_count; i++) {
+                            size_t remain = entry_sz;
+                            while (remain > 0) {
+                                size_t chunk = remain < 4096 ? remain : 4096;
+#ifdef _WIN32
+                                _read(fd, (char *)skip_buf, (unsigned)chunk);
+#else
+                                read(fd, skip_buf, chunk);
+#endif
+                                remain -= chunk;
+                            }
+                        }
+                    }
+                } else {
+                    fprintf(stderr, "\n[server] No SSM checkpoint section found at offset %lld (magic=0x%08X, expected=0x43505350)\n",
+                            (long long)kv_end, (unsigned)cp_magic);
+                }
+            }
+        }
+#ifdef _WIN32
+        _close(fd);
+#else
+        close(fd);
+#endif
+    }
+}
+
 /* ---- Endpoint: POST /slots?action=save|restore|erase ---- */
 
 static void handle_slots_post(SOCKET sock, const char *body) {
@@ -2053,60 +2626,28 @@ static void handle_slots_post(SOCKET sock, const char *body) {
             return;
         }
 
-        /* Download the GPU KV cache to the host mirror before saving.
-         *
-         * kvcache_save() knows nothing about the GPU: it writes whatever the host mirror
-         * (s->key_cache/s->val_cache) holds, and GPU generation never writes the host mirror.
-         * This used to be gated on `kv_type_k == F16 && kv_type_v == F16`, so with a QUANTISED
-         * cache (-ctk q4_0 / tq4 ..., the only configuration in which a long context fits in
-         * 24 GB) nothing was downloaded and the slot file held zeros for everything the GPU had
-         * generated. /slot restore uploads for EVERY type, so restoring that file then
-         * overwrote the good device cache with them: correct SSM state against a destroyed KV
-         * cache, i.e. "the slot loads fine, then the output is garbage".
-         *
-         * Host and device layouts are byte-identical for every KV type (row size
-         * kv_row_size_k/v bytes per position, layer pitch max_seq_len rows), so no type gate
-         * is needed. Only the layers the DEVICE holds (gpu_kv_layers) may be read: asking for
-         * more reads past the end of the device cache on a partial-offload (NGL) split. */
-#ifdef PICOLM_GPU
-        if (srv.model.gpu.kv_active && srv.model.gpu.device >= 0 && srv.kv_pos > 0) {
-            model_t *model = &srv.model;
-            const int gpu_dev = model->gpu.device;
-            int n_attn_ord = model->gpu.gpu_kv_layers;
-            if (n_attn_ord <= 0) n_attn_ord = picolm_count_attn_layers(model);
-            /* The host mirror is lazy: this flush is about to write into it. */
-            if (!kv_mirror_ensure(model)) {
-                http_send(sock, 500, "application/json",
-                    "{\"error\":{\"message\":\"Cannot allocate the host KV mirror to save "
-                    "the slot\"}}");
-                return;
-            }
-            if (!picolm_gpu_kv_flush_to_cpu(model->state.key_cache, model->state.val_cache,
-                                            n_attn_ord, model->config.max_seq_len, srv.kv_pos,
-                                            model->state.kv_row_size_k, model->state.kv_row_size_v,
-                                            gpu_dev)) {
-                http_send(sock, 500, "application/json",
-                    "{\"error\":{\"message\":\"Failed to download the GPU KV cache before saving; "
-                    "refusing to write a slot file that would be zeros\"}}");
-                return;
-            }
-        }
-#endif
-        double t0 = get_time_ms();
-        /* srv.kv_pos counts VALID KV rows; srv.last_prompt_tokens only holds
-         * srv.last_prompt_len entries. They are kept equal by the generation
-         * epilogues (see KV_WRITTEN), but kvcache_save() reads n_pos token IDs
-         * unconditionally, so clamp here rather than ever read past the array. */
-        int save_pos = srv.kv_pos;
-        if (save_pos > srv.last_prompt_len) save_pos = srv.last_prompt_len;
+        /* One implementation, shared with the completion handlers:
+         * GPU KV flush, kvcache_save_ex(), then the SSM checkpoint append
+         * (slot_save_file()). Map its return codes onto the /slots
+         * responses, preserving HEAD's messages. */
+        int save_pos = 0;
         int save_errno = 0;
-        int rc = kvcache_save_ex(&srv.model, full_path, save_pos,
-                                 srv.last_prompt_tokens, &save_errno);
-        double t_ms = get_time_ms() - t0;
-
-        if (rc != 0) {
-            /* Say WHY. A bare "Failed to save slot" over a 0-byte file is what
-             * made a full disk look like a PicoLM/Windows path bug. */
+        double t_ms = 0;
+        int n_cps_before = checkpoint_count();
+        int save_rc = slot_save_file(full_path, &save_pos, &save_errno, &t_ms);
+        if (save_rc == -2) {
+            http_send(sock, 500, "application/json",
+                "{\"error\":{\"message\":\"Cannot allocate the host KV mirror to save "
+                "the slot\"}}");
+            return;
+        }
+        if (save_rc == -3) {
+            http_send(sock, 500, "application/json",
+                "{\"error\":{\"message\":\"Failed to download the GPU KV cache before saving; "
+                "refusing to write a slot file that would be zeros\"}}");
+            return;
+        }
+        if (save_rc == -1) {
             char msg[2048 + 256];   /* must hold full_path (2048) + text */
             if (save_errno)
                 snprintf(msg, sizeof(msg),
@@ -2127,97 +2668,23 @@ static void handle_slots_post(SOCKET sock, const char *body) {
             cJSON_Delete(eo);
             return;
         }
-
-        /* Append checkpoints to the file (after main KV+SSM data).
-         * Includes the rolling checkpoint if active, written after linked-list
-         * checkpoints since it's typically the most recent. */
-        int n_cps = checkpoint_count();
-        int has_rolling = (srv.rolling_checkpoint_valid && srv.rolling_checkpoint_data != NULL);
-        if ((n_cps > 0 || has_rolling) && srv.checkpoint_snapshot_size > 0) {
-            /* Open file for appending */
-#ifdef _WIN32
-            int fd = _open(full_path, _O_WRONLY | _O_APPEND | _O_BINARY);
-#else
-            int fd = open(full_path, O_WRONLY | O_APPEND);
-#endif
-            if (fd >= 0) {
-                /* Checkpoint header: 2 uint32_t = [CHECKPOINT_MAGIC, count] */
-                uint32_t cp_magic = 0x43505350; /* "CSPS" backwards */
-                /* Dedup: skip rolling if its position already exists in the linked list */
-                int rolling_written = has_rolling && !checkpoint_exists(srv.rolling_checkpoint_n_tokens);
-                uint32_t cp_count = (uint32_t)(n_cps + rolling_written);
-                /* Every write is checked. These used to ignore their return
-                 * values, so a slot file that ran out of space at this point
-                 * was reported as fully saved while being truncated: the
-                 * reader then loaded a half-written checkpoint set. */
-                int cp_ok = 1;
-#ifdef _WIN32
-                if (_write(fd, (char *)&cp_magic, sizeof(cp_magic)) != (int)sizeof(cp_magic) ||
-                    _write(fd, (char *)&cp_count, sizeof(cp_count)) != (int)sizeof(cp_count)) cp_ok = 0;
-#else
-                if (write(fd, &cp_magic, sizeof(cp_magic)) != (ssize_t)sizeof(cp_magic) ||
-                    write(fd, &cp_count, sizeof(cp_count)) != (ssize_t)sizeof(cp_count)) cp_ok = 0;
-#endif
-                /* Write each linked-list checkpoint: [n_tokens (uint32_t), data (bytes)] */
-                picolm_checkpoint_t *cp = srv.checkpoints;
-                while (cp && cp_ok) {
-                    uint32_t cp_n = (uint32_t)cp->n_tokens;
-#ifdef _WIN32
-                    if (_write(fd, (char *)&cp_n, sizeof(cp_n)) != (int)sizeof(cp_n)) cp_ok = 0;
-                    if (cp_ok && _write(fd, (char *)cp->data, (unsigned)srv.checkpoint_snapshot_size)
-                                 != (int)srv.checkpoint_snapshot_size) cp_ok = 0;
-#else
-                    if (write(fd, &cp_n, sizeof(cp_n)) != (ssize_t)sizeof(cp_n)) cp_ok = 0;
-                    if (cp_ok && write(fd, cp->data, srv.checkpoint_snapshot_size)
-                                 != (ssize_t)srv.checkpoint_snapshot_size) cp_ok = 0;
-#endif
-                    cp = cp->next;
-                }
-                /* Write rolling checkpoint after linked-list ones (already deduped above) */
-                if (rolling_written && cp_ok) {
-                    uint32_t cp_n = (uint32_t)srv.rolling_checkpoint_n_tokens;
-#ifdef _WIN32
-                    if (_write(fd, (char *)&cp_n, sizeof(cp_n)) != (int)sizeof(cp_n)) cp_ok = 0;
-                    if (cp_ok && _write(fd, (char *)srv.rolling_checkpoint_data, (unsigned)srv.checkpoint_snapshot_size)
-                                 != (int)srv.checkpoint_snapshot_size) cp_ok = 0;
-#else
-                    if (write(fd, &cp_n, sizeof(cp_n)) != (ssize_t)sizeof(cp_n)) cp_ok = 0;
-                    if (cp_ok && write(fd, srv.rolling_checkpoint_data, srv.checkpoint_snapshot_size)
-                                 != (ssize_t)srv.checkpoint_snapshot_size) cp_ok = 0;
-#endif
-                }
-#ifdef _WIN32
-                _close(fd);
-#else
-                close(fd);
-#endif
-                if (!cp_ok) {
-                    int e = errno;
-                    fprintf(stderr, "\n[server] WARNING: checkpoint append to %s failed "
-                                    "(errno=%d: %s); the slot file is incomplete\n",
-                            full_path, e, strerror(e));
-                    {   /* Report it instead of claiming success. */
-                        char msg[2048 + 256];
-                        snprintf(msg, sizeof(msg),
-                            "Slot written but %d SSM checkpoints could not be appended: %s "
-                            "(errno=%d, path=%s). The file is incomplete; restore will only "
-                            "work up to the checkpoint data.",
-                            n_cps, strerror(e), e, full_path);
-                        cJSON *eo = cJSON_CreateObject();
-                        cJSON *em = cJSON_CreateObject();
-                        cJSON_AddStringToObject(em, "message", msg);
-                        cJSON_AddNumberToObject(em, "errno", e);
-                        cJSON_AddItemToObject(eo, "error", em);
-                        char *js = cJSON_PrintUnformatted(eo);
-                        http_send(sock, 500, "application/json", js ? js : "{\"error\":\"append failed\"}");
-                        free(js);
-                        cJSON_Delete(eo);
-                        return;
-                    }
-                }
-                fprintf(stderr, "\n[server] Saved %d SSM checkpoints (%.1f MB total)\n",
-                        n_cps + rolling_written, (double)(n_cps + rolling_written) * (double)srv.checkpoint_snapshot_size / (1024*1024));
-            }
+        if (save_rc == -4) {
+            char msg[2048 + 256];
+            snprintf(msg, sizeof(msg),
+                "Slot written but %d SSM checkpoints could not be appended: %s "
+                "(errno=%d, path=%s). The file is incomplete; restore will only "
+                "work up to the checkpoint data.",
+                n_cps_before, strerror(save_errno), save_errno, full_path);
+            cJSON *eo = cJSON_CreateObject();
+            cJSON *em = cJSON_CreateObject();
+            cJSON_AddStringToObject(em, "message", msg);
+            cJSON_AddNumberToObject(em, "errno", save_errno);
+            cJSON_AddItemToObject(eo, "error", em);
+            char *js = cJSON_PrintUnformatted(eo);
+            http_send(sock, 500, "application/json", js ? js : "{\"error\":\"append failed\"}");
+            free(js);
+            cJSON_Delete(eo);
+            return;
         }
 
         /* Build response */
@@ -2251,410 +2718,17 @@ static void handle_slots_post(SOCKET sock, const char *body) {
             return;
         }
 
-        double t0 = get_time_ms();
-        int *restored_tokens = NULL;
-        int n_restored = kvcache_load(&srv.model, full_path, &restored_tokens);
-        double t_ms = get_time_ms() - t0;
-
+        /* One implementation, shared with the completion handlers:
+         * kvcache_load(), GPU upload, checkpoint_clear(), token adoption,
+         * then the appended SSM-checkpoint scan (slot_restore_file()). */
+        int n_restored = 0;
+        double t_ms = 0;
+        n_restored = slot_restore_file(full_path, &t_ms);
         if (n_restored <= 0) {
-            free(restored_tokens);
             http_send(sock, 500, "application/json",
                 "{\"error\":{\"message\":\"Failed to restore slot\"}}");
             return;
         }
-
-        srv.kv_pos = n_restored;
-        /* Sync restored CPU state to GPU: KV cache + SSM state */
-#ifdef PICOLM_GPU
-        {
-            model_t *model = &srv.model;
-            int gpu_dev = model->gpu.device;
-            if (model->gpu.kv_active && gpu_dev >= 0) {
-                const model_config_t *c = &model->config;
-                /* Upload the restored KV cache to the GPU.
-                 *
-                 * This was gated on `kv_type_k == F16 && kv_type_v == F16`, so
-                 * for a QUANTISED cache (-ctk q4_0 -ctv q4_0, i.e. the only
-                 * configuration in which a long context fits in 24 GB) the
-                 * upload was skipped entirely while the SSM state below was
-                 * still synced. The model then ran with correct recurrent state
-                 * against a GPU KV cache that had never been filled -- which is
-                 * exactly "the slot loads fine, then the output is garbage".
-                 *
-                 * picolm_gpu_kv_upload_layer() has derived the row size from
-                 * the cache's own layout since the --cache fix, and the host
-                 * cache kvcache_load() filled is already in that same format,
-                 * so no type gate is needed: q4_0/q8_0 upload byte-for-byte.
-                 * The CLI path (picolm.c) was fixed the same way and has been
-                 * correct since; this is the copy that was missed. */
-                {
-                    for (int l = 0; l < c->n_layers; l++) {
-                        if (!model->weights.layers[l].is_attn_layer) continue;
-                        int ao = model->state.kv_layer_ordinal[l];
-                        const void *k_rows = (const void *)(model->state.key_cache +
-                            (size_t)ao * c->max_seq_len * model->state.kv_row_size_k);
-                        const void *v_rows = (const void *)(model->state.val_cache +
-                            (size_t)ao * c->max_seq_len * model->state.kv_row_size_v);
-                        picolm_gpu_kv_upload_layer(1, ao, n_restored,
-                            k_rows, c->n_kv_heads, c->head_dim, c->max_seq_len, gpu_dev);
-                        picolm_gpu_kv_upload_layer(0, ao, n_restored,
-                            v_rows, c->n_kv_heads, c->head_dim, c->max_seq_len, gpu_dev);
-                    }
-                    picolm_gpu_sync(gpu_dev);
-                }
-                /* Upload SSM state */
-                picolm_ssm_state_sync_to_device(model, gpu_dev);
-            }
-        }
-#endif
-        /* Clear checkpoints on restore (conversation state is from file) */
-        checkpoint_clear();
-        /* Restore last_prompt_tokens from saved token sequence */
-        if (restored_tokens) {
-            if (n_restored > srv.max_last_prompt) {
-                srv.max_last_prompt = n_restored * 2;
-                srv.last_prompt_tokens = (int *)realloc(srv.last_prompt_tokens,
-                    (size_t)srv.max_last_prompt * sizeof(int));
-            }
-            memcpy(srv.last_prompt_tokens, restored_tokens, (size_t)n_restored * sizeof(int));
-            srv.last_prompt_len = n_restored;
-            free(restored_tokens);
-        } else {
-            srv.last_prompt_len = 0;
-        }
-
-        /* Restore checkpoints from the file (appended after main KV+SSM data) */
-        if (srv.checkpoint_snapshot_size > 0) {
-            /* Seek to end of file and look for checkpoint data */
-#ifdef _WIN32
-            int fd = _open(full_path, _O_RDONLY | _O_BINARY);
-#else
-            int fd = open(full_path, O_RDONLY);
-#endif
-            if (fd >= 0) {
-                /* Read the main header to determine file size of KV data.
-                 *
-                 * v4 writes 13 words, v5 appends a 14th = GLM-5 state blob
-                 * size.  This used to read only 13 words unconditionally, so
-                 * for GLM-5 (v5) files the blob size was never seen and the
-                 * checkpoint section was located 240+ MB too early -- right
-                 * inside the MLA/KDA state blob.  The magic check then failed
-                 * ("No SSM checkpoint section found ... magic=0x3CA01E46"),
-                 * or, worse, could have matched by chance and restored a
-                 * snapshot taken from the middle of the state blob.  Read the
-                 * full 14 words and derive sizeof(header) from the version.
-                 */
-                uint32_t header[16];
-                memset(header, 0, sizeof(header));
-#ifdef _WIN32
-                ssize_t hdr_read = (ssize_t)_read(fd, (char *)header, 13 * sizeof(uint32_t));
-#else
-                ssize_t hdr_read = read(fd, header, 13 * sizeof(uint32_t));
-#endif
-                if (hdr_read == (ssize_t)(13 * sizeof(uint32_t)) &&
-                    (header[0] & 0xF) >= 5) {
-                    /* v5 has a 14th word: the GLM-5 state blob size (uint32_t,
-                     * may be truncated). v6 has a 15th word: high 32 bits. */
-#ifdef _WIN32
-                    ssize_t extra = (ssize_t)_read(fd, (char *)&header[13], sizeof(uint32_t));
-#else
-                    ssize_t extra = read(fd, &header[13], sizeof(uint32_t));
-#endif
-                    if (extra == (ssize_t)sizeof(uint32_t)) {
-                        hdr_read = 14 * sizeof(uint32_t);
-                        uint32_t ver = header[0] & 0xF;
-                        if (ver >= 6) {
-#ifdef _WIN32
-                            ssize_t extra2 = (ssize_t)_read(fd, (char *)&header[14], sizeof(uint32_t));
-#else
-                            ssize_t extra2 = read(fd, &header[14], sizeof(uint32_t));
-#endif
-                            if (extra2 == (ssize_t)sizeof(uint32_t)) {
-                                hdr_read = 15 * sizeof(uint32_t);
-                            }
-                        }
-                        /* v7 adds a 16th word: the generic recurrent blob size
-                         * (DeepSeek-V4.1's rings). Not reading it leaves
-                         * header[15] at 0, so the blob is left out of kv_end
-                         * and the checkpoint seek lands inside it. */
-                        if (ver >= 7) {
-#ifdef _WIN32
-                            ssize_t extra3 = (ssize_t)_read(fd, (char *)&header[15], sizeof(uint32_t));
-#else
-                            ssize_t extra3 = read(fd, &header[15], sizeof(uint32_t));
-#endif
-                            if (extra3 == (ssize_t)sizeof(uint32_t)) {
-                                hdr_read = 16 * sizeof(uint32_t);
-                            }
-                        }
-                    } else {
-                        header[13] = 0;
-                    }
-                }
-                if (hdr_read >= (ssize_t)(13 * sizeof(uint32_t))) {
-                    uint32_t ver = header[0] & 0xF;
-                    /* Number of header words actually present on disk.
-                     * v4: 13, v5: 14, v6: 15, v7: 16.
-                     *
-                     * This MUST track model_kv_cache.c's header_words, or every
-                     * offset below is wrong by whole words and the checkpoint
-                     * magic lands in the middle of the payload -- reported as
-                     * "No SSM checkpoint section found ... magic=<garbage>",
-                     * which reads like a corrupt file and is a reader bug. */
-                    off_t hdr_bytes = (off_t)((ver >= 7 ? 16 : (ver >= 6 ? 15 : (ver >= 5 ? 14 : 13)))
-                                              * sizeof(uint32_t));
-                    int file_n_pos = (int)header[1];
-                    int file_layers = (int)header[2];
-                    int file_n_kv_heads = (int)header[3];
-                    int file_head_dim = (int)header[4];
-                    int kv_type_k = (int)header[5];
-                    int kv_type_v = (int)header[6];
-
-                    /* Calculate where KV data ends */
-                    off_t kv_end = hdr_bytes;
-                    if (ver >= 4) {
-                        /* Token sequence */
-                        if (file_n_pos > 0) {
-                            kv_end += (off_t)file_n_pos * (off_t)sizeof(uint32_t);
-                        }
-                        /* Layer bitmap */
-                        kv_end += (off_t)file_layers;
-                    }
-
-                    /* KV data. The FILE says how many layers carry a generic
-                     * GQA K/V in header[11] (kv_layer_count), so use that
-                     * rather than re-counting the bitmap: several
-                     * architectures zero their row sizes (DeepSeek-V3 MLA,
-                     * DeepSeek-V4.1 raw ring + CSA/HCA) while the generic
-                     * layer map can still be populated, and a reader that
-                     * re-derived the count from the bitmap would then skip
-                     * bytes the writer never wrote and land the checkpoint
-                     * seek in the middle of the payload. header[11] is written
-                     * by kvcache_save_ex() from s->kv_layer_count, i.e. it
-                     * describes exactly what follows, for every architecture. */
-                    int n_gqa_elements = file_n_kv_heads * file_head_dim;
-                    size_t pos_stride_k = kv_stride_from_type(kv_type_k, n_gqa_elements);
-                    size_t pos_stride_v = kv_stride_from_type(kv_type_v, n_gqa_elements);
-                    int attn_layers = file_layers;
-                    if (ver >= 4) {
-                        attn_layers = (int)header[11];
-                        if (attn_layers < 0 || attn_layers > file_layers) {
-                            fprintf(stderr, "\n[server] slot file declares %d kv layers "
-                                            "for %d layers; ignoring and using the bitmap\n",
-                                    attn_layers, file_layers);
-                            attn_layers = -1;
-                        }
-                    }
-                    if (attn_layers < 0) {
-                        uint8_t *layer_map = (uint8_t *)alloca(file_layers);
-#ifdef _WIN32
-                        _lseeki64(fd, hdr_bytes + (file_n_pos > 0 ? (off_t)file_n_pos * (off_t)sizeof(uint32_t) : 0), SEEK_SET);
-#else
-                        lseek(fd, hdr_bytes + (file_n_pos > 0 ? (off_t)file_n_pos * (off_t)sizeof(uint32_t) : 0), SEEK_SET);
-#endif
-#ifdef _WIN32
-                        _read(fd, (char *)layer_map, (unsigned)file_layers);
-#else
-                        read(fd, layer_map, file_layers);
-#endif
-                        attn_layers = 0;
-                        for (int l = 0; l < file_layers; l++)
-                            if (layer_map[l]) attn_layers++;
-                    }
-                    /* Reset file position to beginning (we lseek'd for bitmap read) */
-#ifdef _WIN32
-                    _lseeki64(fd, 0, SEEK_SET);
-#else
-                    lseek(fd, 0, SEEK_SET);
-#endif
-                    kv_end += (off_t)attn_layers * file_n_pos * (off_t)(pos_stride_k + pos_stride_v);
-
-                    /* SSM state (v4 only) */
-                    if (ver >= 4) {
-                        int has_ssm = (int)header[9];
-                        uint32_t ssm_sz = header[10];
-                        if (has_ssm && ssm_sz > 0) {
-                            kv_end += (off_t)ssm_sz;
-                        }
-                    }
-                    /* GLM-5 state blob (v5/v6): MLA latent caches + KDA states.
-                     * kvcache_save() streams this after the SSM state and
-                     * before the checkpoint section, so it MUST be included
-                     * here or every checkpoint lookup seeks into the middle of
-                     * the blob.  GLM-5 reports has_ssm=0, so the SSM branch
-                     * above does not cover it.
-                     * v5 stores a truncated uint32_t; v6 stores lo+hi. */
-                    if (ver >= 5) {
-                        size_t glm5_sz;
-                        if (ver >= 6) {
-                            glm5_sz = (size_t)header[13] | ((size_t)header[14] << 32);
-                        } else {
-                            /* v5: the stored value may be truncated. Compute
-                             * the expected size from n_pos and use it if the
-                             * file value looks truncated (smaller than expected). */
-                            glm5_sz = (size_t)header[13];
-                            if (srv.model.config.is_glm5) {
-                                size_t expect = model_glm5_snapshot_size(&srv.model, file_n_pos);
-                                if (glm5_sz < expect && expect > 0) {
-                                    glm5_sz = expect;
-                                }
-                            }
-                        }
-                        if (glm5_sz > 0) {
-                            kv_end += (off_t)glm5_sz;
-                        }
-                    }
-                    /* Recurrent state blob (v7): DeepSeek-V4.1's raw key ring,
-                     * compressor rings and Engram ring. kvcache_save_ex()
-                     * streams it after the GLM-5 section and before the
-                     * checkpoint section, so leaving it out of kv_end seeks the
-                     * checkpoint reader into the middle of the blob. A V4.1
-                     * model reports has_ssm=0 and has no GLM-5 state, so
-                     * neither branch above covers it. */
-                    if (ver >= 7) {
-                        const uint32_t rec_sz = header[15];
-                        if (rec_sz > 0) kv_end += (off_t)rec_sz;
-                    }
-
-                    /* Sanity-check the offset we are about to seek to. If it
-                     * lands outside the file, the stride computation above is
-                     * wrong for this format -- say so with the numbers instead
-                     * of reporting a bogus magic value, which is what made the
-                     * TQ4 case look like a corrupt file rather than a reader
-                     * bug. */
-                    {
-                        off_t fsz = 0;
-#ifdef _WIN32
-                        fsz = _lseeki64(fd, 0, SEEK_END);
-#else
-                        fsz = lseek(fd, 0, SEEK_END);
-#endif
-                        if (fsz > 0 && (kv_end < 0 || kv_end + 8 > fsz)) {
-                            fprintf(stderr, "\n[server] checkpoint section offset %lld is "
-                                            "outside the file (%lld bytes) -- the KV row stride "
-                                            "for kv_type k=%d v=%d looks wrong\n",
-                                    (long long)kv_end, (long long)fsz,
-                                    (int)header[5], (int)header[6]);
-                        }
-                    }
-
-                    /* Seek to end of KV data and try to read checkpoint magic */
-#ifdef _WIN32
-                    _lseeki64(fd, kv_end, SEEK_SET);
-#else
-                    lseek(fd, kv_end, SEEK_SET);
-#endif
-                    uint32_t cp_magic;
-#ifdef _WIN32
-                    ssize_t mr = (ssize_t)_read(fd, (char *)&cp_magic, sizeof(cp_magic));
-#else
-                    ssize_t mr = read(fd, &cp_magic, sizeof(cp_magic));
-#endif
-                    if (mr == (ssize_t)sizeof(cp_magic) && cp_magic == 0x43505350) {
-                        uint32_t cp_count;
-#ifdef _WIN32
-                        _read(fd, (char *)&cp_count, sizeof(cp_count));
-#else
-                        read(fd, &cp_count, sizeof(cp_count));
-#endif
-                        if (cp_count > 0 && cp_count <= 1024) {
-                            /* Load checkpoints into linked list */
-                            for (uint32_t i = 0; i < cp_count; i++) {
-                                uint32_t cp_n;
-#ifdef _WIN32
-                                _read(fd, (char *)&cp_n, sizeof(cp_n));
-#else
-                                read(fd, &cp_n, sizeof(cp_n));
-#endif
-                                if (cp_n > 0) {
-                                    picolm_checkpoint_t *cp = (picolm_checkpoint_t *)calloc(1, sizeof(*cp));
-                                    if (cp) {
-                                        cp->n_tokens = (int)cp_n;
-                                        cp->data = (uint8_t *)malloc(srv.checkpoint_snapshot_size);
-                                        if (cp->data) {
-#ifdef _WIN32
-                                            _read(fd, (char *)cp->data, (unsigned)srv.checkpoint_snapshot_size);
-#else
-                                            read(fd, cp->data, srv.checkpoint_snapshot_size);
-#endif
-                                            /* Insert in sorted order */
-                                            picolm_checkpoint_t *prev = NULL;
-                                            picolm_checkpoint_t *cur = srv.checkpoints;
-                                            while (cur && cur->n_tokens < cp->n_tokens) {
-                                                prev = cur;
-                                                cur = cur->next;
-                                            }
-                                            if (prev) prev->next = cp;
-                                            else srv.checkpoints = cp;
-                                            cp->next = cur;
-                                        } else {
-                                            free(cp);
-                                        }
-                                    }
-                                } else {
-                                    /* Skip data for invalid checkpoint */
-#ifdef _WIN32
-                                    uint8_t *skip_buf = (uint8_t *)alloca(srv.checkpoint_snapshot_size > 4096 ? 4096 : srv.checkpoint_snapshot_size);
-                                    size_t skip = srv.checkpoint_snapshot_size;
-                                    while (skip > 0) {
-                                        size_t chunk = skip < 4096 ? skip : 4096;
-                                        _read(fd, (char *)skip_buf, (unsigned)chunk);
-                                        skip -= chunk;
-                                    }
-#else
-                                    uint8_t *skip_buf = (uint8_t *)alloca(srv.checkpoint_snapshot_size > 4096 ? 4096 : srv.checkpoint_snapshot_size);
-                                    size_t skip = srv.checkpoint_snapshot_size;
-                                    while (skip > 0) {
-                                        size_t chunk = skip < 4096 ? skip : 4096;
-                                        read(fd, skip_buf, chunk);
-                                        skip -= chunk;
-                                    }
-#endif
-                                }
-                            }
-                            fprintf(stderr, "\n[server] Restored %d SSM checkpoints: ", cp_count);
-                            picolm_checkpoint_t *ecp = srv.checkpoints;
-                            while (ecp) {
-                                fprintf(stderr, "%d ", ecp->n_tokens);
-                                ecp = ecp->next;
-                            }
-                            fprintf(stderr, "\n");
-                        } else {
-                            /* cp_count == 0 or cp_count > 1024: skip the data */
-                            if (cp_count > 1024) {
-                                fprintf(stderr, "\n[server] SKIPPING %u SSM checkpoints "
-                                        "(exceeds limit of 1024); increase the limit if needed\n",
-                                        cp_count);
-                            }
-                            /* Each checkpoint entry: 4 bytes (n_tokens) + checkpoint_snapshot_size bytes */
-                            size_t entry_sz = 4 + srv.checkpoint_snapshot_size;
-                            uint8_t *skip_buf = (uint8_t *)alloca(entry_sz < 4096 ? 4096 : entry_sz);
-                            for (uint32_t i = 0; i < cp_count; i++) {
-                                size_t remain = entry_sz;
-                                while (remain > 0) {
-                                    size_t chunk = remain < 4096 ? remain : 4096;
-#ifdef _WIN32
-                                    _read(fd, (char *)skip_buf, (unsigned)chunk);
-#else
-                                    read(fd, skip_buf, chunk);
-#endif
-                                    remain -= chunk;
-                                }
-                            }
-                        }
-                    } else {
-                        fprintf(stderr, "\n[server] No SSM checkpoint section found at offset %lld (magic=0x%08X, expected=0x43505350)\n",
-                                (long long)kv_end, (unsigned)cp_magic);
-                    }
-                }
-#ifdef _WIN32
-                _close(fd);
-#else
-                close(fd);
-#endif
-            }
-        }
-
         cJSON *root = cJSON_CreateObject();
         cJSON_AddNumberToObject(root, "id_slot", 0);
         cJSON_AddStringToObject(root, "filename", filename);
@@ -3852,6 +3926,19 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
     const char *eff_root = grammar_root ? grammar_root : srv.grammar_root;
     server_gbnf_t sg = {0};
 
+    /* kv_cache_file: restore before prefill, save after generation (see
+     * slot_restore_file / slot_save_file). */
+    char kv_cache_path[2048];
+    kv_cache_path[0] = '\0';
+    if (kv_cache_file_parse(req, kv_cache_path, sizeof(kv_cache_path)) < 0) {
+        http_send(sock, *srv.slot_save_path ? 400 : 501, "application/json",
+            "{\"error\":{\"message\":\"'kv_cache_file' must be a plain file name inside --slot-save-path\"}}");
+        free(chat_prompt); free(raw_prompt_copy); free(model_name);
+        stop_matcher_free(&sm);
+        cJSON_Delete(req);
+        return;
+    }
+
     cJSON_Delete(req);
     fprintf(stderr, "[server] %.1fms: params parsed (stream=%d, max_tok=%d, n=%d)\n", get_time_ms() - t0, do_stream, max_tokens, n_choices);
 
@@ -3922,6 +4009,19 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
     /* Cap max_tokens so total context doesn't exceed model limit */
     if (n_prompt + max_tokens > model->config.max_seq_len) {
         max_tokens = model->config.max_seq_len - n_prompt;
+    }
+
+    /* kv_cache_file: restore before any prefill, as /slots?action=restore. */
+    {
+        int n_restored = *kv_cache_path ? slot_restore_file(kv_cache_path, NULL) : 1;
+        if (n_restored != -2 && n_restored <= 0) {
+            http_send(sock, 500, "application/json",
+                "{\"error\":{\"message\":\"Failed to restore kv_cache_file\"}}");
+            free(ptokens); free(model_name); free((void *)(uintptr_t)prompt);
+            stop_matcher_free(&sm);
+            server_gbnf_free(&sg);
+            return;
+        }
     }
 
     /* Prompt caching: find shared prefix with last request (honours
@@ -4275,6 +4375,8 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
         srv.last_prompt_len = total_ctx;
         srv.kv_pos = total_ctx;
 
+        if (*kv_cache_path) slot_save_file(kv_cache_path, NULL, NULL, NULL);
+
         fprintf(stderr, "\n[server] OAI stream: prompt %d new+%d cached in %.0fms (%.1f tok/s), gen %d in %.0fms (%.1f tok/s)\n",
                 prompt_evaluated, start_pos, t_prefill_ms,
                 prompt_evaluated > 0 ? prompt_evaluated / (t_prefill_ms / 1000.0) : 0,
@@ -4478,6 +4580,8 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
         srv.last_prompt_len = total_ctx_ns;
         srv.kv_pos = total_ctx_ns;
 
+        if (*kv_cache_path) slot_save_file(kv_cache_path, NULL, NULL, NULL);
+
         fprintf(stderr, "\n[server] OAI: prompt %d new+%d cached in %.0fms (%.1f tok/s), gen %d in %.0fms (%.1f tok/s)\n",
                 prompt_evaluated_ns, start_pos, t_prefill_ms_ns,
                 prompt_evaluated_ns > 0 ? prompt_evaluated_ns / (t_prefill_ms_ns / 1000.0) : 0,
@@ -4632,6 +4736,20 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
         strcpy(prompt_copy, prompt);
         prompt = prompt_copy;
     }
+
+    /* kv_cache_file: restore before prefill, save after generation (see
+     * slot_restore_file / slot_save_file). */
+    char kv_cache_path[2048];
+    kv_cache_path[0] = '\0';
+    if (kv_cache_file_parse(req, kv_cache_path, sizeof(kv_cache_path)) < 0) {
+        http_send(sock, *srv.slot_save_path ? 400 : 501, "application/json",
+            "{\"error\":{\"message\":\"'kv_cache_file' must be a plain file name inside --slot-save-path\"}}");
+        free(model_name); free((void *)(uintptr_t)prompt);
+        stop_matcher_free(&sm);
+        cJSON_Delete(req);
+        return;
+    }
+
     cJSON_Delete(req);
     fprintf(stderr, "[server] %.1fms: params parsed (stream=%d, n_predict=%d)\n", get_time_ms() - t0, do_stream, n_predict);
 
@@ -4711,6 +4829,19 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
         stop_matcher_free(&sm);
         server_gbnf_free(&sg_llama);
         return;
+    }
+
+    /* kv_cache_file: restore before any prefill, as /slots?action=restore. */
+    {
+        int n_restored = *kv_cache_path ? slot_restore_file(kv_cache_path, NULL) : 1;
+        if (n_restored != -2 && n_restored <= 0) {
+            http_send(sock, 500, "application/json",
+                "{\"error\":{\"message\":\"Failed to restore kv_cache_file\"}}");
+            free(ptokens); free(model_name); free((void *)(uintptr_t)prompt);
+            stop_matcher_free(&sm);
+            server_gbnf_free(&sg_llama);
+            return;
+        }
     }
 
     /* Prompt caching: find shared prefix (honours cache_prompt). */
@@ -5057,6 +5188,8 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
         srv.kv_pos = total_ctx_c;
         free(gen_tok_buf);
 
+        if (*kv_cache_path) slot_save_file(kv_cache_path, NULL, NULL, NULL);
+
         fprintf(stderr, "\n[server] /completion: prompt %d new+%d cached in %.0fms (%.1f tok/s), gen %d in %.0fms (%.1f tok/s)\n",
                 n_prompt - start_pos, start_pos, t_prefill_ms,
                 (n_prompt - start_pos) > 0 ? (n_prompt - start_pos) / (t_prefill_ms / 1000.0) : 0,
@@ -5252,6 +5385,8 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
         memcpy(srv.last_prompt_tokens + n_prompt, gen_token_ids, (size_t)gen_written_cn * sizeof(int));
         srv.last_prompt_len = total_ctx_cn;
         srv.kv_pos = total_ctx_cn;
+
+        if (*kv_cache_path) slot_save_file(kv_cache_path, NULL, NULL, NULL);
 
         fprintf(stderr, "\n[server] /completion: prompt %d new+%d cached in %.0fms (%.1f tok/s), gen %d in %.0fms (%.1f tok/s)\n",
                 n_prompt - start_pos, start_pos, t_prefill_ms_ns,
