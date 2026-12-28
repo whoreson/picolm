@@ -188,6 +188,16 @@ int main(void) {
     run_one(32, 8, 128, 200, 64, 0, 4);
     run_one(32, 8, 128, 200, 65, 0, 4);
 
+    /* Wide GQA groups (kv_mul 12 and 16, e.g. GLM-4.5-Air 96/8 and
+     * Muse-Glimmer 32/2): n_q_padded reaches ATTN_TILE * kv_mul = 1024. */
+    run_one(24, 2, 128, 200, 30, 0, 1);
+    run_one(24, 2, 128, 200, 100, 0, 4);
+    run_one(32, 2, 128, 200, 30, 0, 1);
+    run_one(32, 2, 128, 200, 100, 0, 4);
+    run_one(32, 2, 128, 200, 65, 0, 4);
+    run_one(32, 2, 128, 200, 65, 96, 4);
+    run_one(32, 2, 64, 333, 65, 0, 4);
+
     printf("\n%d/%d passed\n", g_pass, g_pass + g_fail);
     if (g_fail == 0) {
         printf("ALL TESTS PASSED\n");

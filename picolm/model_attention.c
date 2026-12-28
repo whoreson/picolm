@@ -2599,9 +2599,11 @@ void batch_attention_layer(
                     (_tiled_aggressive
                          ? (long)_tiled_eff * _n_tiled_tasks >= tensor_get_n_threads()
                          : (long)_n_tiled_tasks >= 1));
-    /* The tiled kernel's per-tile buffers hold ATTN_TILE * 8 query rows
-     * (kv_mul <= 8); wider GQA groups (GLM-4.5-Air: 12) take the grouped path. */
-    int _use_tiled = _size_ok && attn_tiled_kv_ok(kv_type_k, kv_type_v) && n_heads / n_kv_heads <= 8;
+    /* Scratch is sized by kv_mul (scores/ms/acc/qr in batch_attention_tiled),
+     * so the tiled path handles kv_mul up to 16 (row_max in
+     * attn_process_tile is ATTN_TILE * 16). Wider groups still take the
+     * grouped path. */
+    int _use_tiled = _size_ok && attn_tiled_kv_ok(kv_type_k, kv_type_v) && n_heads / n_kv_heads <= 16;
     if (_use_tiled && !(kv_type_k == KV_CACHE_F16 && kv_type_v == KV_CACHE_F16)) {
         /* Opt-out for quantized caches (unchanged default: tiled). */
         static int _kv_quant_ok = -1;
@@ -3031,7 +3033,7 @@ static void attn_process_tile(attn_tile_task_t *t, float *tmp_f32) {
      * This eliminates the redundant scalar scan that the old skip decision
      * performed. The softmax merge below needs the same value.
      * n_q can be up to ATTN_TILE * kv_mul (e.g. 64*6=384 for Qwen3.6). */
-    float row_max[512];  /* max n_q = ATTN_TILE * 8 (kv_mul <= 8, see attention_group) */
+    float row_max[1024];  /* max n_q = ATTN_TILE * 16 (kv_mul <= 16, see batch_attention_tiled gate) */
 #if defined(PICOLM_AVX512)
     {
         for (int i = 0; i < n_q; i++) {
