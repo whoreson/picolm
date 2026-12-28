@@ -55,7 +55,8 @@ int hieronymus_state_ensure(model_t *m) {
     hs->attn_norm_w = (float *)malloc((size_t)npass * D * sizeof(float));
     hs->post_attn_norm_w = (float *)malloc((size_t)npass * D * sizeof(float));
     hs->final_norm = (float *)malloc((size_t)D * sizeof(float));
-    if (!hs->attn_norm_w || !hs->post_attn_norm_w || !hs->final_norm) return 0;
+    hs->pad = (float *)malloc(1024 * sizeof(float));
+    if (!hs->attn_norm_w || !hs->post_attn_norm_w || !hs->final_norm || !hs->pad) return 0;
 
     /* Per-pass attention-norm gain (block n1.g) and post-attention gain
      * (n2.g). Pure RMSNorm gains: NO +1 bias (unlike HF LayerNorm), so
@@ -76,8 +77,12 @@ int hieronymus_state_ensure(model_t *m) {
         for (int li = 0; li < hw->n_loop && li < 8; li++) {
             int p = hw->loop_pass[li];
             if (p < 0 || p >= npass) continue;
-            const float *lg1 = (const float *)hw->loop_g1 + (size_t)li * D;
-            const float *lg2 = (const float *)hw->loop_g2 + (size_t)li * D;
+            /* Row stride is the type's row size (F32: 4*D, F16: 2*D, ...),
+             * NOT D floats -- dequantize_row() reads from the row start. */
+            const char *lg1 = (const char *)hw->loop_g1
+                + (size_t)li * gguf_type_row_size(hw->type_loop_g1, D);
+            const char *lg2 = (const char *)hw->loop_g2
+                + (size_t)li * gguf_type_row_size(hw->type_loop_g2, D);
             dequantize_row(lg1, hs->attn_norm_w + (size_t)p * D, D, hw->type_loop_g1);
             dequantize_row(lg2, hs->post_attn_norm_w + (size_t)p * D, D, hw->type_loop_g2);
         }
@@ -106,10 +111,46 @@ void hieronymus_state_free(model_t *m) {
     free(hs->attn_norm_w);       hs->attn_norm_w = NULL;
     free(hs->post_attn_norm_w);  hs->post_attn_norm_w = NULL;
     free(hs->final_norm);        hs->final_norm = NULL;
+    free(hs->pad);               hs->pad = NULL;
     free(hs->eng_e);             hs->eng_e = NULL;
     free(hs->eng_v);             hs->eng_v = NULL;
     free(hs->eng_qx);           hs->eng_qx = NULL;
     hs->ready = 0;
+}
+
+/* ---- dtype-agnostic weight access -------------------------------------
+ * Weights may be F32, F16, BF16, or any GGUF quant (Q4_0/Q8_0/IQ4_NL,
+ * K-quants, IQ-quants, Q1_0/Q2_0, ...). Quant block sizes are 1 (F32/F16/
+ * BF16), 32 (Q4_0/Q5_0/Q8_0/IQ4_NL/Q6_0/MXFP4), 128 (Q1_0/Q2_0) or 256
+ * (all K/IQ types and TQ). The converter pads every 2-D weight's last
+ * dimension to a multiple of the block size (256 for K/IQ/TQ, 128 for
+ * Q1_0/Q2_0), so a padded activation / padded dequant row is always
+ * well-formed. hiero_matmul() and hiero_dequant_row() do the padding. */
+static int hiero_padded_n(gguf_type_t t, int n) {
+    int bs = gguf_type_block_size(t);
+    return bs > 1 ? ((n + bs - 1) / bs) * bs : n;
+}
+static const void *hiero_row_ptr(const void *w, gguf_type_t t, int row, int n) {
+    return (const char *)w + (size_t)row * gguf_type_row_size(t, n);
+}
+/* Dequantize row `row` of a [rows x n] weight into dst (dst must hold
+ * pn floats, where pn is row_len if set, else hiero_padded_n(t, n)).
+ * Use only the first n values. */
+static void hiero_dequant_row(const void *w, int row, int n, gguf_type_t t,
+                              float *dst, int row_len) {
+    int pn = row_len ? row_len : hiero_padded_n(t, n);
+    dequantize_row(hiero_row_ptr(w, t, row, pn), dst, pn, t);
+}
+static void hiero_matmul(float *out, const float *x, int n, const void *w,
+                         int d, gguf_type_t t, float *pad, int row_len) {
+    int pn = row_len ? row_len : hiero_padded_n(t, n);
+    if (pn != n) {
+        memcpy(pad, x, (size_t)n * sizeof(float));
+        memset(pad + n, 0, (size_t)(pn - n) * sizeof(float));
+        matmul(out, pad, w, pn, d, t);
+    } else {
+        matmul(out, x, w, n, d, t);
+    }
 }
 
 /* ---- engram n-gram hashing (post_loop variant) -------------------
@@ -130,13 +171,14 @@ static void hiero_eng_hash(int t0, int t1, int t2, int t3,
     *h4 = 28672u + (raw4 & 4095u);
 }
 
-/* Add one table row (dequantized) scaled by its per-row scale into acc.
- * The table is [buckets][dim] F32, already dequantized (no per-row scale in
- * the safetensors: the reference's table_w * table_scale is baked into the
- * F32 rows by the exporter, verified to ~1e-3). */
-static void hiero_eng_accum(const float *table, int row, int dim, float *acc) {
-    const float *r = table + (size_t)row * dim;
-    for (int i = 0; i < dim; i++) acc[i] += r[i];
+/* Add one table row (dequantized) into acc. The table is [buckets][dim]
+ * in whatever dtype the loader supplied (F32/F16/BF16/Q4_0/Q8_0/IQ4_NL/
+ * K/IQ-256, padded to a block multiple by the converter). */
+static void hiero_eng_accum(const void *table, gguf_type_t t, int row, int dim,
+                            float *acc, int row_len) {
+    float tmp[1024];
+    hiero_dequant_row(table, row, dim, t, tmp, row_len);
+    for (int i = 0; i < dim; i++) acc[i] += tmp[i];
 }
 
 /* Apply the engram to residual x (in place). t0..t3 are the token ids at
@@ -154,10 +196,10 @@ static void hiero_eng_apply(model_t *m, float *x, int t0, int t1, int t2, int t3
 
     float *e = hs->eng_e;
     memset(e, 0, (size_t)dim * sizeof(float));
-    hiero_eng_accum((const float *)hw->eng_table, h2, dim, e);
-    hiero_eng_accum((const float *)hw->eng_table, h3, dim, e);
+    hiero_eng_accum(hw->eng_table, hw->type_eng_table, h2, dim, e, hw->eng_table_row_len);
+    hiero_eng_accum(hw->eng_table, hw->type_eng_table, h3, dim, e, hw->eng_table_row_len);
     if (hw->eng_post_loop)
-        hiero_eng_accum((const float *)hw->eng_table, h4, dim, e);
+        hiero_eng_accum(hw->eng_table, hw->type_eng_table, h4, dim, e, hw->eng_table_row_len);
     if (getenv("PICOLM_HIERO_DBG2")) {
         unsigned long eck=0; for(int i=0;i<dim;i++) eck=eck*131+(unsigned)(e[i]*1000.0f);
         float emax=0; for(int i=0;i<dim;i++){float a=e[i]<0?-e[i]:e[i]; if(a>emax)emax=a;}
@@ -176,13 +218,14 @@ static void hiero_eng_apply(model_t *m, float *x, int t0, int t1, int t2, int t3
     /* v = proj @ e   (proj is [D][dim], e is [dim]).
      * The generic matmul() intermittently mis-computes this tiny F32 product
      * (it reads stale/garbage for some rows on some runs); the reference does a
-     * plain dot, so compute it directly -- tiny and deterministic. */
+     * plain dot, so compute it directly -- tiny and deterministic. Dequantize
+     * each row first: proj may be F16/BF16 or any GGUF quant. */
     {
-        const float *pj = (const float *)hw->eng_proj;
+        float rowbuf[1024];
         for (int i = 0; i < D; i++) {
-            const float *row = pj + (size_t)i * dim;
+            hiero_dequant_row(hw->eng_proj, i, dim, hw->type_eng_proj, rowbuf, hw->eng_proj_row_len);
             float acc = 0.0f;
-            for (int j = 0; j < dim; j++) acc += row[j] * e[j];
+            for (int j = 0; j < dim; j++) acc += rowbuf[j] * e[j];
             hs->eng_v[i] = acc;
         }
     }
@@ -254,11 +297,12 @@ float *model_forward_hieronymus(model_t *m, int token, int pos) {
     s->hiero.tok_hist[pos & 3] = token;
 
     /* ---- embedding lookup: x = emb[tok] (dequantized row) ---- */
-    const float *emb = (const float *)w->token_embd;
     float *x = s->x;
     {
-        const float *row = emb + (size_t)token * D;
-        memcpy(x, row, (size_t)D * sizeof(float));
+        /* Dequantize into hs->pad (padded row, up to 768 floats) then take
+         * the first D values: the table may be F16/BF16 or any GGUF quant. */
+        hiero_dequant_row(w->token_embd, token, D, w->type_token_embd, hs->pad, w->hiero.emb_row_len);
+        memcpy(x, hs->pad, (size_t)D * sizeof(float));
     }
 
     if (getenv("PICOLM_HIERO_DBG")) {
@@ -315,9 +359,9 @@ float *model_forward_hieronymus(model_t *m, int token, int pos) {
         /* ---- attention sublayer ---- */
         hiero_rmsnorm(h, x, g1, D, eps);
 
-        matmul(qv, h, lw->attn_q,  D, D,  lw->type_attn_q);   /* q: [H*HD] */
-        matmul(kv, h, lw->attn_k,  D, KVD, lw->type_attn_k);   /* k: [KVD] */
-        matmul(vv, h, lw->attn_v,  D, KVD, lw->type_attn_v);   /* v: [KVD] */
+        hiero_matmul(qv, h, D, lw->attn_q,  D,  lw->type_attn_q, hs->pad, lw->row_len_q);   /* q: [H*HD] */
+        hiero_matmul(kv, h, D, lw->attn_k,  KVD, lw->type_attn_k, hs->pad, lw->row_len_k);   /* k: [KVD] */
+        hiero_matmul(vv, h, D, lw->attn_v,  KVD, lw->type_attn_v, hs->pad, lw->row_len_v);   /* v: [KVD] */
 
         /* RoPE on q (H heads) and k (KVH heads). */
         if (c->rope_type == 0 && c->rope_freq_base > 0.0f) {
@@ -380,7 +424,7 @@ float *model_forward_hieronymus(model_t *m, int token, int pos) {
         /* x += o @ attn_out. attention_decode wrote its output into gctx.xb
          * (set below to a scratch region distinct from h). */
         {
-            matmul(h, attn_out, lw->attn_output, D, D, lw->type_attn_output);
+            hiero_matmul(h, attn_out, D, lw->attn_output, D, lw->type_attn_output, hs->pad, lw->row_len_out);
             for (int i = 0; i < D; i++) x[i] += h[i];
         }
 
@@ -388,12 +432,12 @@ float *model_forward_hieronymus(model_t *m, int token, int pos) {
         hiero_rmsnorm(h, x, g2, D, eps);
         {
             const int HID = c->n_ffn;
-            matmul(hbuf, h, lw->ffn_gate, D, HID, lw->type_ffn_gate);   /* hbuf = f1 @ norm(x) */
+            hiero_matmul(hbuf, h, D, lw->ffn_gate, HID, lw->type_ffn_gate, hs->pad, lw->row_len_gate);   /* hbuf = f1 @ norm(x) */
             for (int i = 0; i < HID; i++) if (hbuf[i] < 0.0f) hbuf[i] = 0.0f;
             if (c->hiero_relu2) {
                 for (int i = 0; i < HID; i++) hbuf[i] = hbuf[i] * hbuf[i];
             }
-            matmul(h, hbuf, lw->ffn_down, HID, D, lw->type_ffn_down);   /* f2 @ hbuf */
+            hiero_matmul(h, hbuf, HID, lw->ffn_down, D, lw->type_ffn_down, hs->pad, lw->row_len_down);   /* f2 @ hbuf */
             for (int i = 0; i < D; i++) x[i] += h[i];
         }
 
@@ -427,12 +471,19 @@ float *model_forward_hieronymus(model_t *m, int token, int pos) {
         hiero_rmsnorm(nx, x, hs->final_norm, D, eps);
         float *logits = s->logits;
         const int V = c->vocab_size;
-        /* float matvec: logits[i] = dot(emb[i], nx) */
-        const float *emb = (const float *)w->token_embd;
+        /* logits[i] = dot(emb[i], nx). Dequantize each row first: the tied
+         * table may be F16/BF16 or any GGUF quant (padded row, up to 768
+         * floats); pad nx to the same padded length so the dot is over
+         * the padded (zero-extended) vectors. */
+        const int pn = w->hiero.emb_row_len ? w->hiero.emb_row_len
+                                              : hiero_padded_n(w->type_token_embd, D);
+        memcpy(hs->pad, nx, (size_t)D * sizeof(float));
+        if (pn > D) memset(hs->pad + D, 0, (size_t)(pn - D) * sizeof(float));
+        float rowbuf[1024];
         for (int i = 0; i < V; i++) {
-            const float *row = emb + (size_t)i * D;
+            hiero_dequant_row(w->token_embd, i, D, w->type_token_embd, rowbuf, w->hiero.emb_row_len);
             float acc = 0.0f;
-            for (int j = 0; j < D; j++) acc += row[j] * nx[j];
+            for (int j = 0; j < pn; j++) acc += rowbuf[j] * hs->pad[j];
             logits[i] = acc;
         }
         if (getenv("PICOLM_HIERO_DBG")) {

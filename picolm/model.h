@@ -600,6 +600,11 @@ typedef struct {
     gguf_type_t type_ffn_input_norm;
     gguf_type_t type_post_ffn_norm;
     gguf_type_t type_ffn_residual;
+    /* Hieronymus-2.4M only: stored row length (ne[0]) of each 2-D weight.
+     * 0 = unpadded (use the logical input dim). Set from the GGUF dims when
+     * the converter zero-padded the weight to a quant block size (256/128);
+     * the forward zero-extends the activation to this length. */
+    int row_len_q, row_len_k, row_len_v, row_len_out, row_len_gate, row_len_down;
 } layer_weights_t;
 
 /* ---- GLM-5.3-Flash (glm5next) per-layer weights ----
@@ -913,6 +918,9 @@ typedef struct {
     int    eng_post_loop;     /* 1 = post_loop hash variant (2/3/4-gram) */
     const void *eng_table;    gguf_type_t type_eng_table; /* [buckets][dim] */
     const void *eng_proj;     gguf_type_t type_eng_proj;  /* [n_embd][dim] */
+    /* Stored row lengths (ne[0]) of the embedding / engram weights; 0 =
+     * unpadded (use n_embd / eng_dim). See layer_weights_t row_len_*. */
+    int    emb_row_len, eng_table_row_len, eng_proj_row_len;
     float  eng_gate_scale;
     float  eng_gate_bias;
 } hieronymus_weights_t;
@@ -1002,6 +1010,9 @@ typedef struct {
     float *attn_norm_w;    /* [n_passes][n_embd]  (block n1.g / loop g1) */
     float *post_attn_norm_w; /* [n_passes][n_embd] (block n2.g / loop g2) */
     float *final_norm;     /* [n_embd] (nf.g) */
+    /* padded-activation / dequant scratch: max padded row is 768 floats
+     * (576 -> 768 for 256-block quants; 576 -> 640 for 128-block quants) */
+    float *pad;           /* [1024] */
     /* engram scratch */
     float *eng_e;          /* [eng_dim] summed n-gram row */
     float *eng_v;          /* [n_embd] projected + gated value */

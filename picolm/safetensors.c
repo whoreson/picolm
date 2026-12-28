@@ -710,16 +710,19 @@ static int map_tensors_hieronymus(st_state_t *st, model_t *m) {
      * [LS,LE) that repeat; there are (LT-1)*(LE-LS) of them. */
     hw->n_loop = (LT - 1) * (LE - LS);
     if (hw->n_loop > 0) {
-        const float *gates = (const float *)find_tensor(st, "loop_gates", &type);
+        const void *gates = find_tensor(st, "loop_gates", &type);
         hw->loop_g1 = find_tensor(st, "loop_g1", &type); hw->type_loop_g1 = type;
         hw->loop_g2 = find_tensor(st, "loop_g2", &type); hw->type_loop_g2 = type;
+        /* loop_gates may be F32, F16 or BF16: dequantize into the float
+         * array instead of assuming a float* layout. */
+        if (gates) dequantize_row(gates, hw->loop_gate, hw->n_loop, type);
+        else memset(hw->loop_gate, 0, sizeof(hw->loop_gate));
         /* map each loop pass to its pass index + gate value */
         int li = 0;
         for (int r = 0; r < LT - 1; r++)
             for (int l = LS; l < LE; l++) {
                 int p = LE + r * (LE - LS) + (l - LS);  /* pass index */
                 hw->loop_pass[li] = p;
-                hw->loop_gate[li] = gates ? gates[li] : 1.0f;
                 li++;
             }
     }
@@ -734,17 +737,22 @@ static int map_tensors_hieronymus(st_state_t *st, model_t *m) {
     hw->eng_proj = find_tensor(st, "engram.proj.weight", &type);
     hw->type_eng_proj = type;
     {
-        const float *gs = (const float *)find_tensor(st, "engram.gate_scale", &type);
-        const float *gb = (const float *)find_tensor(st, "engram.gate_bias", &type);
-        hw->eng_gate_scale = gs ? gs[0] : 1.0f;
-        hw->eng_gate_bias  = gb ? gb[0] : 0.0f;
+        const void *gs = find_tensor(st, "engram.gate_scale", &type);
+        int t_gs = type;
+        const void *gb = find_tensor(st, "engram.gate_bias", &type);
+        /* F32/F16/BF16 scalar: dequantize instead of assuming float* */
+        if (gs) dequantize_row(gs, &hw->eng_gate_scale, 1, t_gs);
+        else hw->eng_gate_scale = 1.0f;
+        if (gb) dequantize_row(gb, &hw->eng_gate_bias, 1, type);
+        else hw->eng_gate_bias = 0.0f;
     }
     if (!hw->eng_table) {
         /* no engram file: disable it (model still runs, just without memory) */
         hw->eng_buckets = 0;
         hw->eng_vlayer = -1;
     }
-    if (getenv("PICOLM_ENG_DUMP")) {
+    if (getenv("PICOLM_ENG_DUMP") && hw->type_eng_proj == GGUF_TYPE_F32
+        && hw->type_eng_table == GGUF_TYPE_F32) {
         const float *pj = (const float *)hw->eng_proj;
         const float *tb = (const float *)hw->eng_table;
         float pmax=-1e30f,pmin=1e30f; int pfin=0;

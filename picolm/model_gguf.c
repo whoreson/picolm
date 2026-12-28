@@ -3247,19 +3247,27 @@ int parse_gguf(model_t *m, int max_seq_len) {
 
         if (str_eq(tinfos[i].name, "token_embd.weight")) {
             w->token_embd = ptr; w->type_token_embd = qtype;
+            if (tinfos[i].n_dims >= 2) w->hiero.emb_row_len = (int)tinfos[i].dims[0];
         } else if (str_eq(tinfos[i].name, "output_norm.weight")) {
             w->output_norm = ptr; w->type_output_norm = qtype;
         } else if (str_eq(tinfos[i].name, "output_norm.bias")) {
             w->output_norm_bias = ptr; /* GPT-2: [n_embd] F32 */
         } else if (str_eq(tinfos[i].name, "output.weight")) {
             w->output = ptr; w->type_output = qtype;
+            if (tinfos[i].n_dims >= 2) w->hiero.emb_row_len = (int)tinfos[i].dims[0];
         } else if (str_eq(tinfos[i].name, "position_embd.weight")) {
             w->position_embd = ptr; w->type_position_embd = qtype;
         } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.loop_gate")) {
             /* [n_loop] blend gates for the loop-repeat passes */
-            const float *g = (const float *)ptr;
             hieronymus_weights_t *hw = &w->hiero;
-            for (int j = 0; j < hw->n_loop && j < 8; j++) hw->loop_gate[j] = g[j];
+            if (qtype == GGUF_TYPE_F32) {
+                const float *g = (const float *)ptr;
+                for (int j = 0; j < hw->n_loop && j < 8; j++) hw->loop_gate[j] = g[j];
+            } else {
+                float tmp[8];
+                dequantize_row(ptr, tmp, hw->n_loop, qtype);
+                for (int j = 0; j < hw->n_loop && j < 8; j++) hw->loop_gate[j] = tmp[j];
+            }
         } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.loop_g1")) {
             /* [n_loop][n_embd] attention-norm gains for the loop-repeat passes */
             w->hiero.loop_g1 = ptr; w->hiero.type_loop_g1 = qtype;
@@ -3268,13 +3276,17 @@ int parse_gguf(model_t *m, int max_seq_len) {
             w->hiero.loop_g2 = ptr; w->hiero.type_loop_g2 = qtype;
         } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.eng_table")) {
             w->hiero.eng_table = ptr; w->hiero.type_eng_table = qtype;
+            if (tinfos[i].n_dims >= 2) w->hiero.eng_table_row_len = (int)tinfos[i].dims[0];
             w->hiero.eng_post_loop = 1;   /* 2/3/4-gram post_loop hash variant */
         } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.eng_proj")) {
             w->hiero.eng_proj = ptr; w->hiero.type_eng_proj = qtype;
+            if (tinfos[i].n_dims >= 2) w->hiero.eng_proj_row_len = (int)tinfos[i].dims[0];
         } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.eng_gate_scale")) {
-            w->hiero.eng_gate_scale = ((const float *)ptr)[0];
+            float v; dequantize_row(ptr, &v, 1, qtype);
+            w->hiero.eng_gate_scale = v;
         } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.eng_gate_bias")) {
-            w->hiero.eng_gate_bias = ((const float *)ptr)[0];
+            float v; dequantize_row(ptr, &v, 1, qtype);
+            w->hiero.eng_gate_bias = v;
         } else {
             int layer = -1;
             char suffix[64] = {0};
@@ -3303,7 +3315,8 @@ int parse_gguf(model_t *m, int max_seq_len) {
                 if (strcmp(suffix, "attn_norm.weight") == 0) {
                     lw->attn_norm = ptr; lw->type_attn_norm = qtype;
                 } else if (strcmp(suffix, "attn_q.weight") == 0) {
-                    lw->attn_q = ptr; lw->type_attn_q = qtype;
+                    lw->attn_q = ptr;
+                    lw->row_len_q = (int)tinfos[i].dims[0]; lw->type_attn_q = qtype;
                     if (cfg->is_glm5 && tinfos[i].n_dims >= 2) {
                         /* attn_q only exists on KDA layers: [n_embd, d_inner].
                          * d_inner = dims[1] (output rows). This is authoritative:
@@ -3312,11 +3325,14 @@ int parse_gguf(model_t *m, int max_seq_len) {
                         cfg->glm5_kda_d_inner_set = 1;
                     }
                 } else if (strcmp(suffix, "attn_k.weight") == 0) {
-                    lw->attn_k = ptr; lw->type_attn_k = qtype; lw->is_attn_layer = 1;
+                    lw->attn_k = ptr;
+                    lw->row_len_k = (int)tinfos[i].dims[0]; lw->type_attn_k = qtype; lw->is_attn_layer = 1;
                 } else if (strcmp(suffix, "attn_v.weight") == 0) {
-                    lw->attn_v = ptr; lw->type_attn_v = qtype; lw->is_attn_layer = 1;
+                    lw->attn_v = ptr;
+                    lw->row_len_v = (int)tinfos[i].dims[0]; lw->type_attn_v = qtype; lw->is_attn_layer = 1;
                 } else if (strcmp(suffix, "attn_output.weight") == 0) {
-                    lw->attn_output = ptr; lw->type_attn_output = qtype;
+                    lw->attn_output = ptr;
+                    lw->row_len_out = (int)tinfos[i].dims[0]; lw->type_attn_output = qtype;
                 } else if (strcmp(suffix, "attn_q_norm.weight") == 0) {
                     lw->attn_q_norm = ptr; lw->type_attn_q_norm = qtype;
                 } else if (strcmp(suffix, "attn_k_norm.weight") == 0) {
@@ -3350,9 +3366,11 @@ int parse_gguf(model_t *m, int max_seq_len) {
                         lw->post_attn_norm = ptr; lw->type_post_attn_norm = qtype;
                     }
                 } else if (strcmp(suffix, "ffn_gate.weight") == 0) {
-                    lw->ffn_gate = ptr; lw->type_ffn_gate = qtype;
+                    lw->ffn_gate = ptr;
+                    lw->row_len_gate = (int)tinfos[i].dims[0]; lw->type_ffn_gate = qtype;
                 } else if (strcmp(suffix, "ffn_down.weight") == 0) {
-                    lw->ffn_down = ptr; lw->type_ffn_down = qtype;
+                    lw->ffn_down = ptr;
+                    lw->row_len_down = (int)tinfos[i].dims[0]; lw->type_ffn_down = qtype;
                 } else if (strcmp(suffix, "ffn_up.weight") == 0) {
                     lw->ffn_up = ptr; lw->type_ffn_up = qtype;
                 }
