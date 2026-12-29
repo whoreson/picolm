@@ -757,24 +757,89 @@ static int http_parse_request(char *method, int mlen, char *path, int plen) {
     return have;
 }
 
+#define PICOLM_HTTP_MAX_BODY_LEN (64 * 1024 * 1024)
+
+/* Parse Content-Length strictly within the header block [buf, hdr_end).
+ * Header names are case-insensitive (RFC 9110), so "content-length:" from
+ * fetch/undici and other lowercase clients must match. The request line is
+ * skipped, and only header lines are scanned, so a body containing the
+ * literal text "Content-Length:" cannot spoof the length.
+ * Returns: 1 if found and valid (*out_len in [0, PICOLM_HTTP_MAX_BODY_LEN]),
+ *          0 if absent (*out_len = -1),
+ *         -1 if malformed, negative, oversized, or conflicting duplicates. */
+static int parse_content_length(const char *buf, const char *hdr_end, int *out_len) {
+    if (out_len) *out_len = -1;
+    if (!buf || !hdr_end || hdr_end <= buf) return 0;
+
+    /* Skip request line ("METHOD /path HTTP/1.1\r\n"). */
+    const char *p = buf;
+    while (p + 1 < hdr_end && !(p[0] == '\r' && p[1] == '\n')) p++;
+    if (p + 2 > hdr_end) return 0;
+    p += 2;
+
+    int found = 0;
+    int parsed_val = -1;
+
+    while (p < hdr_end) {
+        const char *line_end = p;
+        while (line_end + 1 < hdr_end && !(line_end[0] == '\r' && line_end[1] == '\n'))
+            line_end++;
+        /* Last header line runs up to hdr_end (which points at "\r\n\r\n"). */
+        if (line_end + 1 >= hdr_end) line_end = hdr_end;
+
+        if (line_end - p >= 15) {
+            const char *h = p;
+            int ci = 1;
+            for (int i = 0; i < 15; i++) {
+                char a = h[i], b = "content-length:"[i];
+                if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+                if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+                if (a != b) { ci = 0; break; }
+            }
+            if (ci) {
+                const char *v = p + 15;
+                while (v < line_end && (*v == ' ' || *v == '\t')) v++;
+                if (v >= line_end || *v < '0' || *v > '9') return -1;
+                long long acc = 0;
+                while (v < line_end && *v >= '0' && *v <= '9') {
+                    acc = acc * 10 + (*v - '0');
+                    if (acc > PICOLM_HTTP_MAX_BODY_LEN) return -1;
+                    v++;
+                }
+                while (v < line_end && (*v == ' ' || *v == '\t')) v++;
+                if (v != line_end) return -1;
+                if (found && parsed_val != (int)acc) return -1;
+                found = 1;
+                parsed_val = (int)acc;
+            }
+        }
+
+        if (line_end >= hdr_end) break;
+        p = line_end + 2;
+    }
+
+    if (found) {
+        if (out_len) *out_len = parsed_val;
+        return 1;
+    }
+    return 0;
+}
+
 /* Read the full request body after headers. The body starts right after \r\n\r\n
- * in srv.recv_buf. Grows the buffer as needed. Returns the body length. */
+ * in srv.recv_buf. Grows the buffer as needed. Returns the body length,
+ * -1 on I/O or OOM error, -2 on malformed/oversized Content-Length. */
 static int http_read_body(int header_len) {
     char *buf = srv.recv_buf;
     if (!buf) return -1;
-
-    /* Find Content-Length header */
-    char *cl = strstr(buf, "Content-Length:");
-    int content_length = -1;
-    if (cl) {
-        content_length = atoi(cl + 15);
-    }
 
     /* Find end of headers (\r\n\r\n) */
     char *hdr_end = strstr(buf, "\r\n\r\n");
     if (!hdr_end) return 0;
     int body_off = (int)(hdr_end - buf) + 4; /* offset where body starts */
     int have = header_len - body_off;         /* body bytes already in buffer */
+
+    int content_length = -1;
+    if (parse_content_length(buf, hdr_end, &content_length) < 0) return -2;
 
     if (content_length > 0) {
         if (have >= content_length) {
@@ -787,6 +852,9 @@ static int http_read_body(int header_len) {
         int remaining = content_length - have;
         while (remaining > 0) {
             int n = (int)recv(srv.sock_in_buf, buf + body_off + have, remaining, 0);
+#ifndef _WIN32
+            if (n < 0 && errno == EINTR) continue;
+#endif
             if (n <= 0) return -1;
             have += n;
             remaining -= n;
@@ -5591,7 +5659,13 @@ static void handle_request(SOCKET sock) {
 
     /* Read body if this is a POST */
     if (strcmp(method, "POST") == 0) {
-        http_read_body(header_len);
+        int body_rc = http_read_body(header_len);
+        if (body_rc == -2) {
+            http_send(sock, 400, "application/json",
+                      "{\"error\":{\"message\":\"Invalid Content-Length\"}}");
+            return;
+        }
+        if (body_rc < 0) return;
     }
 
     char *body_start = strstr(srv.recv_buf, "\r\n\r\n");
