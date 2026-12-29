@@ -476,17 +476,12 @@ picolm_gpu_kv_quant_store_kernel(uint8_t *dst_row, const float *src,
      * absmax) and their own transform, so they branch out before the absmax
      * butterfly. Everything else about the shape is identical: one warp per
      * block, one lane per value, and every output byte written exactly once. */
-#if defined(__CUDA_ARCH__)
     if (kv_type == 3 || kv_type == 4) {
         int is_tq4 = (kv_type == 4);
         uint8_t *b = dst_row + (size_t)blk * (is_tq4 ? 18 : 14);
         tq_quant_block_warp(x, lane, is_tq4, b);
         return;
     }
-#else
-    /* TODO(HIP): TQ3/TQ4 KV quant uses warp shuffles unavailable on HIP.
-     * Fall through to default path (wrong output). Fix: __builtin_amdgcn_ds_bpermute. */
-#endif
 
     /* Butterfly absmax across the 32 lanes of this warp. Every lane ends with
      * the same value, so no lane needs to read another lane's scratch. */
@@ -542,24 +537,16 @@ picolm_gpu_kv_quant_store_kernel(uint8_t *dst_row, const float *src,
  * The interesting half is the rms: a mismatch there means the warp reduction
  * is wrong, a mismatch only in the packed bytes means the WHT/codebook/pack
  * path is wrong. */
-#if defined(__HIP__) || !defined(__CUDA_ARCH__)
-/* HIP: no kernel body (uses shuffles). CUDA host pass: declare for visibility
- * so the launch syntax <<<...>>> is seen by the host compiler. The body
- * below is only compiled during the device pass. */
-__global__ void tq_selftest_kernel(const float *x, uint8_t *out);
-#else
 __global__ void
 tq_selftest_kernel(const float *x, uint8_t *out) {
     tq_quant_block_warp(x[threadIdx.x], (int)threadIdx.x, 0, out);
 }
-#endif
 
 /* quant.c, declared here so this CUDA TU does not include quant.h. */
 extern "C" void quantize_row_tq3(const float *x, void *dst, int n);
 
 extern "C" int
 picolm_gpu_tq_selftest(int device) {
-#ifndef __HIP__
     gpu_device_ctx_t *ctx = find_ctx(device);
     if (!ctx || !select_ctx(ctx)) return 0;
     float hx[32];
@@ -601,12 +588,6 @@ picolm_gpu_tq_selftest(int device) {
     for (size_t i = 0; i < TQ_SELFTEST_BLOCK_BYTES; i++) fprintf(stderr, " %02x", cref[i]);
     fprintf(stderr, "\n");
     return diff == 0;
-#else
-    /* TODO(HIP): TQ selftest requires warp shuffles not available on HIP. */
-    (void)device;
-    fprintf(stderr, "[TQ_SELFTEST] SKIPPED (HIP: warp shuffles not implemented)\n");
-    return 0;
-#endif
 }
 
 /* Device-native KV store: src_dev is pipe_k/pipe_v (F32, already on

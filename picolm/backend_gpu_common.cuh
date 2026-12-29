@@ -114,58 +114,76 @@ static inline hipError_t picolm_hipMemcpy2D(void *dst, size_t dpitch,
 /* HIP: no __syncwarp; AMD warp-synchronous model makes it a no-op */
 #define gpuSyncwarp() do {} while(0)
 /*
- * TODO(HIP shuffle intrinsics):
+ * HIP warp shuffles.
  *
- * HIP/ROCm 6.3.3 does NOT provide any warp-shuffle intrinsics:
- *   hipShflSync, __shfl_sync, __shfl_up_sync, __shfl_down_sync, __shfl_xor_sync
- * are all absent.  The correct replacement is __builtin_amdgcn_ds_bpermute()
- * (byte-indexed permute across the wavefront scratch space).
+ * ROCm 6.3.3 DOES provide the non-`_sync` shuffle builtins
+ * (__shfl / __shfl_up / __shfl_down / __shfl_xor). The `_sync` variants
+ * (__shfl_xor_sync etc.) only exist when HIP_ENABLE_WARP_SYNC_BUILTINS is
+ * defined, and they require a 64-bit mask -- so the non-sync builtins are
+ * what we use here. The CUDA active-mask argument is ignored on HIP (a
+ * wavefront is implicitly convergent in the AMD model).
  *
- * However, ds_bpermute has different semantics than CUDA shuffles:
- * - Wavefront size: 64 on CDNA/gfx9, 32 on RDNA. CUDA shuffles use warp=32.
- * - ds_bpermute uses absolute lane indices (byte offsets), not relative offsets.
- * - CUDA shuffles support a "width" parameter for sub-warp groups; ds_bpermute
- *   does not -- it always operates on the full 256-byte wavefront scratch.
- * - The mask parameter in CUDA shuffles controls which lanes participate;
- *   ds_bpermute has no equivalent mask.
+ * THE WIDTH ARGUMENT MATTERS. These wrappers defaulted `width` to 0, and
+ * HIP's __shfl_xor computes the group base as
+ *     base = (self + width) & ~(width - 1)
+ * so width=0 gives base 0 for every lane... except only because ~(0-1) is 0,
+ * the condition `index >= base ? self : index` picks `self` ALWAYS: the
+ * shuffle became a no-op and every butterfly reduction returned its own
+ * lane's value. That silently corrupted all decode GEMVs (e.g.
+ * q8_0_gemv_row) while prefill (which does not shuffle there) stayed right.
  *
- * Currently the existing shuffle calls (in backend_gpu_kernels.cu) are
- * guarded by "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 300" so
- * they are compiled out on HIP entirely. The new kvquant code
- * (backend_gpu_kvquant.cuh) uses shuffles WITHOUT this guard and will
- * break on HIP. It is guarded with #if defined(__CUDA_ARCH__) for now.
- *
- * To properly support shuffles on HIP, implement wrappers using
- * __builtin_amdgcn_ds_bpermute with correct lane-index remapping for
- * 64-lane wavefronts. See CUDA PTX "shfl.sync" vs AMD ISA "ds_bpermute".
+ * The kernels are written for CUDA's 32-lane warp model (lane = tid & 31,
+ * warp = tid >> 5, shared [warps][32] reductions), even on CDNA where
+ * warpSize is 64. So the default width must be 32 -- NOT warpSize. Callers
+ * that need sub-warp groups (width=4 for the 4-lane mma groups) pass it
+ * explicitly and that is honoured. Callers written for the real wavefront
+ * width (picolm_warp_reduce_sum<warp_size> in backend_gpu_kernels.cuh)
+ * also pass it explicitly.
  */
-/* hipShflSync / hipShflUpSync are defined here for the benefit of any
- * code that somehow reaches them -- but they should not be reached.
- * All callers must be behind __CUDA_ARCH__ guards. */
-#define gpuShflSync hipShflSync
-#define gpuShflUpSync hipShflUpSync
-/* HIP has __shfl_down(var, delta, width) but no __shfl_down_sync.
- * gpuShflDownSync is called with an explicit mask and width; the mask
- * is ignored on HIP (full-wavefront active is implicit). */
-__device__ inline int gpuShflDownSync(unsigned mask, int var, int lane_delta, int width = 0) {
-    (void)mask; return __shfl_down(var, lane_delta, width);
+#define GPU_SHFL_WIDTH_DEFAULT 32
+__device__ inline float gpuShflSync(unsigned mask, float var, int srcLane, int width = GPU_SHFL_WIDTH_DEFAULT) {
+    (void)mask; return __shfl(var, srcLane, width);
 }
-__device__ inline unsigned int gpuShflDownSync(unsigned mask, unsigned int var, int lane_delta, int width = 0) {
-    (void)mask; return __shfl_down(var, lane_delta, width);
+__device__ inline int gpuShflSync(unsigned mask, int var, int srcLane, int width = GPU_SHFL_WIDTH_DEFAULT) {
+    (void)mask; return __shfl(var, srcLane, width);
 }
-__device__ inline float gpuShflDownSync(unsigned mask, float var, int lane_delta, int width = 0) {
-    (void)mask; return __shfl_down(var, lane_delta, width);
+__device__ inline unsigned int gpuShflSync(unsigned mask, unsigned int var, int srcLane, int width = GPU_SHFL_WIDTH_DEFAULT) {
+    (void)mask; return __shfl(var, srcLane, width);
 }
-__device__ inline double gpuShflDownSync(unsigned mask, double var, int lane_delta, int width = 0) {
-    (void)mask; return __shfl_down(var, lane_delta, width);
+__device__ inline double gpuShflSync(unsigned mask, double var, int srcLane, int width = GPU_SHFL_WIDTH_DEFAULT) {
+    (void)mask; return __shfl(var, srcLane, width);
+}
+__device__ inline float gpuShflUpSync(unsigned mask, float var, int lane_delta, int width = GPU_SHFL_WIDTH_DEFAULT) {
+    (void)mask; return __shfl_up(var, (unsigned int)lane_delta, width);
+}
+__device__ inline int gpuShflUpSync(unsigned mask, int var, int lane_delta, int width = GPU_SHFL_WIDTH_DEFAULT) {
+    (void)mask; return __shfl_up(var, (unsigned int)lane_delta, width);
+}
+__device__ inline float gpuShflDownSync(unsigned mask, float var, int lane_delta, int width = GPU_SHFL_WIDTH_DEFAULT) {
+    (void)mask; return __shfl_down(var, (unsigned int)lane_delta, width);
+}
+__device__ inline int gpuShflDownSync(unsigned mask, int var, int lane_delta, int width = GPU_SHFL_WIDTH_DEFAULT) {
+    (void)mask; return __shfl_down(var, (unsigned int)lane_delta, width);
+}
+__device__ inline unsigned int gpuShflDownSync(unsigned mask, unsigned int var, int lane_delta, int width = GPU_SHFL_WIDTH_DEFAULT) {
+    (void)mask; return __shfl_down(var, (unsigned int)lane_delta, width);
+}
+__device__ inline double gpuShflDownSync(unsigned mask, double var, int lane_delta, int width = GPU_SHFL_WIDTH_DEFAULT) {
+    (void)mask; return __shfl_down(var, (unsigned int)lane_delta, width);
 }
 /* XOR butterfly shuffle: every lane ends with the reduction of the whole
  * group, which __shfl_down does not give (it leaves partial sums in lanes
  * other than 0). Used by the quantized KV store reduction. */
-__device__ inline float gpuShflXorSync(unsigned mask, float var, int lane_mask, int width = 0) {
+__device__ inline float gpuShflXorSync(unsigned mask, float var, int lane_mask, int width = GPU_SHFL_WIDTH_DEFAULT) {
     (void)mask; return __shfl_xor(var, lane_mask, width);
 }
-__device__ inline int gpuShflXorSync(unsigned mask, int var, int lane_mask, int width = 0) {
+__device__ inline int gpuShflXorSync(unsigned mask, int var, int lane_mask, int width = GPU_SHFL_WIDTH_DEFAULT) {
+    (void)mask; return __shfl_xor(var, lane_mask, width);
+}
+__device__ inline unsigned int gpuShflXorSync(unsigned mask, unsigned int var, int lane_mask, int width = GPU_SHFL_WIDTH_DEFAULT) {
+    (void)mask; return __shfl_xor(var, lane_mask, width);
+}
+__device__ inline double gpuShflXorSync(unsigned mask, double var, int lane_mask, int width = GPU_SHFL_WIDTH_DEFAULT) {
     (void)mask; return __shfl_xor(var, lane_mask, width);
 }
 #define gpuDeviceSynchronize hipDeviceSynchronize

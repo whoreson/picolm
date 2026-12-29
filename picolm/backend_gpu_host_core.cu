@@ -18,7 +18,7 @@ picolm_f32_gemm_rows(float *y, const float *x, const float *w, int I, int O, int
             const float4 wv = w4[i], xv = ((const float4 *)xr)[i];
             a += (double)(wv.x * xv.x) + (double)(wv.y * xv.y) + (double)(wv.z * xv.z) + (double)(wv.w * xv.w);
         }
-        for (int m = 16; m > 0; m >>= 1) a += __shfl_xor_sync(0xFFFFFFFFu, a, m);
+        for (int m = 16; m > 0; m >>= 1) a += gpuShflXorSync(0xFFFFFFFFu, a, m);
         if (lane == 0) y[(size_t)s * ys + o] = (float)a;
     }
 }
