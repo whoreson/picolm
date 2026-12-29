@@ -3497,6 +3497,315 @@ picolm_q6_k_q8_K_matmul_dp4a(float *y, const int8_t *xq, const float *xd,
         }
 }
 
+/* ---- Q2_K / Q3_K / Q5_K x Q8_K tiled + DP4A-tile GEMM (no tensor cores) ----
+ *
+ * The remaining K-quant prefill formats for GPUs without IMMA/FA3/h16
+ * (HIP/CDNA, Pascal), in the same shape as the Q6_K and IQ6_K kernels above.
+ * Without them Q2_K/Q3_K/Q5_K S>1 matmuls fall to picolm_quant_matmul's
+ * per-element dequant (26 ms per 8192x28672 call on the MI50; miqu-1-70b
+ * Q2_K: 12.5 s for a 2-token prefill, 93% there).
+ *
+ * Unit = 16 values (the 16-entry sub-block of the Q8_K bsums), n_units =
+ * n_super*16. Q8_K activations (picolm_quantize_q8_K: qs + d + bsums[16]).
+ * Per unit an exact int8 dot acc of the decoded weights with the q8 ints
+ * (gpu_dot4_i8_packed) gives
+ *     contribution = ((float)acc * A - (float)bsum16 * B) * xd
+ * where A, B carry the block's d/dmin and the sub-block scale/min
+ * (the affine "min" term of Q2_K/Q5_K needs bsum16 = q8_K.bsums[sb*16+u],
+ * the sum of the 16 q8 values; Q3_K has no min term, B = 0).
+ *
+ *   Q2_K (84 B): scales[16] (lo4 scale, hi4 min), qs[64], d @80, dmin @82.
+ *     unit u: chunk u>>3, (u&7)>>1 -> 2-bit shift, (u&1) -> l+16 half;
+ *     values 0..3, A = d*(sc&15), B = dmin*(sc>>4).
+ *   Q3_K (110 B): hmask[32], qs[64], scales[12] @96, d @108.
+ *     same unit -> (chunk, shift, half) walk as Q2_K; 3-bit value =
+ *     (q>>shift)&3 - (hmask bit (1<<(u>>1)) ? 0 : 4) in [-4,3];
+ *     scales unpacked from 12 bytes (dequantize_row_q3_K interleave),
+ *     A = d*(scale-32), B = 0.
+ *   Q5_K (176 B): d @0, dm @2, scales[12] @4, qh[32] @16, qs[128] @48.
+ *     32-value sub-block s = u>>1 (get_scale_min_k4), l half (u&1)*16;
+ *     5-bit value = nibble(ql[l], s&1) + (qh[l] bit (1<<s) ? 16 : 0);
+ *     A = d*sc, B = dm*min.
+ * All layouts/lookup walks match dequantize_row_q2_K/_q3_K/_q5_K and the
+ * scalar vec_dot_*_q8_K references. Tiled and DP4A-tile outputs are
+ * bit-identical (same slots, same tree, same float expression). */
+__device__ static inline void kq_scale_min_k4(int j, const uint8_t *q, int *sc, int *mn) {
+    if (j < 4) {
+        *sc = q[j] & 63;
+        *mn = q[j + 4] & 63;
+    } else {
+        *sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        *mn = (q[j + 4] >>  4) | ((q[j    ] >> 6) << 4);
+    }
+}
+
+template <int QT>
+__device__ static inline void
+kq_decode_unit(const uint8_t *b, int u, int8_t out[16], float *A, float *B) {
+    if (QT == 2) { /* Q2_K */
+        const int chunk = u >> 3, within = u & 7, shift = 2 * (within >> 1), half = within & 1;
+        const uint8_t sc = b[u];
+        const uint8_t *q = b + 16 + chunk * 32 + half * 16;
+#pragma unroll
+        for (int t = 0; t < 16; t++) out[t] = (int8_t)((q[t] >> shift) & 3);
+        *A = gpu_fp16_to_fp32((uint16_t)(b[80] | ((uint16_t)b[81] << 8))) * (float)(sc & 0xF);
+        *B = gpu_fp16_to_fp32((uint16_t)(b[82] | ((uint16_t)b[83] << 8))) * (float)(sc >> 4);
+    } else if (QT == 3) { /* Q3_K */
+        const int chunk = u >> 3, within = u & 7, shift = 2 * (within >> 1), half = within & 1;
+        const int m = 1 << (u >> 1);
+        const uint8_t *q = b + 32 + chunk * 32 + half * 16;
+        const uint8_t *hm = b + half * 16;
+#pragma unroll
+        for (int t = 0; t < 16; t++)
+            out[t] = (int8_t)(((q[t] >> shift) & 3) - ((hm[t] & m) ? 0 : 4));
+        /* unpack the 16 6-bit scales from scales[12] @96 */
+        uint32_t aux[4];
+        memcpy(aux, b + 96, 12);
+        const uint32_t tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & 0x0F0F0F0F) | (((tmp >> 4) & 0x03030303) << 4);
+        aux[3] = ((aux[1] >> 4) & 0x0F0F0F0F) | (((tmp >> 6) & 0x03030303) << 4);
+        aux[0] = (aux[0] & 0x0F0F0F0F) | (((tmp >> 0) & 0x03030303) << 4);
+        aux[1] = (aux[1] & 0x0F0F0F0F) | (((tmp >> 2) & 0x03030303) << 4);
+        const int scl = (int)((const int8_t *)aux)[u];
+        *A = gpu_fp16_to_fp32((uint16_t)(b[108] | ((uint16_t)b[109] << 8))) * (float)(scl - 32);
+        *B = 0.0f;
+    } else if (QT == 4) { /* Q4_K: d @0, dmin @2, scales[12] @4, qs[128] @16 */
+        const int s = u >> 1;
+        const int l0 = (u & 1) * 16;
+        const uint8_t *ql = b + 16 + (s >> 1) * 32;
+#pragma unroll
+        for (int t = 0; t < 16; t++) {
+            const int l = l0 + t;
+            out[t] = (int8_t)((s & 1) ? (ql[l] >> 4) : (ql[l] & 0xF));
+        }
+        int sc, mn;
+        kq_scale_min_k4(s, b + 4, &sc, &mn);
+        *A = gpu_fp16_to_fp32((uint16_t)(b[0] | ((uint16_t)b[1] << 8))) * (float)sc;
+        *B = gpu_fp16_to_fp32((uint16_t)(b[2] | ((uint16_t)b[3] << 8))) * (float)mn;
+    } else { /* QT == 5: Q5_K */
+        const int s = u >> 1;            /* 32-value sub-block 0..7 */
+        const int l0 = (u & 1) * 16;
+        const uint8_t *ql = b + 48 + (s >> 1) * 32;
+        const uint8_t *qh = b + 16;
+        const uint8_t bit = (uint8_t)(1u << s);
+#pragma unroll
+        for (int t = 0; t < 16; t++) {
+            const int l = l0 + t;
+            int q = (s & 1) ? (ql[l] >> 4) : (ql[l] & 0xF);
+            if (qh[l] & bit) q += 16;
+            out[t] = (int8_t)q;
+        }
+        int sc, mn;
+        kq_scale_min_k4(s, b + 4, &sc, &mn);
+        *A = gpu_fp16_to_fp32((uint16_t)(b[0] | ((uint16_t)b[1] << 8))) * (float)sc;
+        *B = gpu_fp16_to_fp32((uint16_t)(b[2] | ((uint16_t)b[3] << 8))) * (float)mn;
+    }
+}
+
+template <int QT>
+__device__ static inline void
+kquant_q8_tiled_body(float *y, const int8_t *xq, const float *xd, const int16_t *xbs,
+                     const void *weights, int S, int I, int O,
+                     int row_bytes, int y_stride) {
+    const int KB = (QT == 2) ? 84 : (QT == 3) ? 110 : (QT == 4) ? 144 : 176;
+    int o = gpuBlockIdx_x;
+    int tile = gpuBlockIdx_y;
+    if (o >= O) return;
+    int s0 = tile * Q8_TILE_S;
+    if (s0 >= S) return;
+    int s_count = min(Q8_TILE_S, S - s0);
+    int ys = y_stride > 0 ? y_stride : O;
+
+    int n_super = I / 256;
+    int n_units = n_super * 16;
+    const uint8_t *wrow = (const uint8_t *)weights + (size_t)o * row_bytes;
+
+    extern __shared__ uint8_t wrow_sh[];
+    __shared__ double partial[256];
+    for (int b = gpuThreadIdx_x; b < row_bytes; b += gpuBlockDim_x)
+        wrow_sh[b] = wrow[b];
+    gpuSyncthreads();
+
+    for (int ls = 0; ls < s_count; ls++) {
+        int s = s0 + ls;
+        const int8_t *xrow = xq + (size_t)s * I;
+        const float *xdrow = xd + (size_t)s * n_super;
+        const int16_t *xbrow = xbs + (size_t)s * n_super * 16;
+
+        double sum = 0.0;
+        for (int u = gpuThreadIdx_x; u < n_units; u += gpuBlockDim_x) {
+            const int sb = u >> 4;
+            const int ju = u & 15;
+            const uint8_t *b = wrow_sh + (size_t)sb * KB;
+            int8_t w16[16];
+            float A, B;
+            kq_decode_unit<QT>(b, ju, w16, &A, &B);
+            const int8_t *q8 = xrow + (size_t)u * 16;
+
+            int32_t acc = 0;
+#pragma unroll
+            for (int l = 0; l < 16; l += 4) {
+                int wA;
+                memcpy(&wA, w16 + l, 4);
+                acc = gpu_dot4_i8_packed(wA, gemv_get_int_b2(q8, l >> 2), acc);
+            }
+            const float contrib = ((float)acc * A - (float)xbrow[sb * 16 + ju] * B) * xdrow[sb];
+            sum += (double)contrib;
+        }
+
+        partial[gpuThreadIdx_x] = sum;
+        gpuSyncthreads();
+        for (int n = gpuBlockDim_x >> 1; n; n >>= 1) {
+            if (gpuThreadIdx_x < n)
+                partial[gpuThreadIdx_x] += partial[gpuThreadIdx_x + n];
+            gpuSyncthreads();
+        }
+        if (!gpuThreadIdx_x)
+            y[(size_t)s * ys + o] = (float)partial[0];
+        gpuSyncthreads();
+    }
+}
+
+template <int QT>
+__device__ static inline void
+kquant_q8_dp4a_body(float *y, const int8_t *xq, const float *xd, const int16_t *xbs,
+                    const void *weights, int S, int I, int O,
+                    int row_bytes, int y_stride) {
+    const int KB = (QT == 2) ? 84 : (QT == 3) ? 110 : (QT == 4) ? 144 : 176;
+    __shared__ __align__(16) int wq_sh[Q6G_TO][32 * Q6G_WORDS];
+    __shared__ float wA_sh[Q6G_TO][32], wB_sh[Q6G_TO][32];
+    __shared__ __align__(16) int xq_sh[Q6G_TS][32 * Q6G_WORDS];
+    __shared__ float xd_sh[Q6G_TS][32];
+    __shared__ float xb_sh[Q6G_TS][32];   /* bsum16 of the unit (0 for Q3_K) */
+
+    int tid = gpuThreadIdx_x, lane = tid & 31, warp = tid >> 5;
+    int o0 = gpuBlockIdx_x * Q6G_TO, s0 = gpuBlockIdx_y * Q6G_TS;
+    int wo = (warp % (Q6G_TO / Q6G_WO)) * Q6G_WO;
+    int ws = (warp / (Q6G_TO / Q6G_WO)) * Q6G_WS;
+    int ys = y_stride > 0 ? y_stride : O;
+    int n_super = I / 256;
+    int n_units = n_super * 16;
+    int n_chunks = (n_units + 31) / 32;
+
+    double a[Q6G_WO][Q6G_WS], b[Q6G_WO][Q6G_WS], c[Q6G_WO][Q6G_WS];
+
+    for (int j = 0; j < 8; j++) {
+        int k = ((j & 1) << 2) | (j & 2) | ((j & 4) >> 2);
+        double leaf[Q6G_WO][Q6G_WS];
+        for (int i = 0; i < Q6G_WO; i++)
+            for (int l = 0; l < Q6G_WS; l++) leaf[i][l] = 0.0;
+
+        for (int ch = k; ch < n_chunks; ch += 8) {
+            int bi0 = ch * 32;
+            for (int it = tid; it < (Q6G_TO + Q6G_TS) * 32; it += Q6G_THREADS) {
+                int r = it >> 5, bj = it & 31, u = bi0 + bj;
+                if (r < Q6G_TO) {
+                    int o = o0 + r, *wp = &wq_sh[r][bj * Q6G_WORDS];
+                    if (o < O && u < n_units) {
+                        const int sb = u >> 4, ju = u & 15;
+                        const uint8_t *blk = (const uint8_t *)weights
+                            + (size_t)o * row_bytes + (size_t)sb * KB;
+                        int8_t w16[16];
+                        float A, B;
+                        kq_decode_unit<QT>(blk, ju, w16, &A, &B);
+                        wA_sh[r][bj] = A; wB_sh[r][bj] = B;
+                        memcpy(wp, w16, 16);
+                    } else {
+                        wA_sh[r][bj] = 0.0f; wB_sh[r][bj] = 0.0f;
+                        for (int i = 0; i < Q6G_WORDS; i++) wp[i] = 0;
+                    }
+                } else {
+                    int ls = r - Q6G_TO, s = s0 + ls, *xp = &xq_sh[ls][bj * Q6G_WORDS];
+                    if (s < S && u < n_units) {
+                        const int4 q = *(const int4 *)(xq + (size_t)s * I + (size_t)u * 16);
+                        xd_sh[ls][bj] = xd[(size_t)s * n_super + (u >> 4)];
+                        xb_sh[ls][bj] = (float)xbs[(size_t)s * n_super * 16 + u];
+                        *(int4 *)xp = q;
+                    } else {
+                        xd_sh[ls][bj] = 0.0f; xb_sh[ls][bj] = 0.0f;
+                        for (int i = 0; i < Q6G_WORDS; i++) xp[i] = 0;
+                    }
+                }
+            }
+            gpuSyncthreads();
+
+            if (bi0 + lane < n_units) {
+                int4 w[Q6G_WO];
+                float wAv[Q6G_WO], wBv[Q6G_WO];
+                for (int i = 0; i < Q6G_WO; i++) {
+                    w[i] = *(const int4 *)&wq_sh[wo + i][lane * Q6G_WORDS];
+                    wAv[i] = wA_sh[wo + i][lane];
+                    wBv[i] = wB_sh[wo + i][lane];
+                }
+                for (int l = 0; l < Q6G_WS; l++) {
+                    int4 x4 = *(const int4 *)&xq_sh[ws + l][lane * Q6G_WORDS];
+                    float xdv = xd_sh[ws + l][lane];
+                    float xbv = xb_sh[ws + l][lane];
+                    for (int i = 0; i < Q6G_WO; i++) {
+                        int32_t acc = 0;
+                        acc = gpu_dot4_i8_packed(w[i].x, x4.x, acc);
+                        acc = gpu_dot4_i8_packed(w[i].y, x4.y, acc);
+                        acc = gpu_dot4_i8_packed(w[i].z, x4.z, acc);
+                        acc = gpu_dot4_i8_packed(w[i].w, x4.w, acc);
+                        leaf[i][l] += (double)(((float)acc * wAv[i] - xbv * wBv[i]) * xdv);
+                    }
+                }
+            }
+            gpuSyncthreads();
+        }
+
+        for (int i = 0; i < Q6G_WO; i++)
+            for (int l = 0; l < Q6G_WS; l++) {
+                double v = leaf[i][l];
+                switch (j) {
+                case 0: a[i][l] = v; break;
+                case 1: a[i][l] += v; break;
+                case 2: b[i][l] = v; break;
+                case 3: b[i][l] += v; a[i][l] += b[i][l]; break;
+                case 4: b[i][l] = v; break;
+                case 5: b[i][l] += v; break;
+                case 6: c[i][l] = v; break;
+                case 7: c[i][l] += v; b[i][l] += c[i][l]; a[i][l] += b[i][l]; break;
+                }
+            }
+    }
+
+    for (int i = 0; i < Q6G_WO; i++)
+        for (int l = 0; l < Q6G_WS; l++) {
+            double v = a[i][l];
+            for (int n = 16; n > 0; n >>= 1)
+                v += gpuShflDownSync(0xFFFFFFFFu, v, n);
+            int o = o0 + wo + i, s = s0 + ws + l;
+            if (lane == 0 && o < O && s < S)
+                y[(size_t)s * ys + o] = (float)v;
+        }
+}
+
+__global__ void picolm_q2_k_q8_K_matmul_tiled(float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride) {
+    kquant_q8_tiled_body<2>(y, xq, xd, xbs, weights, S, I, O, row_bytes, y_stride);
+}
+__global__ void picolm_q3_k_q8_K_matmul_tiled(float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride) {
+    kquant_q8_tiled_body<3>(y, xq, xd, xbs, weights, S, I, O, row_bytes, y_stride);
+}
+__global__ void picolm_q5_k_q8_K_matmul_tiled(float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride) {
+    kquant_q8_tiled_body<5>(y, xq, xd, xbs, weights, S, I, O, row_bytes, y_stride);
+}
+__global__ void __launch_bounds__(Q6G_THREADS) picolm_q2_k_q8_K_matmul_dp4a(float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride) {
+    kquant_q8_dp4a_body<2>(y, xq, xd, xbs, weights, S, I, O, row_bytes, y_stride);
+}
+__global__ void __launch_bounds__(Q6G_THREADS) picolm_q3_k_q8_K_matmul_dp4a(float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride) {
+    kquant_q8_dp4a_body<3>(y, xq, xd, xbs, weights, S, I, O, row_bytes, y_stride);
+}
+__global__ void __launch_bounds__(Q6G_THREADS) picolm_q5_k_q8_K_matmul_dp4a(float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride) {
+    kquant_q8_dp4a_body<5>(y, xq, xd, xbs, weights, S, I, O, row_bytes, y_stride);
+}
+__global__ void picolm_q4_k_q8_K_matmul_tiled(float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride) {
+    kquant_q8_tiled_body<4>(y, xq, xd, xbs, weights, S, I, O, row_bytes, y_stride);
+}
+__global__ void __launch_bounds__(Q6G_THREADS) picolm_q4_k_q8_K_matmul_dp4a(float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride) {
+    kquant_q8_dp4a_body<4>(y, xq, xd, xbs, weights, S, I, O, row_bytes, y_stride);
+}
+
 /* ---- Q8_0 x Q8_0 GEMM on Volta tensor cores (mma.m8n8k4, f16 in, f32 acc) ----
  *
  * Volta has no int8 MMA, but int8 values are exact in fp16, their products
@@ -8551,7 +8860,7 @@ picolm_gpu_attention_decode_warp_kernel(
     }
 }
 
-</* ---- Decode attention, key tiles (F16 or Q8_0 KV) ----
+/* ---- Decode attention, key tiles (F16 or Q8_0 KV) ----
  *
  * The warp-per-key kernel above spends each key on G warp-wide score
  * reductions, G exps and a branchy softmax update: ~260 GB/s of KV on a V100

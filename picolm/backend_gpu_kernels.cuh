@@ -228,6 +228,15 @@ __global__ void picolm_iq6_k_q8_K_matmul_dp4a(float *y, const int8_t *xq, const 
 /* Q6_K x Q8_K tiled + DP4A-tile GEMM (no tensor cores), bit-identical. */
 __global__ void picolm_q6_k_q8_K_matmul_tiled(float *y, const int8_t *xq, const float *xd, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
 __global__ void picolm_q6_k_q8_K_matmul_dp4a(float *y, const int8_t *xq, const float *xd, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
+/* Q2_K / Q3_K / Q5_K x Q8_K tiled + DP4A-tile GEMM (no tensor cores).*/
+__global__ void picolm_q2_k_q8_K_matmul_tiled(float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
+__global__ void picolm_q3_k_q8_K_matmul_tiled(float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
+__global__ void picolm_q5_k_q8_K_matmul_tiled(float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
+__global__ void picolm_q2_k_q8_K_matmul_dp4a(float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
+__global__ void picolm_q3_k_q8_K_matmul_dp4a(float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
+__global__ void picolm_q5_k_q8_K_matmul_dp4a(float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
+__global__ void picolm_q4_k_q8_K_matmul_tiled(float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
+__global__ void picolm_q4_k_q8_K_matmul_dp4a(float *y, const int8_t *xq, const float *xd, const int16_t *xbs, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
 /* Q8_0 x Q8_0 GEMM without IMMA; bit-identical to _tiled. grid ((O+7)/8, (S+7)/8), 256 threads. */
 __global__ void picolm_q8_q8_matmul_dp4a(float *y, const int8_t *xq, const float *xd, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
 /* Q4_0 / IQ4_NL x Q8_0 DP4A-tile GEMM; bit-identical to the *_tiled versions. grid ((O+7)/8, (S+7)/8), 256 threads. */
