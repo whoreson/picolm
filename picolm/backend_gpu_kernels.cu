@@ -2579,6 +2579,124 @@ picolm_q8_q8_matmul_tiled(float *y,
     }
 }
 
+/* ---- Q4_0 / IQ4_NL x Q8_0 tiled GEMM (no tensor cores) ----
+ *
+ * On GPUs without IMMA / FA3 (HIP/CDNA, Pascal) every non-Q8_0 quant type
+ * used to fall through to picolm_quant_matmul, the per-element
+ * dequantise-and-FMA kernel: 2.9 ms per 4096x6656 call on an MI50 for Q4_0
+ * and 66 ms for a 4096x14336 IQ4_NL row-block vs 3.7 ms for
+ * picolm_q8_q8_matmul_tiled on the same shape. Prefill was ~19x slower than
+ * the Q8_0 model of the same size.
+ *
+ * Q4_0 and IQ4_NL share the 18-byte block (fp16 d + 16 nibble bytes = 32
+ * values, value k in the low nibble and k+16 in the high nibble of byte k);
+ * only the nibble -> int8 map differs:
+ *   Q4_0   : nibble - 8
+ *   IQ4_NL : kvalues_iq4nl_dev[nibble]
+ * so the body is a template over IS_IQ4NL with two thin __global__ wrappers
+ * (picolm_q4_0_q8_matmul_tiled / picolm_iq4nl_q8_matmul_tiled; the codebook
+ * branch must be compile-time -- a runtime flag cost 1.8x).
+ *
+ * Shape is exactly picolm_q8_q8_matmul_tiled: one block per (output row,
+ * Q8_TILE_S-token tile), the weight row staged in shared memory, each thread
+ * sums whole 32-value blocks in double, then the 256-slot tree add. The
+ * block dot is int8 x int8 through gpu_dot4_i8_packed (SDOT on gfx906,
+ * DP4A on sm_61+):
+ *   sum_j (code(nibble_j)*d_w) * (xq8_j*d_x) = d_w*d_x * sum_j code*xq8
+ * |code| <= 127, |xq8| <= 127, so the 32-term integer sum fits int32.
+ * xq/xd are the Q8_0-quantised activations (picolm_quantize_q8_0), the same
+ * activation format every other Q8_0-activation kernel uses. */
+template <int IS_IQ4NL>
+__device__ static inline void
+q4_0_q8_tiled_body(float *y, const int8_t *xq, const float *xd,
+                   const void *weights, int S, int I, int O,
+                   int row_bytes, int y_stride) {
+    int o = gpuBlockIdx_x;
+    int tile = gpuBlockIdx_y;
+    if (o >= O) return;
+    int s0 = tile * Q8_TILE_S;
+    if (s0 >= S) return;
+    int s_count = min(Q8_TILE_S, S - s0);
+    int ys = y_stride > 0 ? y_stride : O;
+
+    int n_blocks = I / 32;
+    const uint8_t *wrow = (const uint8_t *)weights + (size_t)o * row_bytes;
+
+    extern __shared__ uint8_t wrow_sh[];
+    for (int b = gpuThreadIdx_x; b < row_bytes; b += gpuBlockDim_x)
+        wrow_sh[b] = wrow[b];
+    gpuSyncthreads();
+
+    __shared__ double partial[256];
+
+    for (int ls = 0; ls < s_count; ls++) {
+        int s = s0 + ls;
+        const int8_t *xrow = xq + (size_t)s * I;
+        const float *xdrow = xd + (size_t)s * n_blocks;
+
+        double sum = 0.0;
+        for (int bi = gpuThreadIdx_x; bi < n_blocks; bi += gpuBlockDim_x) {
+            const uint8_t *b = wrow_sh + (size_t)bi * 18;
+            const float wd = gpu_fp16_to_fp32((uint16_t)(b[0] | ((uint16_t)b[1] << 8)));
+            const float xdv = xdrow[bi];
+            const uint8_t *qs = b + 2;
+            const int8_t *xqp = xrow + (size_t)bi * 32;
+
+            int32_t acc = 0;
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                /* words 0..3 = low nibbles (elements 0..15), 4..7 = high
+                 * nibbles (elements 16..31) of the same 16 bytes */
+                int base = 4 * (k & 3);
+                uint32_t b4 = (uint32_t)qs[base] | ((uint32_t)qs[base + 1] << 8)
+                            | ((uint32_t)qs[base + 2] << 16) | ((uint32_t)qs[base + 3] << 24);
+                uint32_t nib = (k < 4) ? (b4 & 0x0F0F0F0Fu) : ((b4 >> 4) & 0x0F0F0F0Fu);
+                uint32_t wv;
+                if (!IS_IQ4NL) {
+                    /* (nibble - 8) per byte, no cross-byte borrow: bias to
+                     * 0x8n, subtract 8, flip the bias bit (0x8n-8 in
+                     * 0x78..0x87, XOR 0x80 = two's complement -8..7). */
+                    wv = ((nib | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+                } else {
+                    wv = (uint32_t)(uint8_t)kvalues_iq4nl_dev[nib & 0xF]
+                       | ((uint32_t)(uint8_t)kvalues_iq4nl_dev[(nib >> 8) & 0xF] << 8)
+                       | ((uint32_t)(uint8_t)kvalues_iq4nl_dev[(nib >> 16) & 0xF] << 16)
+                       | ((uint32_t)(uint8_t)kvalues_iq4nl_dev[(nib >> 24) & 0xF] << 24);
+                }
+                acc = gpu_dot4_i8_packed((int32_t)wv, gemv_get_int_b2(xqp, k), acc);
+            }
+
+            sum += (double)acc * (double)wd * (double)xdv;
+        }
+
+        /* Shared-memory tree reduce with double precision */
+        partial[gpuThreadIdx_x] = sum;
+        gpuSyncthreads();
+        for (int n = gpuBlockDim_x >> 1; n; n >>= 1) {
+            if (gpuThreadIdx_x < n)
+                partial[gpuThreadIdx_x] += partial[gpuThreadIdx_x + n];
+            gpuSyncthreads();
+        }
+        if (!gpuThreadIdx_x)
+            y[(size_t)s * ys + o] = (float)partial[0];
+        gpuSyncthreads();
+    }
+}
+
+__global__ void
+picolm_q4_0_q8_matmul_tiled(float *y, const int8_t *xq, const float *xd,
+                            const void *weights, int S, int I, int O,
+                            int row_bytes, int y_stride) {
+    q4_0_q8_tiled_body<0>(y, xq, xd, weights, S, I, O, row_bytes, y_stride);
+}
+
+__global__ void
+picolm_iq4nl_q8_matmul_tiled(float *y, const int8_t *xq, const float *xd,
+                             const void *weights, int S, int I, int O,
+                             int row_bytes, int y_stride) {
+    q4_0_q8_tiled_body<1>(y, xq, xd, weights, S, I, O, row_bytes, y_stride);
+}
+
 /* ---- Q8_0 x Q8_0 GEMM for GPUs without IMMA (Pascal/Volta/Turing) ----
  *
  * Same output as picolm_q8_q8_matmul_tiled, bit for bit, about 6x faster
@@ -2720,6 +2838,183 @@ picolm_q8_q8_matmul_dp4a(float *y, const int8_t *xq, const float *xd,
             if (lane == 0 && o < O && s < S)
                 y[(size_t)s * ys + o] = (float)v;
         }
+}
+
+/* ---- Q4_0 / IQ4_NL x Q8_0 GEMM, DP4A tile (no tensor cores) ----
+ *
+ * Same layout and same accumulation order as picolm_q8_q8_matmul_dp4a (which
+ * it is modelled on): a warp owns Q4G_WO rows x Q4G_WS tokens, a thread block
+ * 8 x 8 of them (64 outputs); 32 blocks are staged per chunk, one per lane,
+ * and each staged weight block is used for 8 tokens and each activation
+ * block for 8 rows. Output is bit-identical to picolm_q4_0_q8_matmul_tiled /
+ * picolm_iq4nl_q8_matmul_tiled on the same input (same slot order, same
+ * double tree, same float casts).
+ *
+ * The difference from Q8_0 is that a weight block is 18 bytes (fp16 d + 16
+ * nibble bytes = 32 values, byte k -> element k (low nibble) / k+16 (high
+ * nibble)) and has to be decoded to 8 packed int32 words of int8 first:
+ *   Q4_0   : nibble - 8
+ *   IQ4_NL : kvalues_iq4nl_dev[nibble]
+ * Decoding happens once at staging time (the words are held in shared memory
+ * in exactly the layout the Q8 kernel uses for its qs[32]), so each weight
+ * block is decoded once and reused by all 8 tokens of the tile. */
+#define Q4G_TO Q8G_TO
+#define Q4G_TS Q8G_TS
+#define Q4G_WO Q8G_WO
+#define Q4G_WS Q8G_WS
+#define Q4G_THREADS Q8G_THREADS
+#define Q4G_PAD Q8G_PAD
+
+/* 16 nibble bytes -> 8 packed int32 of decoded int8 values (element order:
+ * low nibbles of bytes 0..15 = elements 0..15, high nibbles = 16..31). */
+template <int IS_IQ4NL>
+__device__ static inline void q4_0_decode_block(const uint8_t *qs, int32_t *out) {
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+        int base = 4 * (k & 3);
+        uint32_t b4 = (uint32_t)qs[base] | ((uint32_t)qs[base + 1] << 8)
+                    | ((uint32_t)qs[base + 2] << 16) | ((uint32_t)qs[base + 3] << 24);
+        uint32_t nib = (k < 4) ? (b4 & 0x0F0F0F0Fu) : ((b4 >> 4) & 0x0F0F0F0Fu);
+        uint32_t wv;
+        if (!IS_IQ4NL) {
+            wv = ((nib | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+        } else {
+            wv = (uint32_t)(uint8_t)kvalues_iq4nl_dev[nib & 0xF]
+               | ((uint32_t)(uint8_t)kvalues_iq4nl_dev[(nib >> 8) & 0xF] << 8)
+               | ((uint32_t)(uint8_t)kvalues_iq4nl_dev[(nib >> 16) & 0xF] << 16)
+               | ((uint32_t)(uint8_t)kvalues_iq4nl_dev[(nib >> 24) & 0xF] << 24);
+        }
+        out[k] = (int32_t)wv;
+    }
+}
+
+template <int IS_IQ4NL>
+__device__ static inline void
+q4_0_q8_dp4a_body(float *y, const int8_t *xq, const float *xd,
+                  const void *weights, int S, int I, int O,
+                  int row_bytes, int y_stride) {
+    __shared__ __align__(16) int wq_sh[Q4G_TO][32 * Q4G_PAD];
+    __shared__ float wd_sh[Q4G_TO][32];
+    __shared__ __align__(16) int xq_sh[Q4G_TS][32 * Q4G_PAD];
+    __shared__ float xd_sh[Q4G_TS][32];
+
+    int tid = gpuThreadIdx_x, lane = tid & 31, warp = tid >> 5;
+    int o0 = gpuBlockIdx_x * Q4G_TO, s0 = gpuBlockIdx_y * Q4G_TS;
+    int wo = (warp % (Q4G_TO / Q4G_WO)) * Q4G_WO;
+    int ws = (warp / (Q4G_TO / Q4G_WO)) * Q4G_WS;
+    int ys = y_stride > 0 ? y_stride : O;
+    int n_blocks = I / 32;
+    int n_chunks = (n_blocks + 31) / 32;
+
+    double a[Q4G_WO][Q4G_WS], b[Q4G_WO][Q4G_WS], c[Q4G_WO][Q4G_WS];
+
+    for (int j = 0; j < 8; j++) {
+        int k = ((j & 1) << 2) | (j & 2) | ((j & 4) >> 2);  /* bit-reverse j */
+        double leaf[Q4G_WO][Q4G_WS];
+        for (int i = 0; i < Q4G_WO; i++)
+            for (int l = 0; l < Q4G_WS; l++) leaf[i][l] = 0.0;
+
+        /* Slot k*32 + lane holds blocks (k + 8m)*32 + lane, m = 0, 1, ... */
+        for (int ch = k; ch < n_chunks; ch += 8) {
+            int bi0 = ch * 32;
+            for (int it = tid; it < (Q4G_TO + Q4G_TS) * 32; it += Q4G_THREADS) {
+                int r = it >> 5, bj = it & 31, bi = bi0 + bj;
+                if (r < Q4G_TO) {
+                    int o = o0 + r, *wp = &wq_sh[r][bj * Q4G_PAD];
+                    if (o < O && bi < n_blocks) {
+                        const uint8_t *b = (const uint8_t *)weights
+                            + (size_t)o * row_bytes + (size_t)bi * 18;
+                        wd_sh[r][bj] = gpu_fp16_to_fp32((uint16_t)(b[0] | ((uint16_t)b[1] << 8)));
+                        q4_0_decode_block<IS_IQ4NL>(b + 2, wp);
+                    } else {
+                        wd_sh[r][bj] = 0.0f;
+                        for (int i = 0; i < 8; i++) wp[i] = 0;
+                    }
+                } else {
+                    int ls = r - Q4G_TO, s = s0 + ls, *xp = &xq_sh[ls][bj * Q4G_PAD];
+                    if (s < S && bi < n_blocks) {
+                        const int4 *q = (const int4 *)(xq + (size_t)s * I + (size_t)bi * 32);
+                        xd_sh[ls][bj] = xd[(size_t)s * n_blocks + bi];
+                        ((int4 *)xp)[0] = q[0]; ((int4 *)xp)[1] = q[1];
+                    } else {
+                        xd_sh[ls][bj] = 0.0f;
+                        for (int i = 0; i < 8; i++) xp[i] = 0;
+                    }
+                }
+            }
+            gpuSyncthreads();
+
+            if (bi0 + lane < n_blocks) {
+                int4 w[Q4G_WO][2];
+                double wdv[Q4G_WO];
+                for (int i = 0; i < Q4G_WO; i++) {
+                    const int4 *p = (const int4 *)&wq_sh[wo + i][lane * Q4G_PAD];
+                    w[i][0] = p[0]; w[i][1] = p[1];
+                    wdv[i] = (double)wd_sh[wo + i][lane];
+                }
+                for (int l = 0; l < Q4G_WS; l++) {
+                    const int4 *p = (const int4 *)&xq_sh[ws + l][lane * Q4G_PAD];
+                    int4 x0 = p[0], x1 = p[1];
+                    double xdv = (double)xd_sh[ws + l][lane];
+                    for (int i = 0; i < Q4G_WO; i++) {
+                        int32_t acc = 0;
+                        acc = gpu_dot4_i8_packed(w[i][0].x, x0.x, acc);
+                        acc = gpu_dot4_i8_packed(w[i][0].y, x0.y, acc);
+                        acc = gpu_dot4_i8_packed(w[i][0].z, x0.z, acc);
+                        acc = gpu_dot4_i8_packed(w[i][0].w, x0.w, acc);
+                        acc = gpu_dot4_i8_packed(w[i][1].x, x1.x, acc);
+                        acc = gpu_dot4_i8_packed(w[i][1].y, x1.y, acc);
+                        acc = gpu_dot4_i8_packed(w[i][1].z, x1.z, acc);
+                        acc = gpu_dot4_i8_packed(w[i][1].w, x1.w, acc);
+                        /* Same expression and order as the tiled kernel. */
+                        leaf[i][l] += (double)acc * wdv[i] * xdv;
+                    }
+                }
+            }
+            gpuSyncthreads();
+        }
+
+        /* Tree levels 128, 64, 32 over this lane's slots k = 0,4,2,6,1,5,3,7. */
+        for (int i = 0; i < Q4G_WO; i++)
+            for (int l = 0; l < Q4G_WS; l++) {
+                double v = leaf[i][l];
+                switch (j) {
+                case 0: a[i][l] = v; break;
+                case 1: a[i][l] += v; break;
+                case 2: b[i][l] = v; break;
+                case 3: b[i][l] += v; a[i][l] += b[i][l]; break;
+                case 4: b[i][l] = v; break;
+                case 5: b[i][l] += v; break;
+                case 6: c[i][l] = v; break;
+                case 7: c[i][l] += v; b[i][l] += c[i][l]; a[i][l] += b[i][l]; break;
+                }
+            }
+    }
+
+    /* Tree levels 16..1: lane t adds lane t+n, exactly like slot t and t+n. */
+    for (int i = 0; i < Q4G_WO; i++)
+        for (int l = 0; l < Q4G_WS; l++) {
+            double v = a[i][l];
+            for (int n = 16; n > 0; n >>= 1)
+                v += gpuShflDownSync(0xFFFFFFFFu, v, n);
+            int o = o0 + wo + i, s = s0 + ws + l;
+            if (lane == 0 && o < O && s < S)
+                y[(size_t)s * ys + o] = (float)v;
+        }
+}
+
+__global__ void __launch_bounds__(Q4G_THREADS)
+picolm_q4_0_q8_matmul_dp4a(float *y, const int8_t *xq, const float *xd,
+                           const void *weights, int S, int I, int O,
+                           int row_bytes, int y_stride) {
+    q4_0_q8_dp4a_body<0>(y, xq, xd, weights, S, I, O, row_bytes, y_stride);
+}
+
+__global__ void __launch_bounds__(Q4G_THREADS)
+picolm_iq4nl_q8_matmul_dp4a(float *y, const int8_t *xq, const float *xd,
+                            const void *weights, int S, int I, int O,
+                            int row_bytes, int y_stride) {
+    q4_0_q8_dp4a_body<1>(y, xq, xd, weights, S, I, O, row_bytes, y_stride);
 }
 
 /* ---- Q8_0 x Q8_0 GEMM on Volta tensor cores (mma.m8n8k4, f16 in, f32 acc) ----

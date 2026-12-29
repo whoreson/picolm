@@ -1283,6 +1283,50 @@ static int matmul_host_impl(picolm_gpu_tensor_t *t, float *y, const float *x, in
         return 1;
     }
 
+    /* Q4_0 / IQ4_NL x Q8_0 tiled path (host) -- device-path counterpart is
+     * the same branch in matmul_dev_impl; see the comment there. */
+    if ((t->qtype == GGUF_TYPE_Q4_0 || t->qtype == GGUF_TYPE_IQ4_NL) &&
+        !ctx->has_imma && !ctx->has_hmma && !picolm_gpu_force_f32() &&
+        /* IQ4_NL S==1 already has its own GEMV (kquant_gemv_dev, lower down);
+         * Q4_0 has none, so this branch is its decode path too. */
+        (S > 1 || t->qtype == GGUF_TYPE_Q4_0) &&
+        O >= 1 && (I % 32) == 0 &&
+        t->row_bytes + 2048 <= 49152) {
+        int n_blocks = I / 32;
+        if (!gpu_ok(gpuMemcpy(ctx->x, x, xb, gpuMemcpyHostToDevice), "input upload")) return 0;
+        gpuDeviceSynchronize();
+        int S_padded = (S + 15) & ~15;
+        size_t xq_bytes = (size_t)S_padded * I;
+        size_t xd_bytes = (size_t)S_padded * n_blocks * sizeof(float);
+        if (!reserve_i8(&ctx->q8_xq, &ctx->q8_xq_cap, xq_bytes) ||
+            !reserve(&ctx->q8_xd, &ctx->q8_xd_cap, xd_bytes)) return 0;
+        dim3 q_grid((unsigned)n_blocks, (unsigned)S);
+        picolm_quantize_q8_0<<<q_grid, 32, 32 * sizeof(float), ctx->stream>>>(
+            ctx->q8_xq, ctx->q8_xd, ctx->x, I, S);
+        if (!gpu_ok(gpuGetLastError(), "q8 quantize") ||
+            !gpu_ok(gpuDeviceSynchronize(), "q8 quantize sync")) return 0;
+        gpu_dispatch_print("matmul_q4_0_tiled_host");
+        dim3 grid((unsigned)O, (unsigned)((S + Q8_TILE_S - 1) / Q8_TILE_S));
+        if (S >= 8) {
+            dim3 gdp((unsigned)((O + 7) / 8), (unsigned)((S + 7) / 8));
+            if (t->qtype == GGUF_TYPE_IQ4_NL)
+                picolm_iq4nl_q8_matmul_dp4a<<<gdp, 256, 0, ctx->stream>>>(
+                    ctx->y, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, O);
+            else
+                picolm_q4_0_q8_matmul_dp4a<<<gdp, 256, 0, ctx->stream>>>(
+                    ctx->y, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, O);
+        } else if (t->qtype == GGUF_TYPE_IQ4_NL)
+            picolm_iq4nl_q8_matmul_tiled<<<grid, 256, (unsigned)t->row_bytes, ctx->stream>>>(
+                ctx->y, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, O);
+        else
+            picolm_q4_0_q8_matmul_tiled<<<grid, 256, (unsigned)t->row_bytes, ctx->stream>>>(
+                ctx->y, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, O);
+        if (!gpu_ok(gpuGetLastError(), "q4_0 tiled matmul") ||
+            !gpu_ok(gpuDeviceSynchronize(), "q4_0 tiled matmul sync")) return 0;
+        if (!gpu_ok(gpuMemcpy(y, ctx->y, yb, gpuMemcpyDeviceToHost), "output download")) return 0;
+        return 1;
+    }
+
     /* Q4_0 x Q8_0 IMMA path (host) */
     if (t->qtype == GGUF_TYPE_Q4_0 && ctx->has_imma && !picolm_gpu_no_imma() && S >= 1 && O >= 8) {
         int n_blocks = I / 32;
@@ -2195,6 +2239,66 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
                          y_dev, ctx->q8_xq, ctx->q8_xd, t, S, I, O,
                          (int)t->row_bytes, ys)) return 0;
         if (!gpu_ok(gpuGetLastError(), "q8 matmul (dev)")) return 0;
+        return 1;
+    }
+
+    /* Q4_0 / IQ4_NL x Q8_0 tiled path (device) -- the non-tensor-core
+     * counterpart of the Q8_0 tiled kernel above.
+     *
+     * Without IMMA/FA3/h16 (HIP/CDNA, Pascal) Q4_0 and IQ4_NL had no fast
+     * kernel at all: prefill and decode both fell through to the per-element
+     * picolm_quant_matmul, 20-30x slower (2.9 ms vs ~0.1 ms for a 4096x6656
+     * Q4_0 call on the MI50; a Muse-Glimmer prefill was 57% Q4_0 and a
+     * Fimbulvetr IQ4_NL prefill 99%). Same Q8_0 activations as the Q8_0
+     * branch, same tiling as picolm_q8_q8_matmul_tiled, weight block of 18
+     * bytes (fp16 d + 16 nibbles) decoded on the fly.
+     *
+     * has_imma/has_hmma keep the tensor-core GPUs on their existing kernels;
+     * row_bytes+2048 <= 49152 is the shared-memory limit the Q8_0 tiled
+     * kernel uses (the weight row is staged in dynamic shared memory). */
+    if ((t->qtype == GGUF_TYPE_Q4_0 || t->qtype == GGUF_TYPE_IQ4_NL) &&
+        !ctx->has_imma && !ctx->has_hmma && !picolm_gpu_force_f32() &&
+        /* IQ4_NL S==1 already has its own GEMV (kquant_gemv_dev, lower down);
+         * Q4_0 has none, so this branch is its decode path too. */
+        (S > 1 || t->qtype == GGUF_TYPE_Q4_0) &&
+        O >= 1 && (I % 32) == 0 &&
+        t->row_bytes + 2048 <= 49152) {
+        int n_blocks = I / 32;
+        int S_padded = (S + 15) & ~15;
+        size_t xq_bytes = (size_t)S_padded * I;
+        size_t xd_bytes = (size_t)S_padded * n_blocks * sizeof(float);
+        if (!reserve_i8(&ctx->q8_xq, &ctx->q8_xq_cap, xq_bytes) ||
+            !reserve(&ctx->q8_xd, &ctx->q8_xd_cap, xd_bytes)) return 0;
+        dim3 q_grid((unsigned)n_blocks, (unsigned)S);
+        if (x_stride > 0) {
+            picolm_quantize_q8_0_strided<<<q_grid, 32, 32 * sizeof(float), ctx->stream>>>(
+                ctx->q8_xq, ctx->q8_xd, x_dev, I, S, x_stride);
+        } else {
+            picolm_quantize_q8_0<<<q_grid, 32, 32 * sizeof(float), ctx->stream>>>(
+                ctx->q8_xq, ctx->q8_xd, x_dev, I, S);
+        }
+        if (!gpu_ok(gpuGetLastError(), "q8 quantize (dev)")) return 0;
+        gpu_dispatch_print("matmul_q4_0_tiled_dev");
+        dim3 grid((unsigned)O, (unsigned)((S + Q8_TILE_S - 1) / Q8_TILE_S));
+        /* The DP4A-tile kernel (8 rows x 8 tokens per block) is 2-3x faster
+         * than the tiled one once there is a full token tile to fill; at
+         * S < 8 most of its tile is empty and the tiled kernel wins. Both
+         * give the same (bit-identical) result, see the kernel comments. */
+        if (S >= 8) {
+            dim3 gdp((unsigned)((O + 7) / 8), (unsigned)((S + 7) / 8));
+            if (t->qtype == GGUF_TYPE_IQ4_NL)
+                picolm_iq4nl_q8_matmul_dp4a<<<gdp, 256, 0, ctx->stream>>>(
+                    y_dev, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, ys);
+            else
+                picolm_q4_0_q8_matmul_dp4a<<<gdp, 256, 0, ctx->stream>>>(
+                    y_dev, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, ys);
+        } else if (t->qtype == GGUF_TYPE_IQ4_NL)
+            picolm_iq4nl_q8_matmul_tiled<<<grid, 256, (unsigned)t->row_bytes, ctx->stream>>>(
+                y_dev, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, ys);
+        else
+            picolm_q4_0_q8_matmul_tiled<<<grid, 256, (unsigned)t->row_bytes, ctx->stream>>>(
+                y_dev, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, ys);
+        if (!gpu_ok(gpuGetLastError(), "q4_0 tiled matmul (dev)")) return 0;
         return 1;
     }
 

@@ -217,8 +217,15 @@ int picolm_iq4nl_gemv_launch(gpuStream_t stream, float *y,
  * bit-exact. For S=1 (decode) reduces to one tile of size 1. */
 
 __global__ void picolm_q8_q8_matmul_tiled(float *y, const int8_t *xq, const float *xd, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
+/* Q4_0 / IQ4_NL x Q8_0 tiled GEMM (same shape as _tiled; the two share the
+ * 18-byte block, the nibble codebook differs). Used where IMMA cannot run. */
+__global__ void picolm_q4_0_q8_matmul_tiled(float *y, const int8_t *xq, const float *xd, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
+__global__ void picolm_iq4nl_q8_matmul_tiled(float *y, const int8_t *xq, const float *xd, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
 /* Q8_0 x Q8_0 GEMM without IMMA; bit-identical to _tiled. grid ((O+7)/8, (S+7)/8), 256 threads. */
 __global__ void picolm_q8_q8_matmul_dp4a(float *y, const int8_t *xq, const float *xd, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
+/* Q4_0 / IQ4_NL x Q8_0 DP4A-tile GEMM; bit-identical to the *_tiled versions. grid ((O+7)/8, (S+7)/8), 256 threads. */
+__global__ void picolm_q4_0_q8_matmul_dp4a(float *y, const int8_t *xq, const float *xd, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
+__global__ void picolm_iq4nl_q8_matmul_dp4a(float *y, const int8_t *xq, const float *xd, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
 /* Q8_0 x Q8_0 GEMM on Volta tensor cores (f32, ~3e-7). grid ((O+63)/64, (S+127)/128), 128 threads. */
 /* Sums split-K partials part[splits][S][O] into y (row stride ys). */
 __global__ void picolm_splitk_reduce(float *y, const float *part, int splits, int S, int O, int ys);
