@@ -9581,6 +9581,53 @@ picolm_gpu_attention_prefill_warpgrp_dot2_kernel(
 
 /* FA2_TILE_Q and FA2_TILE_K are defined in backend_gpu_kernels.cuh. */
 
+/* ---- IQ6_K (GGUF type 141) x f32 SSM vecdot, shared by the four ssm_vecdot
+ * kernels below (serial/warp, single-token/batch).
+ *
+ * The CPU vec_dot_row() path for IQ6_K is vec_dot(): dequantize each
+ * 256-value block with dequantize_row_iq6_k() and vec_dot_f32_f32() it with
+ * x. This is the same arithmetic done per block: value = d * scales[g] *
+ * (iq6nl_lut[q] - 128 + mn), dotted with the f32 activation. The SSM
+ * alpha/beta projections of Qwen3.6-27B-IQ6_K are IQ6_K (type 141): the GPU
+ * vecdot type lists did not include it, so decode hit
+ * "GPU SSM alpha vecdot failed" (picolm_gpu_ssm_vecdot_dev returned 0) and
+ * the prefill gate bailed to CPU. */
+__device__ static inline float ssm_dot_iq6_k_block(const uint8_t *blk, const float *xb) {
+    const float d = gpu_fp16_to_fp32((uint16_t)(blk[0] | ((uint16_t)blk[1] << 8)));
+    const uint16_t extra = (uint16_t)(blk[2] | ((uint16_t)blk[3] << 8));
+    const int8_t *sl = (const int8_t *)(blk + 4);
+    const uint8_t *qs = blk + 20;
+    const uint8_t *qh = blk + 148;
+    float acc = 0.0f;
+    int shift = 0;
+    for (int ib64 = 0; ib64 < 4; ib64++) {
+        const uint8_t *qsc = qs + ib64 * 32;
+        const uint8_t *qhc = qh + (ib64 >> 1) * 32;
+        const int m0 = (extra >> (4 * ib64 + 0)) & 1;
+        const int m1 = (extra >> (4 * ib64 + 1)) & 1;
+        const int m2 = (extra >> (4 * ib64 + 2)) & 1;
+        const int m3 = (extra >> (4 * ib64 + 3)) & 1;
+        const float dl0 = d * (float)sl[4 * ib64 + 0];
+        const float dl1 = d * (float)sl[4 * ib64 + 1];
+        const float dl2 = d * (float)sl[4 * ib64 + 2];
+        const float dl3 = d * (float)sl[4 * ib64 + 3];
+        const float *xb64 = xb + ib64 * 64;
+        for (int j = 0; j < 16; j++) {
+            const int q1 = ((qsc[j]      & 0xf) | (((qhc[j]      >> shift) & 0x03) << 4));
+            const int q2 = ((qsc[j + 16] & 0xf) | (((qhc[j + 16] >> shift) & 0x03) << 4));
+            const int q3 = ((qsc[j]      >>  4) | (((qhc[j]      >> shift) & 0x0c) << 2));
+            const int q4 = ((qsc[j + 16] >>  4) | (((qhc[j + 16] >> shift) & 0x0c) << 2));
+            acc = fmaf(dl0 * (float)((int)iq6nl_lut_dev[q1] - 128 + m0), xb64[j],      acc);
+            acc = fmaf(dl1 * (float)((int)iq6nl_lut_dev[q2] - 128 + m1), xb64[j + 16], acc);
+            acc = fmaf(dl2 * (float)((int)iq6nl_lut_dev[q3] - 128 + m2), xb64[j + 32], acc);
+            acc = fmaf(dl3 * (float)((int)iq6nl_lut_dev[q4] - 128 + m3), xb64[j + 48], acc);
+        }
+        shift += 4;
+        if (shift == 8) shift = 0;
+    }
+    return acc;
+}
+
 __global__ void
 picolm_ssm_vecdot_kernel(float *out,
                           const float *x,
@@ -9697,6 +9744,12 @@ picolm_ssm_vecdot_kernel(float *out,
                 sum += wd * sign * x[bi * 128 + j];
             }
         }
+        break;
+    }
+    case 141: { /* IQ6_K -- 256 values per block, 212 bytes, non-linear LUT */
+        int n_blocks = dim / 256;
+        for (int bi = 0; bi < n_blocks; bi++)
+            sum += ssm_dot_iq6_k_block((const uint8_t *)wrow + (size_t)bi * GPU_BLOCK_IQ6_K_SIZE, x + bi * 256);
         break;
     }
     case 14: { /* Q6_K -- 256 values per block, 210 bytes */
@@ -9859,6 +9912,12 @@ picolm_ssm_vecdot_batch_kernel(float *out,
         }
         break;
     }
+    case 141: { /* IQ6_K -- 256 values per block, 212 bytes, non-linear LUT */
+        int n_blocks = dim / 256;
+        for (int bi = 0; bi < n_blocks; bi++)
+            sum += ssm_dot_iq6_k_block((const uint8_t *)wrow + (size_t)bi * GPU_BLOCK_IQ6_K_SIZE, x + bi * 256);
+        break;
+    }
     case 14: { /* Q6_K -- 256 values per block, 210 bytes */
         int n_blocks = dim / 256;
         for (int bi = 0; bi < n_blocks; bi++) {
@@ -10006,6 +10065,14 @@ picolm_ssm_vecdot_batch_warp_kernel(float *out, const float *x, const void *weig
         sum = a0 + a1;
         break;
     }
+    case 141: {  /* IQ6_K, 256 values per block (212 bytes) */
+        const int nb = dim / 256;
+        float acc = 0.0f;
+        for (int bi = lane; bi < nb; bi += 32)
+            acc += ssm_dot_iq6_k_block((const uint8_t *)wrow + (size_t)bi * GPU_BLOCK_IQ6_K_SIZE, xt + bi * 256);
+        sum = acc;
+        break;
+    }
     default:
         return;
     }
@@ -10128,6 +10195,14 @@ picolm_ssm_vecdot_warp_body(int h, const float *x, const void *weights,
                 s = fmaf(((qs[j >> 3] >> (j & 7)) & 1) ? wd : -wd, xb[j], s);
             acc += s;
         }
+        sum = acc;
+        break;
+    }
+    case 141: { /* IQ6_K, 256 values per block (212 bytes) */
+        const int nb = dim / 256;
+        float acc = 0.0f;
+        for (int bi = lane; bi < nb; bi += 32)
+            acc += ssm_dot_iq6_k_block((const uint8_t *)wrow + (size_t)bi * GPU_BLOCK_IQ6_K_SIZE, x + bi * 256);
         sum = acc;
         break;
     }

@@ -2775,7 +2775,7 @@ vecdot_serial:
     /* Warp-per-(head,token). PICOLM_NO_VECDOT_BATCH_WARP=1 for A/B. */
     static int no_vbw = -1;
     if (no_vbw < 0) no_vbw = getenv("PICOLM_NO_VECDOT_BATCH_WARP") ? 1 : 0;
-    if (!no_vbw && (qt == 0 || qt == 2 || qt == 8 || qt == 30)) {
+    if (!no_vbw && (qt == 0 || qt == 2 || qt == 8 || qt == 30 || qt == 141)) {
         long long vtot = (long long)nvh * nt;
         unsigned vblk = (unsigned)((vtot + VECB_WARPS - 1) / VECB_WARPS);
         picolm_ssm_vecdot_batch_warp_kernel<<<vblk, 32 * VECB_WARPS, 0, ctx->stream>>>(
