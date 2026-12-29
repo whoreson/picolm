@@ -810,6 +810,7 @@ typedef enum {
     GGUF_TYPE_IQ2_K     = 137, /* Plain IQ2_K (non-interleaved, GGUF type 137) */
     GGUF_TYPE_IQ3_K     = 138, /* Plain IQ3_K (non-interleaved, GGUF type 138) */
     GGUF_TYPE_IQ4_K     = 139, /* Plain IQ4_K (non-interleaved, GGUF type 139) */
+    GGUF_TYPE_IQ5_K     = 140, /* Plain IQ5_K (non-interleaved, GGUF type 140) */
     GGUF_TYPE_IQ6_K     = 141, /* Plain IQ6_K (non-interleaved, GGUF type 141) */
     GGUF_TYPE_IQ2_K_R4  = 337, /* 4-row interleaved IQ2_K (repacked, AVX-512/AVX2 target) */
     GGUF_TYPE_IQ3_K_R4  = 338, /* 4-row interleaved IQ3_K (repacked, AVX-512/AVX2 target) */
@@ -1606,6 +1607,7 @@ typedef struct PICOLM_PACKED_ATTR {
     uint8_t  scales_l[8];    /* 4-bit magnitude scales (16 total) */
     uint8_t  qs[128];        /* 256 packed 4-bit values (2 per byte) */
 } block_iq4_k;              /* 144 bytes */
+#pragma pack(pop)
 
 /* IQ6_K block (GGUF type 141): single-row 6-bit non-linear quant.
  * Size: 212 bytes per block (QK_K=256 values). */
@@ -1619,9 +1621,34 @@ typedef struct PICOLM_PACKED_ATTR {
 } block_iq6_k;              /* 212 bytes */
 #pragma pack(pop)
 
+/* IQ5_K block (GGUF type 140): single-row 5-bit non-linear quant.
+ * Size: 176 bytes per block (QK_K=256 values).
+ * Layout: d (FP16), extra (16 bits: 1 LUT-select bit per 16-value group),
+ * scales_h[4] (2 bits per scale, 16 scales), scales_l[8] (4-bit magnitude
+ * scales), qs[128] (4-bit low values, 2 per byte), qh[32] (1-bit high
+ * values, 8 per byte). Per 64-value sub-block: 4 groups of 16, each with a
+ * 6-bit signed scale (scales_l nibble | scales_h 2 bits) - 32 and a LUT
+ * half selected by the group's extra bit. */
+#pragma pack(push, 1)
+typedef struct PICOLM_PACKED_ATTR {
+    uint16_t d;              /* FP16 global scale */
+    uint16_t extra;          /* LUT table selection (1 bit per 16-value group) */
+    uint8_t  scales_h[4];    /* 2 bits per scale (16 scales) */
+    uint8_t  scales_l[8];    /* 4-bit magnitude scales (16 total) */
+    uint8_t  qs[128];        /* 256 packed 4-bit low values (2 per byte) */
+    uint8_t  qh[32];         /* 256 packed 1-bit high values (8 per byte) */
+} block_iq5_k;               /* 176 bytes */
+#pragma pack(pop)
+
 /* IQ6_K non-linear LUT: 64 entries, uint8 offset by +128.
  * iq6nl_lut[q] - 128 gives the signed dequantized value for index q (0..63). */
 extern const uint8_t iq6nl_lut[64];
+
+/* IQ5_K non-linear values table (64 entries, int8).
+ * Derived from ik_llama.cpp ggml-common.h GGML_TABLE_BEGIN(int8_t, iq5nl_values, 64).
+ * Two 32-entry tables: indices 0..31 (normal) and 32..63 (shifted);
+ * the per-16-value-group extra bit selects the table. */
+extern const int8_t iq5nl_values[64];
 
 /* IQ4_K_R4 block: 4 rows of IQ4_K repacked together for SIMD efficiency.
  * GGUF type 339. Size = 4 * sizeof(block_iq4_k) = 576 bytes.
@@ -2114,6 +2141,14 @@ float vec_dot_iq4_k_q8_k(const void *vx, const void *wy, int n);
 void dequantize_row_iq4_k(const void *src, float *dst, int n);
 /* IQ6_K plain (GGUF type 141): 6-bit non-linear quant, 212-byte blocks. */
 void dequantize_row_iq6_k(const void *src, float *dst, int n);
+/* IQ5_K plain (GGUF type 140): 5-bit non-linear quant, 176-byte blocks. */
+void dequantize_row_iq5_k(const void *src, float *dst, int n);
+float vec_dot_iq5_k_q8_k(const void *vx, const void *wy, int n);
+void vec_dot_iq5_k_q8_k_avx2(const void *vx, const void *wy, int n, float *out);
+void vec_dot_iq5_k_q8_k_avx512(const void *vx, const void *wy, int n, float *out);
+void quantize_row_iq5_k(const float *x, void *y, int n);
+int sgemm_iq5_k_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy,
+                           float *out, size_t bs, int ith, int nth);
 /* Max activation rows decoded-weight reuse covers per kernel call. */
 #define IQ6K_BATCH_TILE 4
 /* One IQ6_K weight row x ncols Q8_K activation rows (row c at wy + c*y_stride bytes).

@@ -147,6 +147,11 @@ static void gemv_iq6_k(const void *w, const void *a, int n, float *out, int nrow
     *out = vec_dot_iq6_k_q8_k(w, a, n);
 }
 
+static void gemv_iq5_k(const void *w, const void *a, int n, float *out, int nrows) {
+    (void)nrows;
+    *out = vec_dot_iq5_k_q8_k(w, a, n);
+}
+
 static void gemv_iq4_xs(const void *w, const void *a, int n, float *out, int nrows) {
     (void)nrows;
     *out = vec_dot_iq4_xs_q8_k(w, a, n);
@@ -615,6 +620,18 @@ PICOLM_ALIGNED8 const type_info_t type_info_table[] = {
         .rows_per_block = 1,
         .fn_gemv = gemv_iq4_k,
         .fn_gemm = sgemm_iq4_k_q8_k_best,
+        .has_qgemm_d = 0,
+        .fn_dequant_single = NULL,
+        .needs_qx = 1,
+        .use_repacked = 0,
+        .has_dual_scalar_path = 0,
+    },
+    /* IQ5_K: plain, Q8_K activations */
+    [GGUF_TYPE_IQ5_K] = {
+        .act_fmt = ACT_FMT_Q8_K,
+        .rows_per_block = 1,
+        .fn_gemv = gemv_iq5_k,
+        .fn_gemm = sgemm_iq5_k_q8_k_best,
         .has_qgemm_d = 0,
         .fn_dequant_single = NULL,
         .needs_qx = 1,

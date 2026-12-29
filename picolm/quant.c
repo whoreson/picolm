@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
+#include <stdbool.h>
 
 /* ================================================================
  * IQ4_NL dequantization lookup table
@@ -52,6 +53,15 @@ const int8_t iq3nl_values[16] = {
 const int8_t iq4k_values[32] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
     -123, -100, -79, -61, -45, -31, -18,  -6, 5, 17, 29, 42, 57, 73, 93, 117,
+};
+
+/* IQ5_K non-linear values table (64 entries, int8).
+ * Derived from ik_llama.cpp ggml-common.h GGML_TABLE_BEGIN(int8_t, iq5nl_values, 64). */
+const int8_t iq5nl_values[64] = {
+    -126, -114, -103,  -92,  -83,  -74,  -65,  -57,  -50,  -43,  -36,  -30,  -24,  -18,  -12,   -6,
+     -1,    5,   11,   17,   23,   29,   36,   43,   51,   59,   68,   77,   87,   97,  109,  121,
+    -124, -112, -101,  -90,  -81,  -72,  -63,  -55,  -48,  -41,  -34,  -28,  -22,  -16,  -10,  -4,
+     1,    7,   13,   19,   25,   31,   38,   45,   53,   61,   70,   79,   89,   99,  111,  123,
 };
 
 /* IQ2_K_R4 constant: QK_K = 256 (standard K-quant block size) */
@@ -1099,6 +1109,7 @@ case GGUF_TYPE_Q4_0_R8:  dequantize_row_q4_0_r8(src, dst, n); break;
         case GGUF_TYPE_IQ3_K_R4: dequantize_row_iq3_k_r4(src, dst, n); break;
         case GGUF_TYPE_IQ4_K:    dequantize_row_iq4_k(src, dst, n); break;
         case GGUF_TYPE_IQ4_K_R4: dequantize_row_iq4_k_r4(src, dst, n); break;
+        case GGUF_TYPE_IQ5_K:    dequantize_row_iq5_k(src, dst, n); break;
         case GGUF_TYPE_IQ6_K:    dequantize_row_iq6_k(src, dst, n); break;
         case GGUF_TYPE_Q6_K_R4:  dequantize_row_q6_K_R4(src, dst, n); break;
         case GGUF_TYPE_Q4_K_R4:  dequantize_row_q4_k_r4(src, dst, n); break;
@@ -1162,6 +1173,7 @@ int gguf_type_block_size(gguf_type_t type) {
         case GGUF_TYPE_IQ3_K_R4: return 256;  /* QK_K values per row */
         case GGUF_TYPE_IQ4_K:    return 256;  /* QK_K values per row */
         case GGUF_TYPE_IQ4_K_R4: return 256;  /* QK_K values per row */
+        case GGUF_TYPE_IQ5_K:    return 256;  /* QK_K values per row */
         case GGUF_TYPE_IQ6_K:    return 256;  /* QK_K values per row */
         case GGUF_TYPE_Q5_0:  return 32;
         case GGUF_TYPE_Q5_1:  return 32;
@@ -1217,6 +1229,7 @@ int gguf_type_quant_size(gguf_type_t type) {
         case GGUF_TYPE_IQ3_K_R4: return (int)sizeof(block_iq3_k_r4);  /* 440: 4 rows interleaved */
         case GGUF_TYPE_IQ4_K:    return (int)sizeof(block_iq4_k);     /* 144: single row */
         case GGUF_TYPE_IQ4_K_R4: return (int)sizeof(block_iq4_k_r4);  /* 576: 4 rows interleaved */
+        case GGUF_TYPE_IQ5_K:    return (int)sizeof(block_iq5_k);     /* 176: single row */
         case GGUF_TYPE_IQ6_K:    return (int)sizeof(block_iq6_k);     /* 212: single row */
         case GGUF_TYPE_Q5_0:  return 22;
         case GGUF_TYPE_Q5_1:  return 24;
@@ -8498,6 +8511,17 @@ case GGUF_TYPE_Q4_0_R8: {
             }
             return r;
         }
+        case GGUF_TYPE_IQ5_K: {
+            /* IQ5_K plain: fallback dequantize per block on the stack, then f32 dot. */
+            float iq5_tmp[QK_K];
+            float r = 0.0f;
+            for (int off = 0; off + QK_K <= n; off += QK_K) {
+                dequantize_row_iq5_k((const char *)src + (size_t)(off / QK_K) * sizeof(block_iq5_k),
+                                    iq5_tmp, QK_K);
+                r += vec_dot_f32_f32(iq5_tmp, x + off, QK_K);
+            }
+            return r;
+        }
         case GGUF_TYPE_IQ4_K_R4: {
             /* IQ4_K_R4: 4-row interleaved. Fallback: dequantize row 0, then f32 dot. */
             float *iq4_tmp = (float *)malloc((size_t)n * sizeof(float));
@@ -10594,6 +10618,263 @@ void dequantize_row_iq6_k(const void *src, float *dst, int n) {
             shift += 4;
             if (shift == 8) { qh += 32; shift = 0; }
         }
+    }
+}
+
+/* ================================================================
+ * IQ5_K plain: single-row 5-bit non-linear quantization
+ * GGUF type 140. Ported from ik_llama.cpp iqk/iqk_quantize.cpp
+ * (dequantize_row_iq5_k / vec_dot_iq5_k_q8_k / quantize_row_iq5_k_impl,
+ * scalar branches only).
+ * ================================================================ */
+
+/* Scalar reference dequantize for IQ5_K plain (single row). */
+void dequantize_row_iq5_k(const void *src, float *dst, int n) {
+    const block_iq5_k *x = (const block_iq5_k *)src;
+    const int nb = n / QK_K;
+
+    for (int i = 0; i < nb; i++) {
+        const float d = fp16_to_fp32_lookup(x[i].d);
+        const uint8_t *qs = x[i].qs;
+        const uint8_t *qh = x[i].qh;
+        const uint8_t *sl = x[i].scales_l;
+        const uint8_t *sh = x[i].scales_h;
+        uint16_t extra = x[i].extra;
+
+        int shift = 0;
+        for (int ib64 = 0; ib64 < QK_K / 64; ++ib64) {
+            float dl1 = d * (((sl[2*ib64+0] & 0xf) | ((sh[ib64] << 4) & 0x30)) - 32);
+            float dl2 = d * (((sl[2*ib64+0] >>  4) | ((sh[ib64] << 2) & 0x30)) - 32);
+            float dl3 = d * (((sl[2*ib64+1] & 0xf) | ((sh[ib64] >> 0) & 0x30)) - 32);
+            float dl4 = d * (((sl[2*ib64+1] >>  4) | ((sh[ib64] >> 2) & 0x30)) - 32);
+            const int8_t *values1 = iq5nl_values + ((extra & 1) << 5);
+            const int8_t *values2 = iq5nl_values + ((extra & 2) << 4);
+            const int8_t *values3 = iq5nl_values + ((extra & 4) << 3);
+            const int8_t *values4 = iq5nl_values + ((extra & 8) << 2);
+            for (int j = 0; j < 16; ++j) {
+                dst[j+ 0] = dl1 * values1[(qs[j+ 0] & 0xf) | (((qh[j+ 0] >> shift) & 1) << 4)];
+                dst[j+16] = dl2 * values2[(qs[j+16] & 0xf) | (((qh[j+16] >> shift) & 1) << 4)];
+                dst[j+32] = dl3 * values3[(qs[j+ 0] >>  4) | (((qh[j+ 0] >> shift) & 2) << 3)];
+                dst[j+48] = dl4 * values4[(qs[j+16] >>  4) | (((qh[j+16] >> shift) & 2) << 3)];
+            }
+            dst += 64;
+            qs += 32;
+            extra >>= 4;
+            shift += 2;
+            if (shift == 8) { qh += 32; shift = 0; }
+        }
+    }
+}
+
+extern void vec_dot_iq5_k_q8_k_avx2(const void *vx, const void *wy, int n, float *out);
+extern void vec_dot_iq5_k_q8_k_avx512(const void *vx, const void *wy, int n, float *out);
+
+/* IQ5_K plain x Q8_K dispatcher. The SIMD kernels live in sgemm_iq5_k.c;
+ * until they are built the scalar path below is used everywhere. */
+float vec_dot_iq5_k_q8_k(const void *vx, const void *wy, int n) {
+#if defined(PICOLM_AVX512) && defined(__AVX512F__) && !defined(PICOLM_FORCE_SCALAR)
+    float result;
+    vec_dot_iq5_k_q8_k_avx512(vx, wy, n, &result);
+    return result;
+#elif defined(PICOLM_AVX2) && defined(__AVX2__) && !defined(PICOLM_FORCE_SCALAR)
+    float result;
+    vec_dot_iq5_k_q8_k_avx2(vx, wy, n, &result);
+    return result;
+#else
+    /* Scalar reference (ik_llama vec_dot_iq5_k_q8_k, scalar branch). */
+    const block_iq5_k *x = (const block_iq5_k *)vx;
+    const block_q8_K *y = (const block_q8_K *)wy;
+    const int nb = n / QK_K;
+
+    float sumf = 0.0f;
+    for (int ibl = 0; ibl < nb; ++ibl) {
+        const float d = fp16_to_fp32_lookup(x[ibl].d) * y[ibl].d;
+        const uint8_t *qs = x[ibl].qs;
+        const uint8_t *qh = x[ibl].qh;
+        const uint8_t *sl = x[ibl].scales_l;
+        const uint8_t *sh = x[ibl].scales_h;
+        const int8_t *q8 = y[ibl].qs;
+        uint16_t extra = x[ibl].extra;
+
+        int shift = 0;
+        int sumb = 0;
+        for (int ib64 = 0; ib64 < QK_K / 64; ++ib64) {
+            int dl1 = (((sl[2*ib64+0] & 0xf) | ((sh[ib64] << 4) & 0x30)) - 32);
+            int dl2 = (((sl[2*ib64+0] >>  4) | ((sh[ib64] << 2) & 0x30)) - 32);
+            int dl3 = (((sl[2*ib64+1] & 0xf) | ((sh[ib64] >> 0) & 0x30)) - 32);
+            int dl4 = (((sl[2*ib64+1] >>  4) | ((sh[ib64] >> 2) & 0x30)) - 32);
+            const int8_t *values1 = iq5nl_values + ((extra & 1) << 5);
+            const int8_t *values2 = iq5nl_values + ((extra & 2) << 4);
+            const int8_t *values3 = iq5nl_values + ((extra & 4) << 3);
+            const int8_t *values4 = iq5nl_values + ((extra & 8) << 2);
+            int sumi1 = 0, sumi2 = 0, sumi3 = 0, sumi4 = 0;
+            for (int j = 0; j < 16; ++j) {
+                sumi1 += q8[j+ 0] * values1[(qs[j+ 0] & 0xf) | (((qh[j+ 0] >> shift) & 1) << 4)];
+                sumi2 += q8[j+16] * values2[(qs[j+16] & 0xf) | (((qh[j+16] >> shift) & 1) << 4)];
+                sumi3 += q8[j+32] * values3[(qs[j+ 0] >>  4) | (((qh[j+ 0] >> shift) & 2) << 3)];
+                sumi4 += q8[j+48] * values4[(qs[j+16] >>  4) | (((qh[j+16] >> shift) & 2) << 3)];
+            }
+            sumb += dl1 * sumi1 + dl2 * sumi2 + dl3 * sumi3 + dl4 * sumi4;
+            q8 += 64;
+            qs += 32;
+            extra >>= 4;
+            shift += 2;
+            if (shift == 8) { qh += 32; shift = 0; }
+        }
+        sumf += d * (float)sumb;
+    }
+    return sumf;
+#endif
+}
+
+/* Nearest integer to x (ik_llama nearest_int). */
+static int iq5_nearest_int(float x) { return (int)floorf(x + 0.5f); }
+
+/* ik_llama best_index_iq5nl: index into a 32-entry LUT half (values[]).
+ * Ported with the iq5nl_index table from iqk_quantize.cpp. */
+static const int8_t iq5nl_index[248] = {
+     0,  0,  0,  0,  0,  0, 32,  1,  1,  1,  1,  1,  1,  1,  1,  1, 33, 33,  2,  2,  2,  2,  2,  2,  2,  2,  2, 34, 34,  3,  3,
+     3,  3,  3,  3,  3,  3, 35, 35,  4,  4,  4,  4,  4,  4,  4, 36, 36,  5,  5,  5,  5,  5,  5,  5, 37, 37,  6,  6,  6,  6,  6,  6,
+     6, 38,  7,  7,  7,  7,  7,  7, 39, 39,  8,  8,  8,  8,  8, 40, 40,  9,  9,  9,  9,  9, 41, 41, 10, 10, 10, 10, 10, 42, 11, 11,
+    11, 11, 11, 43, 12, 12, 12, 12, 12, 44, 13, 13, 13, 13, 13, 45, 14, 14, 14, 14, 14, 46, 15, 15, 15, 15, 47, 47, 16, 16, 16, 16,
+    48, 17, 17, 17, 17, 17, 49, 18, 18, 18, 18, 18, 50, 19, 19, 19, 19, 19, 51, 20, 20, 20, 20, 20, 52, 21, 21, 21, 21, 21, 53, 53,
+    22, 22, 22, 22, 22, 54, 54, 23, 23, 23, 23, 23, 23, 55, 24, 24, 24, 24, 24, 24, 24, 56, 25, 25, 25, 25, 25, 25, 25, 57, 57, 26,
+    26, 26, 26, 26, 26, 26, 58, 58, 27, 27, 27, 27, 27, 27, 27, 27, 59, 28, 28, 28, 28, 28, 28, 28, 28, 28, 60, 29, 29, 29, 29, 29,
+    29, 29, 29, 29, 29, 61, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 62, 31, 31, 31, 31, 31, 31
+};
+static int iq5_best_index(const int8_t *values, float x) {
+    int ix = (int)x - values[0];
+    if (ix < 0 || ix >= 247) return ix < 0 ? 0 : 31;
+    ix = iq5nl_index[ix];
+    return ix < 32 ? ix : (x - values[ix-32] < values[ix-31] - x ? ix-32 : ix-31);
+}
+
+/* Quantize f32 row(s) to IQ5_K (scalar port of ik_llama quantize_row_iq5_k_impl,
+ * scalar branch; no imatrix). n must be a multiple of QK_K. */
+void quantize_row_iq5_k(const float *x, void *vy, int n) {
+    const int ntry = 5;
+    block_iq5_k *y = (block_iq5_k *)vy;
+    float scales[QK_K / 16];
+    float weight[16];
+    const int8_t *shifted_values = iq5nl_values + 32;
+
+    for (int ibl = 0; ibl < n / QK_K; ++ibl) {
+        memset(&y[ibl], 0, sizeof(block_iq5_k));
+        const float *xbl = x + ibl * QK_K;
+        float sumx2 = 0;
+        for (int j = 0; j < QK_K; ++j) sumx2 += xbl[j] * xbl[j];
+        const float sigma2 = 2 * sumx2 / QK_K;
+        float max_scale = 0, max_abs_scale = 0;
+        uint16_t extra = 0;
+
+        for (int ib = 0; ib < QK_K / 16; ++ib) {
+            const float *xb = xbl + 16 * ib;
+            for (int j = 0; j < 16; ++j) weight[j] = 0.25f * sigma2 + xb[j] * xb[j];
+            float amax = 0, max = 0;
+            for (int j = 0; j < 16; ++j) {
+                float ax = fabsf(xb[j]);
+                if (ax > amax) { amax = ax; max = xb[j]; }
+            }
+            if (amax < 1e-16f) { scales[ib] = 0; continue; }
+            float d = ntry > 0 ? -max / iq5nl_values[0] : max / iq5nl_values[0];
+            float id = 1 / d;
+            float sumqx_p = 0, sumq2_p = 0, sumqx_m = 0, sumq2_m = 0;
+            for (int j = 0; j < 16; ++j) {
+                float w = weight[j], al = id * xb[j];
+                float q = iq5nl_values[iq5_best_index(iq5nl_values, al)];
+                sumqx_p += w * q * xb[j]; sumq2_p += w * q * q;
+                q = iq5nl_values[iq5_best_index(iq5nl_values, -al)];
+                sumqx_m += w * q * xb[j]; sumq2_m += w * q * q;
+            }
+            d = sumqx_p / sumq2_p;
+            float best = d * sumqx_p;
+            if (sumq2_m > 0 && sumqx_m * sumqx_m > best * sumq2_m) {
+                d = sumqx_m / sumq2_m; best = d * sumqx_m;
+            }
+            bool is_shifted = false;
+            for (int itry = -ntry; itry <= ntry; ++itry) {
+                id = (itry * 1.f + iq5nl_values[0]) / max;
+                sumqx_p = sumq2_p = sumqx_m = sumq2_m = 0;
+                for (int j = 0; j < 16; ++j) {
+                    float w = weight[j], al = id * xb[j];
+                    float q = iq5nl_values[iq5_best_index(iq5nl_values, al)];
+                    sumqx_p += w * q * xb[j]; sumq2_p += w * q * q;
+                    q = iq5nl_values[iq5_best_index(iq5nl_values, -al)];
+                    sumqx_m += w * q * xb[j]; sumq2_m += w * q * q;
+                }
+                if (sumq2_p > 0 && sumqx_p * sumqx_p > best * sumq2_p) {
+                    d = sumqx_p / sumq2_p; best = d * sumqx_p; is_shifted = false;
+                }
+                if (sumq2_m > 0 && sumqx_m * sumqx_m > best * sumq2_m) {
+                    d = sumqx_m / sumq2_m; best = d * sumqx_m; is_shifted = false;
+                }
+                id = (itry * 1.f + shifted_values[0]) / max;
+                sumqx_p = sumq2_p = sumqx_m = sumq2_m = 0;
+                for (int j = 0; j < 16; ++j) {
+                    float w = weight[j], al = id * xb[j];
+                    float q = shifted_values[iq5_best_index(shifted_values, al)];
+                    sumqx_p += w * q * xb[j]; sumq2_p += w * q * q;
+                    q = shifted_values[iq5_best_index(shifted_values, -al)];
+                    sumqx_m += w * q * xb[j]; sumq2_m += w * q * q;
+                }
+                if (sumq2_p > 0 && sumqx_p * sumqx_p > best * sumq2_p) {
+                    d = sumqx_p / sumq2_p; best = d * sumqx_p; is_shifted = true;
+                }
+                if (sumq2_m > 0 && sumqx_m * sumqx_m > best * sumq2_m) {
+                    d = sumqx_m / sumq2_m; best = d * sumqx_m; is_shifted = true;
+                }
+            }
+            if (d) {
+                const int8_t *bv = is_shifted ? shifted_values : iq5nl_values;
+                float sumqx = 0, sumq2 = 0;
+                id = 1 / d;
+                for (int j = 0; j < 16; ++j) {
+                    float w = weight[j], al = id * xb[j];
+                    float q = bv[iq5_best_index(bv, al)];
+                    sumqx += w * q * xb[j]; sumq2 += w * q * q;
+                }
+                if (sumq2 > 0) d = sumqx / sumq2;
+            }
+            scales[ib] = d;
+            if (is_shifted) extra |= (uint16_t)(1u << ib);
+            float abs_scale = fabsf(scales[ib]);
+            if (abs_scale > max_abs_scale) { max_abs_scale = abs_scale; max_scale = scales[ib]; }
+        }
+
+        if (!max_abs_scale) continue;
+        float d = -max_scale / 32;
+        y[ibl].d = fp32_to_fp16(d);
+        y[ibl].extra = extra;
+        float id = 1 / d;
+        float sumqx = 0, sumq2 = 0;
+        for (int ib = 0; ib < QK_K / 16; ++ib) {
+            int ls = iq5_nearest_int(id * scales[ib]);
+            ls = ls < -32 ? -32 : (ls > 31 ? 31 : ls);
+            int uls = ls + 32;
+            y[ibl].scales_l[ib / 2] |= (uint8_t)((uls & 0xf) << (4 * (ib % 2)));
+            y[ibl].scales_h[ib / 4] |= (uint8_t)(((uls >> 4) << (2 * (ib % 4))));
+            float dl = d * ls;
+            if (dl) {
+                const int8_t *bv = (extra & (1u << ib)) ? shifted_values : iq5nl_values;
+                const float *xb = xbl + 16 * ib;
+                for (int j = 0; j < 16; ++j) weight[j] = 0.25f * sigma2 + xb[j] * xb[j];
+                float idl = 1 / dl;
+                int ib32 = ib / 2;
+                int offset = 16 * (ib % 2);
+                uint8_t *qs = y[ibl].qs + 32 * (ib32 / 2) + offset;
+                uint8_t *qh = y[ibl].qh + 32 * (ib32 / 8) + offset;
+                for (int j = 0; j < 16; ++j) {
+                    int ibest = iq5_best_index(bv, idl * xb[j]);
+                    qs[j] |= (uint8_t)((ibest & 0xf) << (4 * (ib32 % 2)));
+                    qh[j] |= (uint8_t)(((ibest >> 4) << (ib32 % 8)));
+                    float w = weight[j];
+                    float q = bv[ibest] * ls;
+                    sumqx += w * q * xb[j];
+                    sumq2 += w * q * q;
+                }
+            }
+        }
+        if (sumq2 > 0) y[ibl].d = fp32_to_fp16(sumqx / sumq2);
     }
 }
 

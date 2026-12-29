@@ -32,6 +32,7 @@ picolm_quant_matmul(float *y, const float *x, const void *weights,
         case 14:             bytes_per_block = GPU_BLOCK_Q6_K_SIZE; break;  /* Q6_K: 210 */
         case 141:            bytes_per_block = GPU_BLOCK_IQ6_K_SIZE; break; /* IQ6_K: 212 */
         case 139:            bytes_per_block = 144; break;   /* IQ4_K: 144 bytes per 256 */
+        case 140:            bytes_per_block = 176; break;   /* IQ5_K: 176 bytes per 256 */
         case 18:             bytes_per_block = 98; break;    /* IQ3_XXS: 98 bytes per 256 */
         case 138:            bytes_per_block = 110; break;   /* IQ3_K: 110 bytes per 256 */
         case 21:             bytes_per_block = 110; break;   /* IQ3_S: 110 bytes per 256 */
@@ -220,6 +221,23 @@ picolm_quant_matmul(float *y, const float *x, const void *weights,
                 for (int j = 0; j < 256; j++) {
                     int i = bi * 256 + j;
                     sum += x[rs*s+i] * dequant_iq4_K(blk, j);
+                }
+            }
+        }
+        break;
+
+    case 140: /* GGUF_TYPE_IQ5_K -- 176 bytes per 256 values, non-linear 5-bit
+               * with per-group scales (dequant_iq5_K in
+               * backend_gpu_dequant.cuh). Per-element fallback so S==1 and
+               * f16-GEMM-declined shapes still produce correct output instead
+               * of hitting the output-zeroing default:. */
+        {
+            int n_blocks = I / 256;
+            for (int bi = gpuThreadIdx_x; bi < n_blocks; bi += gpuBlockDim_x) {
+                const void *blk = wrow + (size_t)bi * bytes_per_block;
+                for (int j = 0; j < 256; j++) {
+                    int i = bi * 256 + j;
+                    sum += x[rs*s+i] * dequant_iq5_K(blk, j);
                 }
             }
         }
@@ -2000,6 +2018,40 @@ __device__ static inline void iqg_iq4_k(const uint8_t *wb, int g, int8_t *w, flo
 }
 
 
+/* IQ5_K (140, 176 B): d@0, extra u16@2 (LUT-half select, 1 bit per 16-value
+ * group), scales_h[4]@4 (2 bits per scale), scales_l[8]@12 (4-bit magnitudes),
+ * qs[128]@20 (4-bit low values), qh[32]@148 (1-bit high values).
+ * Group g (0..15): ib64 = g>>2 (64-value sub-block), p = g&3 (position in
+ * it). dl = d * (6-bit scale - 32): the scale's low nibble comes from
+ * scales_l[2*ib64 + (p>>1)] (nibble p&1) and its 2-bit extension from
+ * scales_h[ib64] (field 2*(3-p)); the LUT half comes from extra bit g.
+ * Values follow dequant_iq5_K exactly. */
+__device__ static inline void iqg_iq5_k(const uint8_t *wb, int g, int8_t *w, float *dl, float *dc)
+{
+    const float d = gpu_fp16_to_fp32((uint16_t)(wb[0] | ((uint16_t)wb[1] << 8)));
+    const uint16_t extra = (uint16_t)(wb[2] | ((uint16_t)wb[3] << 8));
+    const int ib64 = g >> 2, p = g & 3;
+    const uint8_t slb = wb[12 + 2 * ib64 + (p >> 1)];
+    const uint8_t shb = wb[4 + ib64];
+    const int ext = (p == 0) ? ((shb << 4) & 0x30) : (p == 1) ? ((shb << 2) & 0x30)
+                : (p == 2) ? (shb & 0x30) : ((shb >> 2) & 0x30);
+    const int sc = ((p & 1) ? (slb >> 4) : (slb & 0xF)) | ext;
+    *dl = d * (float)(sc - 32);
+    *dc = 0.0f;
+    const int tbl = (int)((extra >> g) & 1u) * 32;
+    const int shift = 2 * (ib64 & 3);
+    const uint8_t *qs = wb + 20 + 32 * ib64;
+    const uint8_t *qh = wb + 148 + 32 * (ib64 >> 1);
+    for (int j = 0; j < 16; j++) {
+        int idx;
+        if (p == 0)      idx = (qs[j]      & 0x0F) | (((qh[j] >> shift) & 1) << 4);
+        else if (p == 1) idx = (qs[j + 16] & 0x0F) | (((qh[j + 16] >> shift) & 1) << 4);
+        else if (p == 2) idx = (qs[j] >> 4) | (((qh[j] >> shift) & 2) << 3);
+        else             idx = (qs[j + 16] >> 4) | (((qh[j + 16] >> shift) & 2) << 3);
+        w[j] = (int8_t)iq5nl_values_dev[tbl + idx];
+    }
+}
+
 /* IQ4_XS (23, 136 B): d@0, scales_h u16@2 (2 bits per sub-block),
  * scales_l[4]@4, qs[128]@8. ONE 6-bit scale per 32-value sub-block
  * (ib = g>>1): low nibble of scales_l[ib/2] for even ib, high for odd,
@@ -2273,7 +2325,8 @@ picolm_iq_gemv(float *y, const int8_t *xq, const float *xd, const int16_t *xbsum
         int8_t w[16];
         float dl, dc = 0.0f;
         const int8_t *q8 = xq + (size_t)sb * 256 + 16 * grp;
-        if (WTYPE == 139)      iqg_iq4_k(wb, grp, w, &dl, &dc);
+        if (WTYPE == 140)      iqg_iq5_k(wb, grp, w, &dl, &dc);
+        else if (WTYPE == 139) iqg_iq4_k(wb, grp, w, &dl, &dc);
         else if (WTYPE == 23)  iqg_iq4_xs(wb, grp, w, &dl, &dc);
         else if (WTYPE == 18)  iqg_iq3_xxs(wb, grp, w, &dl, &dc);
         else if (WTYPE == 138) iqg_iq3_k(wb, grp, w, &dl, &dc);
@@ -2331,6 +2384,7 @@ int picolm_iq_gemv_launch(int which, gpuStream_t stream, float *y,
 #define IQG_GO(WT) picolm_iq_gemv<WT><<<grid, 32 * GEMV_WARPS, 0, stream>>>( \
         y, xq, xd, NULL, weights, I, O, row_bytes, O)
     switch (which) {
+    case 140: IQG_GO(140); break;
     case 139: IQG_GO(139); break;
     case 23:  IQG_GO(23);  break;
     case 18:  IQG_GO(18);  break;
@@ -2359,6 +2413,7 @@ static int picolm_iq_k8_gemv_moe_launch(int which, gpuStream_t stream, float *y,
 #define IQGM_GO(WT) picolm_iq_gemv<WT, true><<<grid, 32 * GEMV_WARPS, 0, stream>>>( \
         y, xq, xd, NULL, NULL, I, O, row_bytes, O, wtab, x_shared)
     switch (which) {
+    case 140: IQGM_GO(140); break;
     case 139: IQGM_GO(139); break;
     case 23:  IQGM_GO(23);  break;
     case 18:  IQGM_GO(18);  break;
@@ -2415,7 +2470,7 @@ int picolm_moe_gemv_supported(int which) {
     if (which >= 2 && which <= 6) return 1;
     if (which == 141) return 1;
     switch (which) {
-    case 139: case 23: case 18: case 138: case 137:
+    case 140: case 139: case 23: case 18: case 138: case 137:
     case 21: case 17: case 22: case 16: case 19: return 1;
     default: return 0;
     }

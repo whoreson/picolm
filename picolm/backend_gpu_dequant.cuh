@@ -21,6 +21,16 @@ __device__ static const int8_t iq4k_values_dev[32] = {
    -123, -100,  -79,  -61,  -45,  -31,  -18,   -6,    5,   17,   29,   42,   57,   73,   93,  117,
 };
 
+/* iq5nl_values (quant.c): IQ5_K's two 32-entry tables, table 1 (offset 32)
+ * selected by the per-16-value-group `extra` bit. Verbatim from
+ * ik_llama.cpp ggml-common.h GGML_TABLE_BEGIN(int8_t, iq5nl_values, 64). */
+__device__ static const int8_t iq5nl_values_dev[64] = {
+   -126, -114, -103,  -92,  -83,  -74,  -65,  -57,  -50,  -43,  -36,  -30,  -24,  -18,  -12,   -6,
+    -1,    5,   11,   17,   23,   29,   36,   43,   51,   59,   68,   77,   87,   97,  109,  121,
+   -124, -112, -101,  -90,  -81,  -72,  -63,  -55,  -48,  -41,  -34,  -28,  -22,  -16,  -10,   -4,
+     1,    7,   13,   19,   25,   31,   38,   45,   53,   61,   70,   79,   89,   99,  111,  123,
+};
+
 /* kvalues_iq4nl (quant.c): IQ4_NL / IQ4_XS 16-entry non-linear table. */
 __device__ static const int8_t kvalues_iq4nl_dev[16] = {
    -127, -104,  -83,  -65,  -49,  -35,  -22,  -10,
@@ -2552,6 +2562,41 @@ __device__ static inline float dequant_iq6_K(const void *blk, int i) {
 
     const int mn = (extra >> (4 * ib64 + g)) & 1;
     return d * (float)sl[4 * ib64 + g] * (float)((int)iq6nl_lut_dev[q] - 128 + mn);
+}
+
+/* IQ5_K dequant: 256 values in 176 bytes. Ported from dequantize_row_iq5_k()
+ * in quant.c. Layout: d(2) extra(2) scales_h[4] scales_l[8] qs[128] qh[32].
+ * Four 64-value sub-blocks, each with four 16-value groups; each group has
+ * a 6-bit signed scale (scales_l nibble | scales_h 2-bit field) - 32 and a
+ * LUT half selected by the group's extra bit. */
+__device__ static inline float dequant_iq5_K(const void *blk, int i) {
+    const uint8_t *b = (const uint8_t *)blk;
+    const float d = gpu_fp16_to_fp32((uint16_t)(b[0] | ((uint16_t)b[1] << 8)));
+    const uint16_t extra = (uint16_t)(b[2] | ((uint16_t)b[3] << 8));
+    const uint8_t *sl = b + 12;   /* scales_l[8] */
+    const uint8_t *sh = b + 4;    /* scales_h[4] */
+    const uint8_t *qs = b + 20;
+    const uint8_t *qh = b + 148;
+
+    const int ib64 = i >> 6;
+    const int rem  = i & 63;
+    const int g    = rem >> 4;
+    const int j    = rem & 15;
+    const int shift = 2 * (ib64 & 3);
+    const uint8_t *qs_c = qs + ib64 * 32;
+    const uint8_t *qh_c = qh + (ib64 >> 1) * 32;
+    const int sc;
+    if (g == 0)      sc = ((sl[2*ib64] & 0xf) | ((sh[ib64] << 4) & 0x30)) - 32;
+    else if (g == 1) sc = ((sl[2*ib64] >> 4) | ((sh[ib64] << 2) & 0x30)) - 32;
+    else if (g == 2) sc = ((sl[2*ib64+1] & 0xf) | ((sh[ib64] >> 0) & 0x30)) - 32;
+    else             sc = ((sl[2*ib64+1] >> 4) | ((sh[ib64] >> 2) & 0x30)) - 32;
+    const int tbl = ((extra >> (4 * ib64 + g)) & 1) * 32;
+    int q;
+    if (g == 0)      q = (qs_c[j]      & 0x0F) | (((qh_c[j] >> shift) & 1) << 4);
+    else if (g == 1) q = (qs_c[j + 16] & 0x0F) | (((qh_c[j + 16] >> shift) & 1) << 4);
+    else if (g == 2) q = (qs_c[j]      >> 4)   | (((qh_c[j] >> shift) & 2) << 3);
+    else             q = (qs_c[j + 16] >> 4)   | (((qh_c[j + 16] >> shift) & 2) << 3);
+    return d * (float)sc * (float)iq5nl_values_dev[tbl + q];
 }
 
 /* IQ4_K dequant: 256 values in 144 bytes. Non-linear 4-bit: the nibble

@@ -119,6 +119,7 @@ static int kquant_which(gguf_type_t qt) {
      * activations for all of them; IQ4_NL (20) is NOT in this set --
      * its activation format is Q8_0, handled by iq4nl_gemv_dev. */
     case GGUF_TYPE_IQ4_K: return 139;
+    case GGUF_TYPE_IQ5_K: return 140;
     case GGUF_TYPE_IQ4_XS: return 23;
     case GGUF_TYPE_IQ3_XXS: return 18;
     case GGUF_TYPE_IQ3_K: return 138;
@@ -629,6 +630,7 @@ static int gguf_block_size(gguf_type_t qtype) {
     case 203: return 34;
     case 141: return GPU_BLOCK_IQ6_K_SIZE; /* IQ6_K: 212 bytes per 256 values */
     case 139: return 144;  /* IQ4_K: d(2)+extra(2)+scales_h(4)+scales_l(8)+qs(128) per 256 */
+    case 140: return 176;  /* IQ5_K: d(2)+extra(2)+scales_h(4)+scales_l(8)+qs(128)+qh(32) per 256 */
     case 18: return 98;    /* IQ3_XXS: d(2)+qs(96) per 256 -- 64 grid + 32 scale/sign */
     case 23: return 136;  /* IQ4_XS: d(2)+scales_h(2)+scales_l(4)+qs(128) per 256 */
     case 138: return 110; /* IQ3_K: d(2)+extra(2)+scales_h(2)+scales_l(8)+qs(64)+qh(32) per 256 */
@@ -732,7 +734,7 @@ int picolm_gpu_tensor_upload(void **tensor,
         row_bytes = (size_t)I * sizeof(uint16_t);
         vals_per_block = 1;
     } else if (qtype == 10 || qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 141 ||
-               qtype == 139 || qtype == 18 || qtype == 23 || qtype == 138 || qtype == 137 ||
+               qtype == 139 || qtype == 140 || qtype == 18 || qtype == 23 || qtype == 138 || qtype == 137 ||
                qtype == 21 || qtype == 17 || qtype == 22 || qtype == 16 || qtype == 19) {
         vals_per_block = 256;
         row_bytes = (size_t)((I + vals_per_block - 1) / vals_per_block) * bs;
@@ -826,6 +828,7 @@ int picolm_gpu_tensor_upload(void **tensor,
     if ((qtype == 10 || qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 141 || qtype == 139 || qtype == 18 || qtype == 23 || qtype == 138 || qtype == 137 || qtype == 21 || qtype == 17 || qtype == 16 || qtype == 19 || qtype == 22 || qtype == 20) && (I % 256) == 0 && O >= 8) {
         size_t blk_size = (qtype == 141) ? GPU_BLOCK_IQ6_K_SIZE :
                           (qtype == 139) ? 144 :
+                          (qtype == 140) ? 176 :
                           (qtype == 18) ? 98 :
                           (qtype == 23) ? 136 :
                           (qtype == 138) ? 110 :
@@ -860,6 +863,7 @@ int picolm_gpu_tensor_upload(void **tensor,
                                     (qtype == 12) ? "Q4_K" :
                                     (qtype == 13) ? "Q5_K" :
                                     (qtype == 139) ? "IQ4_K" :
+                                    (qtype == 140) ? "IQ5_K" :
                                     (qtype == 18) ? "IQ3_XXS" :
                                     (qtype == 23) ? "IQ4_XS" :
                                     (qtype == 138) ? "IQ3_K" :
