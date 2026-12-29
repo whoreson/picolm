@@ -1543,6 +1543,47 @@ static int matmul_host_impl(picolm_gpu_tensor_t *t, float *y, const float *x, in
         return 1;
     }
 
+    /* Q6_K prefill on GPUs without tensor cores: host-pointer variant of the
+     * Q6_K branch in matmul_dev_impl (Q8_K activations + tiled/DP4A-tile Q6_K). */
+    if (!ctx->has_imma && !ctx->has_hmma && t->qtype == GGUF_TYPE_Q6_K &&
+        S > 1 && O >= 8 && I % 256 == 0 && !picolm_gpu_force_f32() &&
+        (int)t->row_bytes + 2048 <= 49152) {
+        const int n_super = I / 256;
+        size_t qs_bytes    = (size_t)S * I;
+        size_t d_bytes     = (size_t)S * n_super * sizeof(float);
+        size_t bsums_bytes = (size_t)S * n_super * 16 * sizeof(int16_t);
+        if (!gpu_ok(gpuMemcpy(ctx->x, x, xb, gpuMemcpyHostToDevice), "input upload")) return 0;
+        gpuDeviceSynchronize();
+        if (!reserve_i8(&ctx->q8_xq, &ctx->q8_xq_cap, qs_bytes) ||
+            !reserve(&ctx->q8_xd, &ctx->q8_xd_cap, d_bytes)) return 0;
+        if (ctx->q8_k_bsums_cap < bsums_bytes) {
+            if (ctx->q8_k_bsums) gpuFree(ctx->q8_k_bsums);
+            if (!gpu_ok(gpuMalloc(&ctx->q8_k_bsums, bsums_bytes), "q8_k bsums alloc")) {
+                ctx->q8_k_bsums = NULL; ctx->q8_k_bsums_cap = 0; return 0;
+            }
+            ctx->q8_k_bsums_cap = bsums_bytes;
+        }
+        picolm_quantize_q8_K<<<dim3((unsigned)n_super, (unsigned)S), 256, 0, ctx->stream>>>(
+            ctx->q8_xd, ctx->q8_xq, ctx->q8_k_bsums, ctx->x, I, S, 0);
+        if (!gpu_ok(gpuGetLastError(), "q8_K quantize (q6_k tiled host)") ||
+            !gpu_ok(gpuDeviceSynchronize(), "q8_K quantize sync")) return 0;
+        if (S >= 4) {
+            gpu_dispatch_print("matmul_q6_dp4a_host");
+            dim3 grid_dp((unsigned)((O + 7) / 8), (unsigned)((S + 7) / 8));
+            picolm_q6_k_q8_K_matmul_dp4a<<<grid_dp, 256, 0, ctx->stream>>>(
+                ctx->y, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, O);
+        } else {
+            gpu_dispatch_print("matmul_q6_tiled_host");
+            dim3 grid((unsigned)O, (unsigned)((S + Q8_TILE_S - 1) / Q8_TILE_S));
+            picolm_q6_k_q8_K_matmul_tiled<<<grid, 256, (unsigned)t->row_bytes, ctx->stream>>>(
+                ctx->y, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, O);
+        }
+        if (!gpu_ok(gpuGetLastError(), "q6_k matmul (host)") ||
+            !gpu_ok(gpuDeviceSynchronize(), "q6_k matmul sync")) return 0;
+        if (!gpu_ok(gpuMemcpy(y, ctx->y, yb, gpuMemcpyDeviceToHost), "output download")) return 0;
+        return 1;
+    }
+
     /* Q6_K x Q8_0 IMMA path: quantize activations to Q8_0, native Q6_K weights. */
     if (t->qtype == GGUF_TYPE_Q6_K && ctx->has_imma && !picolm_gpu_no_imma() && S >= 1 && O >= 8 && I % 256 == 0) {
         int n_blocks = I / 32;
@@ -1929,6 +1970,43 @@ iq6_k_q8_K_tiled_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev
     picolm_iq6_k_q8_K_matmul_tiled<<<grid, 256, (unsigned)t->row_bytes, ctx->stream>>>(
         y_dev, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, ys);
     return gpu_ok(gpuGetLastError(), "iq6_k tiled matmul (dev)");
+}
+
+/* Q6_K prefill without tensor cores (HIP/CDNA, Pascal): the same Q8_K +
+ * tiled/DP4A-tile shape as iq6_k_q8_K_tiled_dev, with the Q6_K sub-block
+ * decode. Without it every S>1 Q6_K matmul falls through to the per-element
+ * picolm_quant_matmul (29 ms/call on the MI50). */
+static int
+q6_k_q8_K_tiled_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
+                    const float *x_dev, int S, int I, int O, int ys, int x_stride) {
+    const int n_super = I / 256;
+    size_t qs_bytes    = (size_t)S * I;
+    size_t d_bytes     = (size_t)S * n_super * sizeof(float);
+    size_t bsums_bytes = (size_t)S * n_super * 16 * sizeof(int16_t);
+    if (!reserve_i8(&ctx->q8_xq, &ctx->q8_xq_cap, qs_bytes) ||
+        !reserve(&ctx->q8_xd, &ctx->q8_xd_cap, d_bytes)) return 0;
+    if (ctx->q8_k_bsums_cap < bsums_bytes) {
+        if (ctx->q8_k_bsums) gpuFree(ctx->q8_k_bsums);
+        if (!gpu_ok(gpuMalloc(&ctx->q8_k_bsums, bsums_bytes), "q8_k bsums alloc")) {
+            ctx->q8_k_bsums = NULL; ctx->q8_k_bsums_cap = 0; return 0;
+        }
+        ctx->q8_k_bsums_cap = bsums_bytes;
+    }
+    picolm_quantize_q8_K<<<dim3((unsigned)n_super, (unsigned)S), 256, 0, ctx->stream>>>(
+        ctx->q8_xd, ctx->q8_xq, ctx->q8_k_bsums, x_dev, I, S, x_stride);
+    if (!gpu_ok(gpuGetLastError(), "q8_K quantize (q6_k tiled)")) return 0;
+    if (S >= 4) {
+        gpu_dispatch_print("matmul_q6_dp4a_dev");
+        dim3 grid_dp((unsigned)((O + 7) / 8), (unsigned)((S + 7) / 8));
+        picolm_q6_k_q8_K_matmul_dp4a<<<grid_dp, 256, 0, ctx->stream>>>(
+            y_dev, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, ys);
+        return gpu_ok(gpuGetLastError(), "q6_k dp4a matmul (dev)");
+    }
+    gpu_dispatch_print("matmul_q6_tiled_dev");
+    dim3 grid((unsigned)O, (unsigned)((S + Q8_TILE_S - 1) / Q8_TILE_S));
+    picolm_q6_k_q8_K_matmul_tiled<<<grid, 256, (unsigned)t->row_bytes, ctx->stream>>>(
+        y_dev, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, ys);
+    return gpu_ok(gpuGetLastError(), "q6_k tiled matmul (dev)");
 }
 
 static int
@@ -2548,6 +2626,14 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
     if (S > 1 && ctx->has_hmma && picolm_gpu_q8_hmma() && O >= 8 && I % 256 == 0 &&
         (t->qtype == GGUF_TYPE_Q4_K || t->qtype == GGUF_TYPE_Q5_K || t->qtype == GGUF_TYPE_Q6_K) &&
         kquant_hmma_dev(ctx, t, y_dev, x_dev, S, I, O, ys, x_stride))
+        return 1;
+
+    /* Q6_K prefill without tensor cores (HIP/CDNA, Pascal): tiled Q8_K GEMM
+     * against the native Q6_K blocks. !has_imma: on Turing+ the Q6_K IMMA
+     * branch below (and the f16 GEMM) keep ownership. */
+    if (S > 1 && t->qtype == GGUF_TYPE_Q6_K && !ctx->has_imma && !picolm_gpu_force_f32() &&
+        (int)t->row_bytes + 2048 <= 49152 &&
+        q6_k_q8_K_tiled_dev(ctx, t, y_dev, x_dev, S, I, O, ys, x_stride))
         return 1;
 
     if (t->qtype == GGUF_TYPE_Q2_K && ctx->has_imma && !picolm_gpu_no_imma() && S >= 1 && O >= 8 && I % 256 == 0) {
