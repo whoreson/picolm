@@ -2697,6 +2697,113 @@ picolm_iq4nl_q8_matmul_tiled(float *y, const int8_t *xq, const float *xd,
     q4_0_q8_tiled_body<1>(y, xq, xd, weights, S, I, O, row_bytes, y_stride);
 }
 
+/* ---- IQ6_K x Q8_K tiled GEMM (no tensor cores) ----
+ *
+ * The IQ6_K prefill counterpart of the Q4_0/IQ4_NL tiled kernel. On GPUs
+ * without IMMA/FA3/h16 every IQ6_K S>1 call used picolm_quant_matmul's
+ * per-element dequant: 25 ms per 6656x19968 call on the MI50 (Muse-Glimmer
+ * IQ6_K: 9.2 s for a 2-token prompt, 93% of it IQ6_K matmul).
+ *
+ * Weight block (212 bytes, 256 values) is iq6_k's: d(2) extra(2)
+ * scales[16] qs[128] qh[64]. Four 64-value sub-blocks, four 16-value groups
+ * per sub-block; each group has its own signed scale and LUT-select bit and
+ * its values are iq6nl_lut[q] - 128 + mn (int8, |v| <= 128).
+ *
+ * Activations are Q8_K (picolm_quantize_q8_K): per 256-value super-block a
+ * float d plus int8 qs[256]. The dot is the CPU vec_dot_iq6_k_q8_k shape:
+ * for each 16-value group an exact int8 dot s[g] via gpu_dot4_i8_packed,
+ * then sum += s[g] * (d_w * scales[g]) * d_x, group by group.
+ *
+ * Shape: one block per (output row, Q8_TILE_S-token tile), the weight row in
+ * dynamic shared memory, one thread per 16-value group (256 threads cover 16
+ * super-blocks at a time, striding over n_units = n_super*16), double
+ * accumulation, then the 256-slot tree add like picolm_q8_q8_matmul_tiled. */
+__global__ void
+picolm_iq6_k_q8_K_matmul_tiled(float *y, const int8_t *xq, const float *xd,
+                               const void *weights, int S, int I, int O,
+                               int row_bytes, int y_stride) {
+    int o = gpuBlockIdx_x;
+    int tile = gpuBlockIdx_y;
+    if (o >= O) return;
+    int s0 = tile * Q8_TILE_S;
+    if (s0 >= S) return;
+    int s_count = min(Q8_TILE_S, S - s0);
+    int ys = y_stride > 0 ? y_stride : O;
+
+    int n_super = I / 256;
+    int n_units = n_super * 16;
+    const uint8_t *wrow = (const uint8_t *)weights + (size_t)o * row_bytes;
+
+    extern __shared__ uint8_t wrow_sh[];
+    __shared__ double partial[256];
+    __shared__ uint8_t lut_sh[64];
+    if (gpuThreadIdx_x < 64) lut_sh[gpuThreadIdx_x] = iq6nl_lut_dev[gpuThreadIdx_x];
+    for (int b = gpuThreadIdx_x; b < row_bytes; b += gpuBlockDim_x)
+        wrow_sh[b] = wrow[b];
+    gpuSyncthreads();
+
+    for (int ls = 0; ls < s_count; ls++) {
+        int s = s0 + ls;
+        const int8_t *xrow = xq + (size_t)s * I;
+        const float *xdrow = xd + (size_t)s * n_super;
+
+        double sum = 0.0;
+        for (int u = gpuThreadIdx_x; u < n_units; u += gpuBlockDim_x) {
+            const int sb = u >> 4;          /* super-block */
+            const int gid = u & 15;         /* 16-value group within it */
+            const int ib64 = gid >> 2;      /* 64-value sub-block */
+            const int g = gid & 3;          /* group within the sub-block */
+            const uint8_t *b = wrow_sh + (size_t)sb * GPU_BLOCK_IQ6_K_SIZE;
+
+            const float d = gpu_fp16_to_fp32((uint16_t)(b[0] | ((uint16_t)b[1] << 8)));
+            const uint16_t extra = (uint16_t)(b[2] | ((uint16_t)b[3] << 8));
+            const int mn = (extra >> (4 * ib64 + g)) & 1;
+            const int scale = (int)(int8_t)b[4 + 4 * ib64 + g];
+
+            /* Pointer/nibble walk identical to picolm_iq6_K_gemv_row and to
+             * the CPU vec_dot_iq6_k_q8_k. */
+            const int qs_off = (g & 1) ? 16 : 0;
+            const int nib_sh = (g & 2) ? 4 : 0;
+            const int hi_msk = (g & 2) ? 0x0C : 0x03;
+            const int hi_sh  = (g & 2) ? 2 : 4;
+            const int shift  = (ib64 & 1) * 4;
+            const uint8_t *qs_g = b + 20 + ib64 * 32 + qs_off;
+            const uint8_t *qh_g = b + 148 + (ib64 >> 1) * 32 + qs_off;
+            const int8_t *q8 = xrow + (size_t)u * 16;
+
+            int32_t acc = 0;
+#pragma unroll
+            for (int l = 0; l < 16; l += 4) {
+                int8_t w4[4];
+#pragma unroll
+                for (int t = 0; t < 4; t++) {
+                    const int j = l + t;
+                    const int q = ((qs_g[j] >> nib_sh) & 0x0F)
+                                | (((qh_g[j] >> shift) & hi_msk) << hi_sh);
+                    w4[t] = (int8_t)((int)lut_sh[q] - 128 + mn);
+                }
+                int wA;
+                memcpy(&wA, w4, 4);
+                acc = gpu_dot4_i8_packed(wA, gemv_get_int_b2(q8, l >> 2), acc);
+            }
+
+            sum += (double)((float)acc * d * (float)scale * xdrow[sb]);
+        }
+
+        /* Shared-memory tree reduce with double precision */
+        partial[gpuThreadIdx_x] = sum;
+        gpuSyncthreads();
+        for (int n = gpuBlockDim_x >> 1; n; n >>= 1) {
+            if (gpuThreadIdx_x < n)
+                partial[gpuThreadIdx_x] += partial[gpuThreadIdx_x + n];
+            gpuSyncthreads();
+        }
+        if (!gpuThreadIdx_x)
+            y[(size_t)s * ys + o] = (float)partial[0];
+        gpuSyncthreads();
+    }
+}
+
 /* ---- Q8_0 x Q8_0 GEMM for GPUs without IMMA (Pascal/Volta/Turing) ----
  *
  * Same output as picolm_q8_q8_matmul_tiled, bit for bit, about 6x faster

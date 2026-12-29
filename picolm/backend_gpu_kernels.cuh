@@ -221,6 +221,8 @@ __global__ void picolm_q8_q8_matmul_tiled(float *y, const int8_t *xq, const floa
  * 18-byte block, the nibble codebook differs). Used where IMMA cannot run. */
 __global__ void picolm_q4_0_q8_matmul_tiled(float *y, const int8_t *xq, const float *xd, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
 __global__ void picolm_iq4nl_q8_matmul_tiled(float *y, const int8_t *xq, const float *xd, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
+/* IQ6_K x Q8_K tiled GEMM (no tensor cores). Q8_K activations (picolm_quantize_q8_K). */
+__global__ void picolm_iq6_k_q8_K_matmul_tiled(float *y, const int8_t *xq, const float *xd, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
 /* Q8_0 x Q8_0 GEMM without IMMA; bit-identical to _tiled. grid ((O+7)/8, (S+7)/8), 256 threads. */
 __global__ void picolm_q8_q8_matmul_dp4a(float *y, const int8_t *xq, const float *xd, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
 /* Q4_0 / IQ4_NL x Q8_0 DP4A-tile GEMM; bit-identical to the *_tiled versions. grid ((O+7)/8, (S+7)/8), 256 threads. */
