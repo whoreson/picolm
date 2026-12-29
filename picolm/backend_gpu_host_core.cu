@@ -1526,12 +1526,19 @@ static int matmul_host_impl(picolm_gpu_tensor_t *t, float *y, const float *x, in
             ctx->q8_xd, ctx->q8_xq, ctx->q8_k_bsums, ctx->x, I, S, 0);
         if (!gpu_ok(gpuGetLastError(), "q8_K quantize (iq6_k tiled host)") ||
             !gpu_ok(gpuDeviceSynchronize(), "q8_K quantize sync")) return 0;
-        gpu_dispatch_print("matmul_iq6_tiled_host");
-        dim3 grid((unsigned)O, (unsigned)((S + Q8_TILE_S - 1) / Q8_TILE_S));
-        picolm_iq6_k_q8_K_matmul_tiled<<<grid, 256, (unsigned)t->row_bytes, ctx->stream>>>(
-            ctx->y, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, O);
-        if (!gpu_ok(gpuGetLastError(), "iq6_k tiled matmul (host)") ||
-            !gpu_ok(gpuDeviceSynchronize(), "iq6_k tiled matmul sync")) return 0;
+        if (S >= 4) {
+            gpu_dispatch_print("matmul_iq6_dp4a_host");
+            dim3 grid_dp((unsigned)((O + 7) / 8), (unsigned)((S + 7) / 8));
+            picolm_iq6_k_q8_K_matmul_dp4a<<<grid_dp, 256, 0, ctx->stream>>>(
+                ctx->y, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, O);
+        } else {
+            gpu_dispatch_print("matmul_iq6_tiled_host");
+            dim3 grid((unsigned)O, (unsigned)((S + Q8_TILE_S - 1) / Q8_TILE_S));
+            picolm_iq6_k_q8_K_matmul_tiled<<<grid, 256, (unsigned)t->row_bytes, ctx->stream>>>(
+                ctx->y, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, O);
+        }
+        if (!gpu_ok(gpuGetLastError(), "iq6_k matmul (host)") ||
+            !gpu_ok(gpuDeviceSynchronize(), "iq6_k matmul sync")) return 0;
         if (!gpu_ok(gpuMemcpy(y, ctx->y, yb, gpuMemcpyDeviceToHost), "output download")) return 0;
         return 1;
     }
@@ -1907,6 +1914,16 @@ iq6_k_q8_K_tiled_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev
     picolm_quantize_q8_K<<<dim3((unsigned)n_super, (unsigned)S), 256, 0, ctx->stream>>>(
         ctx->q8_xd, ctx->q8_xq, ctx->q8_k_bsums, x_dev, I, S, x_stride);
     if (!gpu_ok(gpuGetLastError(), "q8_K quantize (iq6_k tiled)")) return 0;
+    /* The DP4A-tile kernel (8 rows x 8 tokens, a lane per 16-value group) is
+     * 2.4-3x faster than the tiled one once there is a token tile to fill;
+     * at S<4 the tiled kernel wins. Bit-identical output. */
+    if (S >= 4) {
+        gpu_dispatch_print("matmul_iq6_dp4a_dev");
+        dim3 grid_dp((unsigned)((O + 7) / 8), (unsigned)((S + 7) / 8));
+        picolm_iq6_k_q8_K_matmul_dp4a<<<grid_dp, 256, 0, ctx->stream>>>(
+            y_dev, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, ys);
+        return gpu_ok(gpuGetLastError(), "iq6_k dp4a matmul (dev)");
+    }
     gpu_dispatch_print("matmul_iq6_tiled_dev");
     dim3 grid((unsigned)O, (unsigned)((S + Q8_TILE_S - 1) / Q8_TILE_S));
     picolm_iq6_k_q8_K_matmul_tiled<<<grid, 256, (unsigned)t->row_bytes, ctx->stream>>>(

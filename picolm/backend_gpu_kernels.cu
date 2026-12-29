@@ -3124,6 +3124,163 @@ picolm_iq4nl_q8_matmul_dp4a(float *y, const int8_t *xq, const float *xd,
     q4_0_q8_dp4a_body<1>(y, xq, xd, weights, S, I, O, row_bytes, y_stride);
 }
 
+/* ---- IQ6_K x Q8_K DP4A-tile GEMM (no tensor cores) ----
+ *
+ * The DP4A-tile counterpart of picolm_iq6_k_q8_K_matmul_tiled, modelled on
+ * picolm_q8_q8_matmul_dp4a: a warp owns Q6G_WO rows x Q6G_WS tokens, the
+ * block 8 x 8 outputs, and a lane owns one "unit" per chunk -- here a 16
+ * value IQ6_K group (the tile kernel's per-thread unit) -- so the slots,
+ * the tree order and the result are identical to the tiled kernel.
+ *
+ * Staging decodes each 16-value group once into its 4 packed int32 words of
+ * int8 (iq6nl_lut[q] - 128 + mn), plus the two per-group factors d and
+ * scales[g], and the Q8_K activations as raw int8 words with their
+ * super-block d. Per (row, token, unit):
+ *   acc = int8 dot of the 16 weights with the 16 int8 activations (SDOT)
+ *   leaf += (double)((float)acc * d * scale * xd)   [same float order as tiled]
+ * A group is 16 values: 4 SDOTs, so the inner loop is 4x shorter than the
+ * Q8_0 DP4A tile's and each weight group is reused by the tile's 8 tokens. */
+#define Q6G_TO Q8G_TO
+#define Q6G_TS Q8G_TS
+#define Q6G_WO Q8G_WO
+#define Q6G_WS Q8G_WS
+#define Q6G_THREADS Q8G_THREADS
+#define Q6G_PAD Q8G_PAD
+#define Q6G_WORDS 4   /* ints per 16-value group */
+
+__device__ static inline void
+iq6_k_decode_group(const uint8_t *b, int ib64, int g, int mn, int8_t out[16]) {
+    const int qs_off = (g & 1) ? 16 : 0;
+    const int nib_sh = (g & 2) ? 4 : 0;
+    const int hi_msk = (g & 2) ? 0x0C : 0x03;
+    const int hi_sh  = (g & 2) ? 2 : 4;
+    const int shift  = (ib64 & 1) * 4;
+    const uint8_t *qs_g = b + 20 + ib64 * 32 + qs_off;
+    const uint8_t *qh_g = b + 148 + (ib64 >> 1) * 32 + qs_off;
+#pragma unroll
+    for (int j = 0; j < 16; j++) {
+        const int q = ((qs_g[j] >> nib_sh) & 0x0F)
+                    | (((qh_g[j] >> shift) & hi_msk) << hi_sh);
+        out[j] = (int8_t)((int)iq6nl_lut_dev[q] - 128 + mn);
+    }
+}
+
+__global__ void __launch_bounds__(Q6G_THREADS)
+picolm_iq6_k_q8_K_matmul_dp4a(float *y, const int8_t *xq, const float *xd,
+                               const void *weights, int S, int I, int O,
+                               int row_bytes, int y_stride) {
+    __shared__ __align__(16) int wq_sh[Q6G_TO][32 * Q6G_WORDS];
+    __shared__ float wd_sh[Q6G_TO][32];
+    __shared__ float ws_sh[Q6G_TO][32];
+    __shared__ __align__(16) int xq_sh[Q6G_TS][32 * Q6G_WORDS];
+    __shared__ float xd_sh[Q6G_TS][32];
+
+    int tid = gpuThreadIdx_x, lane = tid & 31, warp = tid >> 5;
+    int o0 = gpuBlockIdx_x * Q6G_TO, s0 = gpuBlockIdx_y * Q6G_TS;
+    int wo = (warp % (Q6G_TO / Q6G_WO)) * Q6G_WO;
+    int ws = (warp / (Q6G_TO / Q6G_WO)) * Q6G_WS;
+    int ys = y_stride > 0 ? y_stride : O;
+    int n_super = I / 256;
+    int n_units = n_super * 16;
+    int n_chunks = (n_units + 31) / 32;
+
+    double a[Q6G_WO][Q6G_WS], b[Q6G_WO][Q6G_WS], c[Q6G_WO][Q6G_WS];
+
+    for (int j = 0; j < 8; j++) {
+        int k = ((j & 1) << 2) | (j & 2) | ((j & 4) >> 2);  /* bit-reverse j */
+        double leaf[Q6G_WO][Q6G_WS];
+        for (int i = 0; i < Q6G_WO; i++)
+            for (int l = 0; l < Q6G_WS; l++) leaf[i][l] = 0.0;
+
+        /* Slot k*32 + lane holds units (k + 8m)*32 + lane, m = 0, 1, ... */
+        for (int ch = k; ch < n_chunks; ch += 8) {
+            int bi0 = ch * 32;
+            for (int it = tid; it < (Q6G_TO + Q6G_TS) * 32; it += Q6G_THREADS) {
+                int r = it >> 5, bj = it & 31, u = bi0 + bj;
+                if (r < Q6G_TO) {
+                    int o = o0 + r, *wp = &wq_sh[r][bj * Q6G_WORDS];
+                    if (o < O && u < n_units) {
+                        const int sb = u >> 4, gid = u & 15, ib64 = gid >> 2, g = gid & 3;
+                        const uint8_t *blk = (const uint8_t *)weights
+                            + (size_t)o * row_bytes + (size_t)sb * GPU_BLOCK_IQ6_K_SIZE;
+                        wd_sh[r][bj] = gpu_fp16_to_fp32((uint16_t)(blk[0] | ((uint16_t)blk[1] << 8)));
+                        ws_sh[r][bj] = (float)(int)(int8_t)blk[4 + 4 * ib64 + g];
+                        int mn = ((blk[2] | ((uint16_t)blk[3] << 8)) >> (4 * ib64 + g)) & 1;
+                        int8_t w16[16];
+                        iq6_k_decode_group(blk, ib64, g, mn, w16);
+                        memcpy(wp, w16, 16);
+                    } else {
+                        wd_sh[r][bj] = 0.0f; ws_sh[r][bj] = 0.0f;
+                        for (int i = 0; i < Q6G_WORDS; i++) wp[i] = 0;
+                    }
+                } else {
+                    int ls = r - Q6G_TO, s = s0 + ls, *xp = &xq_sh[ls][bj * Q6G_WORDS];
+                    if (s < S && u < n_units) {
+                        const int4 q = *(const int4 *)(xq + (size_t)s * I + (size_t)u * 16);
+                        xd_sh[ls][bj] = xd[(size_t)s * n_super + (u >> 4)];
+                        *(int4 *)xp = q;
+                    } else {
+                        xd_sh[ls][bj] = 0.0f;
+                        for (int i = 0; i < Q6G_WORDS; i++) xp[i] = 0;
+                    }
+                }
+            }
+            gpuSyncthreads();
+
+            if (bi0 + lane < n_units) {
+                int4 w[Q6G_WO];
+                float wdv[Q6G_WO], wsv[Q6G_WO];
+                for (int i = 0; i < Q6G_WO; i++) {
+                    w[i] = *(const int4 *)&wq_sh[wo + i][lane * Q6G_WORDS];
+                    wdv[i] = wd_sh[wo + i][lane];
+                    wsv[i] = ws_sh[wo + i][lane];
+                }
+                for (int l = 0; l < Q6G_WS; l++) {
+                    int4 x4 = *(const int4 *)&xq_sh[ws + l][lane * Q6G_WORDS];
+                    float xdv = xd_sh[ws + l][lane];
+                    for (int i = 0; i < Q6G_WO; i++) {
+                        int32_t acc = 0;
+                        acc = gpu_dot4_i8_packed(w[i].x, x4.x, acc);
+                        acc = gpu_dot4_i8_packed(w[i].y, x4.y, acc);
+                        acc = gpu_dot4_i8_packed(w[i].z, x4.z, acc);
+                        acc = gpu_dot4_i8_packed(w[i].w, x4.w, acc);
+                        /* Same float expression/order as the tiled kernel. */
+                        leaf[i][l] += (double)((float)acc * wdv[i] * wsv[i] * xdv);
+                    }
+                }
+            }
+            gpuSyncthreads();
+        }
+
+        /* Tree levels 128, 64, 32 over this lane's slots k = 0,4,2,6,1,5,3,7. */
+        for (int i = 0; i < Q6G_WO; i++)
+            for (int l = 0; l < Q6G_WS; l++) {
+                double v = leaf[i][l];
+                switch (j) {
+                case 0: a[i][l] = v; break;
+                case 1: a[i][l] += v; break;
+                case 2: b[i][l] = v; break;
+                case 3: b[i][l] += v; a[i][l] += b[i][l]; break;
+                case 4: b[i][l] = v; break;
+                case 5: b[i][l] += v; break;
+                case 6: c[i][l] = v; break;
+                case 7: c[i][l] += v; b[i][l] += c[i][l]; a[i][l] += b[i][l]; break;
+                }
+            }
+    }
+
+    /* Tree levels 16..1: lane t adds lane t+n, exactly like slot t and t+n. */
+    for (int i = 0; i < Q6G_WO; i++)
+        for (int l = 0; l < Q6G_WS; l++) {
+            double v = a[i][l];
+            for (int n = 16; n > 0; n >>= 1)
+                v += gpuShflDownSync(0xFFFFFFFFu, v, n);
+            int o = o0 + wo + i, s = s0 + ws + l;
+            if (lane == 0 && o < O && s < S)
+                y[(size_t)s * ys + o] = (float)v;
+        }
+}
+
 /* ---- Q8_0 x Q8_0 GEMM on Volta tensor cores (mma.m8n8k4, f16 in, f32 acc) ----
  *
  * Volta has no int8 MMA, but int8 values are exact in fp16, their products
