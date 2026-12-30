@@ -10668,6 +10668,7 @@ void dequantize_row_iq5_k(const void *src, float *dst, int n) {
 
 extern void vec_dot_iq5_k_q8_k_avx2(const void *vx, const void *wy, int n, float *out);
 extern void vec_dot_iq5_k_q8_k_avx512(const void *vx, const void *wy, int n, float *out);
+extern void vec_dot_iq5_k_q8_k_neon(const void *vx, const void *wy, int n, float *out);
 
 /* IQ5_K plain x Q8_K dispatcher. The SIMD kernels live in sgemm_iq5_k.c;
  * until they are built the scalar path below is used everywhere. */
@@ -10679,6 +10680,10 @@ float vec_dot_iq5_k_q8_k(const void *vx, const void *wy, int n) {
 #elif defined(PICOLM_AVX2) && defined(__AVX2__) && !defined(PICOLM_FORCE_SCALAR)
     float result;
     vec_dot_iq5_k_q8_k_avx2(vx, wy, n, &result);
+    return result;
+#elif defined(PICOLM_NEON) && !defined(PICOLM_FORCE_SCALAR)
+    float result;
+    vec_dot_iq5_k_q8_k_neon(vx, wy, n, &result);
     return result;
 #else
     /* Scalar reference (ik_llama vec_dot_iq5_k_q8_k, scalar branch). */

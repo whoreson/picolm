@@ -65,6 +65,111 @@ static void iq5_decode_block(const block_iq5_k *x, int8_t w[256], int dl[16]) {
     }
 }
 
+#if defined(PICOLM_NEON)
+#include <arm_neon.h>
+/* ================================================================
+ * Pure NEON (no DOTPROD / I8MM) IQ5_K x Q8_K kernels.
+ * Decode: one 16-value group per vqtbl2q_u8 -- the 5-bit index is
+ * nibble | qh_bit<<4, and the 32-entry table (iq5nl_values half
+ * selected by the group's extra bit) is the two 16-byte registers
+ * vqtbl2q looks into. Dot: vmull_s8 + vpaddlq_s16, no SDOT.
+ * ================================================================ */
+static inline int iq5_neon_scale(const block_iq5_k *x, int g) {
+    const int ib64 = g >> 2, p = g & 3;
+    const int nib = (x->scales_l[2 * ib64 + (p >> 1)] >> (4 * (p & 1))) & 0xf;
+    const int h = x->scales_h[ib64];
+    const int ext = (p == 0) ? ((h << 4) & 0x30) : (p == 1) ? ((h << 2) & 0x30)
+                : (p == 2) ? (h & 0x30) : ((h >> 2) & 0x30);
+    return (nib | ext) - 32;
+}
+
+static inline int8x16_t iq5_neon_decode_group(const block_iq5_k *x, int g,
+                                              const int8x16_t tbl[4]) {
+    const int ib64 = g >> 2, p = g & 3;
+    const uint8x16_t qs = vld1q_u8(x->qs + 32 * ib64 + (p & 1) * 16);
+    const uint8x16_t qh = vld1q_u8(x->qh + (p & 1) * 16);
+    const int qh_bit = 2 * ib64 + (p >= 2);
+    uint8x16_t idx = p >= 2 ? vshrq_n_u8(qs, 4) : vandq_u8(qs, vdupq_n_u8(0x0f));
+    uint8x16_t b = vandq_u8(qh, vdupq_n_u8((uint8_t)(1u << qh_bit)));
+    switch (qh_bit) {
+    case 0: break;
+    case 1: b = vshrq_n_u8(b, 1); break;
+    case 2: b = vshrq_n_u8(b, 2); break;
+    case 3: b = vshrq_n_u8(b, 3); break;
+    case 4: b = vshrq_n_u8(b, 4); break;
+    case 5: b = vshrq_n_u8(b, 5); break;
+    case 6: b = vshrq_n_u8(b, 6); break;
+    default: b = vshrq_n_u8(b, 7); break;
+    }
+    b = vandq_u8(b, vdupq_n_u8(1));
+    idx = vorrq_u8(idx, vshlq_n_u8(b, 4));
+    const uint8x16x2_t t2 = { ((x->extra >> g) & 1) ? tbl[2] : tbl[0],
+                              ((x->extra >> g) & 1) ? tbl[3] : tbl[1] };
+    return vqtbl2q_u8(t2, idx);
+}
+
+static inline void iq5_neon_load_tables(int8x16_t tbl[4]) {
+    tbl[0] = vld1q_s8(iq5nl_values + 0);
+    tbl[1] = vld1q_s8(iq5nl_values + 16);
+    tbl[2] = vld1q_s8(iq5nl_values + 32);
+    tbl[3] = vld1q_s8(iq5nl_values + 48);
+}
+
+static inline int32_t iq5_neon_dot16(int8x16_t w, const int8_t *q8) {
+    const int8x16_t a = vld1q_s8(q8);
+    const int16x8_t p0 = vmull_s8(vget_low_s8(w), vget_low_s8(a));
+    const int16x8_t p1 = vmull_s8(vget_high_s8(w), vget_high_s8(a));
+    const int32x4_t s = vaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1));
+    return vgetq_lane_s32(s, 0) + vgetq_lane_s32(s, 1)
+         + vgetq_lane_s32(s, 2) + vgetq_lane_s32(s, 3);
+}
+
+void vec_dot_iq5_k_q8_k_neon(const void *vx, const void *wy, int n, float *out) {
+    const block_iq5_k *x = (const block_iq5_k *)vx;
+    const block_q8_K *y = (const block_q8_K *)wy;
+    const int nb = n / QK_K;
+    float sumf = 0.0f;
+    for (int ibl = 0; ibl < nb; ++ibl) {
+        int8x16_t tbl[4];
+        iq5_neon_load_tables(tbl);
+        const float dd = fp16_to_fp32_lookup(x[ibl].d) * y[ibl].d;
+        int32_t block_sum = 0;
+        for (int g = 0; g < 16; ++g) {
+            block_sum += iq5_neon_scale(&x[ibl], g)
+                       * iq5_neon_dot16(iq5_neon_decode_group(&x[ibl], g, tbl),
+                                        y[ibl].qs + 16 * g);
+        }
+        sumf += dd * (float)block_sum;
+    }
+    *out = sumf;
+}
+
+/* Decode-once per row, dot against every activation column. */
+static void iq5_k_batch_neon(const void *vx, const void *wy, size_t y_stride,
+                             int n, int ncols, float *out) {
+    const block_iq5_k *x = (const block_iq5_k *)vx;
+    const int nb = n / QK_K;
+    for (int ibl = 0; ibl < nb; ++ibl) {
+        int8_t w[256];
+        int dl[16];
+        int8x16_t tbl[4];
+        iq5_neon_load_tables(tbl);
+        for (int g = 0; g < 16; ++g) {
+            vst1q_s8(w + 16 * g, iq5_neon_decode_group(&x[ibl], g, tbl));
+            dl[g] = iq5_neon_scale(&x[ibl], g);
+        }
+        const float d = fp16_to_fp32_lookup(x[ibl].d);
+        for (int c = 0; c < ncols; ++c) {
+            const block_q8_K *yb = (const block_q8_K *)((const char *)wy + (size_t)c * y_stride) + ibl;
+            int32_t block_sum = 0;
+            for (int g = 0; g < 16; ++g)
+                block_sum += dl[g] * iq5_neon_dot16(vld1q_s8(w + 16 * g), yb->qs + 16 * g);
+            out[c] += d * yb->d * (float)block_sum;
+        }
+    }
+}
+#endif /* PICOLM_NEON */
+
 #if defined(PICOLM_AVX2) && defined(__AVX2__)
 /* One 16-value group decoded with pshufb: qs byte (low/high nibble) +
  * qh byte bit (shifted by 2*(ib64&3), bit 0 or 1) selects a
@@ -170,6 +275,7 @@ static inline int32_t iq5_group_dot_avx512(const int8_t *w, const int8_t *q8) {
 }
 #endif
 
+#if defined(__x86_64__) || defined(__i386__)
 /* The iq5nl_values table held in four 256-bit registers (two
  * 16-byte halves per extra-bit choice), loaded once per vec_dot
  * call like IQ6's iq6_luts_init: reloading the LUT from memory for
@@ -192,22 +298,69 @@ static inline iq5_luts_t iq5_luts_init(void) {
 static inline __m128i iq5_lane_lookup(const __m128i qs16, const __m128i qh16,
                                       int nibble_hi, int qh_bit, int extra_bit,
                                       const iq5_luts_t *L) {
+    /* Branchless: the old version let GCC duplicate the whole lane
+     * decode behind a data-dependent branch on extra_bit (random in
+     * real weights, so ~half mispredicted). Select the table half
+     * with blendv instead. */
     const __m128i m0f = _mm_set1_epi8(0x0f);
     __m128i v = nibble_hi ? _mm_srli_epi16(qs16, 4) : qs16;
     v = _mm_and_si128(v, m0f);
-    /* per-byte bit qh_bit of qh16, widened to 0x10 */
     __m128i b = _mm_and_si128(qh16, _mm_set1_epi8((char)(1 << qh_bit)));
-    b = _mm_srli_epi16(b, qh_bit);
-    b = _mm_and_si128(b, _mm_set1_epi8(1));
-    const __m128i idx = _mm_or_si128(v, _mm_slli_epi16(b, 4));
-    const __m128i low = _mm_and_si128(idx, m0f);
-    const __m128i sel = _mm_cmpgt_epi8(idx, _mm_set1_epi8(15));
-    const __m128i elo = extra_bit ? _mm256_castsi256_si128(L->e1lo)
-                                  : _mm256_castsi256_si128(L->e0lo);
-    const __m128i ehi = extra_bit ? _mm256_castsi256_si128(L->e1hi)
-                                  : _mm256_castsi256_si128(L->e0hi);
-    return _mm_blendv_epi8(_mm_shuffle_epi8(elo, low),
-                           _mm_shuffle_epi8(ehi, low), sel);
+    b = _mm_and_si128(_mm_srli_epi16(b, qh_bit), _mm_set1_epi8(1));
+    const __m128i sel_hi = _mm_cmpgt_epi8(b, _mm_setzero_si128());
+    const __m128i sel_tab = _mm_set1_epi8(extra_bit ? -1 : 0);
+    const __m128i elo = _mm_blendv_epi8(_mm256_castsi256_si128(L->e0lo),
+                                        _mm256_castsi256_si128(L->e1lo), sel_tab);
+    const __m128i ehi = _mm_blendv_epi8(_mm256_castsi256_si128(L->e0hi),
+                                        _mm256_castsi256_si128(L->e1hi), sel_tab);
+    return _mm_blendv_epi8(_mm_shuffle_epi8(elo, v),
+                           _mm_shuffle_epi8(ehi, v), sel_hi);
+}
+
+/* One 6-bit signed group scale, scalar. Cheaper than the vector
+ * iq5_decode_scales() (whose generated code was ~100 instructions
+ * per block) when only the two scales of the current chunk are
+ * needed. */
+static inline int iq5_scale_scalar(const block_iq5_k *x, int g) {
+    const int ib64 = g >> 2, p = g & 3;
+    const int nib = (x->scales_l[2 * ib64 + (p >> 1)] >> (4 * (p & 1))) & 0xf;
+    const int h = x->scales_h[ib64];
+    const int ext = (p == 0) ? ((h << 4) & 0x30) : (p == 1) ? ((h << 2) & 0x30)
+                : (p == 2) ? (h & 0x30) : ((h >> 2) & 0x30);
+    return (nib | ext) - 32;
+}
+
+/* 256-bit decode of one 32-value chunk (IQ6-style): low lane is one
+ * 16-value group, high lane the next. The 32-entry LUT (per extra
+ * bit) splits into two 16-entry halves (per qh bit), i.e. four
+ * 16-byte tables; four 256-bit shuffles + three blends decode all
+ * 32 values at once, instead of two 128-bit lane decodes. */
+typedef struct { __m256i t0, t1, t2, t3; } iq5_luts256_t;
+static inline iq5_luts256_t iq5_luts256_init(void) {
+    iq5_luts256_t L;
+    L.t0 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(iq5nl_values + 0)));
+    L.t1 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(iq5nl_values + 16)));
+    L.t2 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(iq5nl_values + 32)));
+    L.t3 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(iq5nl_values + 48)));
+    return L;
+}
+static inline __m256i iq5_decode32_256(const __m256i qs256, const __m256i qh256,
+                                       int nibble_hi, int qh_bit,
+                                       int extra_lo, int extra_hi,
+                                       const iq5_luts256_t *L) {
+    const __m256i m0f = _mm256_set1_epi8(0x0f);
+    const __m256i idx = _mm256_and_si256(nibble_hi ? _mm256_srli_epi16(qs256, 4) : qs256, m0f);
+    __m256i b = _mm256_and_si256(qh256, _mm256_set1_epi8((char)(1 << qh_bit)));
+    b = _mm256_and_si256(_mm256_srli_epi16(b, qh_bit), _mm256_set1_epi8(1));
+    const __m256i sel_qh = _mm256_cmpgt_epi8(b, _mm256_setzero_si256());
+    const __m256i v_lo = _mm256_blendv_epi8(_mm256_shuffle_epi8(L->t0, idx),
+                                            _mm256_shuffle_epi8(L->t1, idx), sel_qh);
+    const __m256i v_hi = _mm256_blendv_epi8(_mm256_shuffle_epi8(L->t2, idx),
+                                            _mm256_shuffle_epi8(L->t3, idx), sel_qh);
+    const __m256i sel_ex = _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_set1_epi8(extra_lo ? -1 : 0)),
+        _mm_set1_epi8(extra_hi ? -1 : 0), 1);
+    return _mm256_blendv_epi8(v_lo, v_hi, sel_ex);
 }
 
 /* Decode one 256-value block into w[8] (32 values each, element order:
@@ -277,52 +430,90 @@ static inline void iq5_block_dot_vnni(const __m256i w[8], const block_q8_K *yb,
         grp[2 * k + 1] = _mm_cvtsi128_si32(h_hi);
     }
 }
+#endif /* __x86_64__ || __i386__ */
 
 #if defined(PICOLM_AVX2) && defined(__AVX2__)
-/* AVX2 fallback for vec_dot: decode-once per block into w[8],
- * dot with _mm_dpbusd_epi32 (128-bit). The AVX-512 path above is
- * preferred when available; this keeps AVX2-only builds on the
- * same decode-once shape instead of the old pair-acc path. */
-void vec_dot_iq5_k_q8_k_avx2(const void *vx, const void *wy, int n, float *out) {
+/* Streaming GEMV (IQ4_K/IQ6_K shape, not decode-once): per 32-value
+ * chunk, decode the two 16-value lanes straight into one __m256i w,
+ * then maddubs(|w|, sign(q8,w)) + madd_epi16(., scale_pair) into a
+ * single __m256i accumulator for the whole 256-value block, with one
+ * horizontal reduction per block. The previous decode-once version
+ * stored w[8] and reduced every 16-value group separately (16
+ * horizontal reductions + 16 scalar float fixups per block), which
+ * measured ~1.4 GB/s single-thread on k=6656. */
+static void iq5_vec_dot_streaming(const void *vx, const void *wy, int n, float *out) {
     const block_iq5_k *x = (const block_iq5_k *)vx;
     const block_q8_K *y = (const block_q8_K *)wy;
     const int nb = n / QK_K;
-    const iq5_luts_t L = iq5_luts_init();
-    float sumf = 0.0f;
+    const iq5_luts256_t L = iq5_luts256_init();
+    float result = 0.0f;
     for (int ibl = 0; ibl < nb; ++ibl) {
-        __m256i w[8];
-        iq5_decode_block_vec256(&x[ibl], &L, w);
-        int32_t grp[16];
-        iq5_block_dot_vnni(w, &y[ibl], grp);
-        int16_t dl[16];
-        iq5_decode_scales(&x[ibl], dl);
-        const float dd = fp16_to_fp32_lookup(x[ibl].d) * y[ibl].d;
-        for (int g = 0; g < 16; g++)
-            sumf += dd * dl[g] * grp[g];
+        const block_iq5_k *xb = &x[ibl];
+        /* qh is shared by all four 64-value sub-blocks of the block. */
+        const __m256i qh256 = _mm256_loadu_si256((const __m256i *)(xb->qh));
+        const uint16_t extra = xb->extra;
+        const int8_t *q8 = y[ibl].qs;
+        __m256i acc = _mm256_setzero_si256();
+#if defined(__GNUC__) && !defined(__clang__)
+#  pragma GCC unroll 4
+#endif
+        for (int ib64 = 0; ib64 < 4; ++ib64) {
+            const __m256i qs256 = _mm256_loadu_si256((const __m256i *)(xb->qs + 32 * ib64));
+            const uint16_t ex = (uint16_t)(extra >> (4 * ib64));
+            /* All four group scales of this sub-block, once: nibble
+             * from scales_l, 2-bit extension from scales_h, - 32. */
+            const unsigned l0 = xb->scales_l[2 * ib64], l1 = xb->scales_l[2 * ib64 + 1];
+            const unsigned h = xb->scales_h[ib64];
+            const short s0 = (short)(((l0 & 0xf) | ((h << 4) & 0x30)) - 32);
+            const short s1 = (short)(((l0 >> 4) | ((h << 2) & 0x30)) - 32);
+            const short s2 = (short)(((l1 & 0xf) | (h & 0x30)) - 32);
+            const short s3 = (short)(((l1 >> 4) | ((h >> 2) & 0x30)) - 32);
+            /* Chunk A: groups 4*ib64+0/+1 (low nibbles). */
+            {
+                const __m256i w = iq5_decode32_256(qs256, qh256, 0, 2 * ib64,
+                                                   ex & 1, (ex >> 1) & 1, &L);
+                const __m256i yy = _mm256_loadu_si256((const __m256i *)(q8 + 32 * (2 * ib64)));
+                const __m256i sc = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm_set1_epi16(s0)),
+                    _mm_set1_epi16(s1), 1);
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(yy, w)), sc));
+            }
+            /* Chunk B: groups 4*ib64+2/+3 (high nibbles). */
+            {
+                const __m256i w = iq5_decode32_256(qs256, qh256, 1, 2 * ib64 + 1,
+                                                   (ex >> 2) & 1, (ex >> 3) & 1, &L);
+                const __m256i yy = _mm256_loadu_si256((const __m256i *)(q8 + 32 * (2 * ib64 + 1)));
+                const __m256i sc = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm_set1_epi16(s2)),
+                    _mm_set1_epi16(s3), 1);
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(yy, w)), sc));
+            }
+        }
+        __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+        s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0x4e));
+        s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0xb1));
+        result += (float)_mm_cvtsi128_si32(s4) * fp16_to_fp32_lookup(xb->d) * y[ibl].d;
     }
-    *out = sumf;
+    *out = result;
+}
+
+void vec_dot_iq5_k_q8_k_avx2(const void *vx, const void *wy, int n, float *out) {
+    iq5_vec_dot_streaming(vx, wy, n, out);
 }
 #endif
 
 #if defined(PICOLM_AVX512) && defined(__AVX512F__)
 void vec_dot_iq5_k_q8_k_avx512(const void *vx, const void *wy, int n, float *out) {
+#if defined(PICOLM_AVX2) && defined(__AVX2__)
+    iq5_vec_dot_streaming(vx, wy, n, out);
+#else
     const block_iq5_k *x = (const block_iq5_k *)vx;
     const block_q8_K *y = (const block_q8_K *)wy;
     const int nb = n / QK_K;
-    const iq5_luts_t L = iq5_luts_init();
     float sumf = 0.0f;
     for (int ibl = 0; ibl < nb; ++ibl) {
-#if defined(PICOLM_AVX2) && defined(__AVX2__)
-        __m256i w[8];
-        iq5_decode_block_vec256(&x[ibl], &L, w);
-        int32_t grp[16];
-        iq5_block_dot_vnni(w, &y[ibl], grp);
-        int16_t dl[16];
-        iq5_decode_scales(&x[ibl], dl);
-        const float dd = fp16_to_fp32_lookup(x[ibl].d) * y[ibl].d;
-        for (int g = 0; g < 16; g++)
-            sumf += dd * dl[g] * grp[g];
-#else
         int8_t w[256];
         int16_t dl[16];
         iq5_decode_block(&x[ibl], w, dl);
@@ -331,9 +522,9 @@ void vec_dot_iq5_k_q8_k_avx512(const void *vx, const void *wy, int n, float *out
         for (int g = 0; g < 16; ++g)
             sumb += dl[g] * iq5_group_dot_avx512(w + 16 * g, q8 + 16 * g);
         sumf += fp16_to_fp32_lookup(x[ibl].d) * y[ibl].d * (float)sumb;
-#endif
     }
     *out = sumf;
+#endif
 }
 #endif
 
@@ -710,6 +901,18 @@ int sgemm_iq5_k_q8_k_best(int nrows, int ncols, int k, const void *vx, const voi
             const void *w = (const char *)vx + (size_t)i * nb * sizeof(block_iq5_k);
             for (int c = 0; c < ncols; ++c) tmp[c] = 0.0f;
             iq5_k_batch_avx2(w, vy, (size_t)nb * sizeof(block_q8_K), k, ncols, tmp);
+            for (int c = 0; c < ncols; ++c) out[(size_t)c * bs + i] = tmp[c];
+        }
+        free(tmp);
+    }
+#elif defined(PICOLM_NEON) && !defined(PICOLM_FORCE_SCALAR)
+    {
+        float *tmp = (float *)malloc((size_t)ncols * sizeof(float));
+        if (!tmp) return 0;
+        for (int i = r0; i < r1; ++i) {
+            const void *w = (const char *)vx + (size_t)i * nb * sizeof(block_iq5_k);
+            for (int c = 0; c < ncols; ++c) tmp[c] = 0.0f;
+            iq5_k_batch_neon(w, vy, (size_t)nb * sizeof(block_q8_K), k, ncols, tmp);
             for (int c = 0; c < ncols; ++c) out[(size_t)c * bs + i] = tmp[c];
         }
         free(tmp);

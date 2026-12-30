@@ -2146,6 +2146,7 @@ void dequantize_row_iq5_k(const void *src, float *dst, int n);
 float vec_dot_iq5_k_q8_k(const void *vx, const void *wy, int n);
 void vec_dot_iq5_k_q8_k_avx2(const void *vx, const void *wy, int n, float *out);
 void vec_dot_iq5_k_q8_k_avx512(const void *vx, const void *wy, int n, float *out);
+void vec_dot_iq5_k_q8_k_neon(const void *vx, const void *wy, int n, float *out);
 void quantize_row_iq5_k(const float *x, void *y, int n);
 int sgemm_iq5_k_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy,
                            float *out, size_t bs, int ith, int nth);
