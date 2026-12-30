@@ -17,6 +17,7 @@
 #include "tokenizer.h"
 #include "sampler.h"
 #include "gbnf.h"
+#include "spec_ngram.h"
 #include "cJSON.h"
 #include "qwen_tokenize.h"
 #ifdef PICOLM_VIZ
@@ -4676,6 +4677,272 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
 /* Handle the non-OAI /completion endpoint.
  * This matches the llama.cpp server format with content, tokens, stop,
  * stop_type, generation_settings, model, timings, etc. */
+/* Batched spec is CPU-only: the GPU decode path is single-token only. */
+static int server_spec_batched_ok(model_t *model)
+{
+    const char *gp = getenv("PICOLM_GPU_PATH");
+    int gpu_path = gp ? atoi(gp) : 1;
+#ifdef PICOLM_GPU
+    if (model->gpu.kv_active && gpu_path == 1) return 0;
+#endif
+    (void)gpu_path;
+    return 1;
+}
+
+/* ---- Batched speculative generation (ngram-mod, /completion only) ----
+ * One batched forward verifies all draft positions at once via
+ * model_forward_prefill_logits(); sampling then proceeds per position
+ * from the stored logits. The emit callback does output (SSE chunk or
+ * accumulation) and stop-word handling and returns 1 to stop.
+ * `valid_upto` tracks the exclusive upper bound of KV positions known
+ * correct; on exit *gen_written = valid_upto - n_prompt, matching the
+ * KV_WRITTEN contract of the sequential loops. */
+typedef struct {
+    SOCKET sock;
+    model_t *model;
+    tokenizer_t *tokenizer;
+    sampler_t *sampler;
+    server_gbnf_t *sg;
+    int *ptokens;
+    int n_prompt;
+    int max_tokens;
+    int ignore_eos;
+    int gen_count;
+    void *emit_ctx;
+    int (*emit)(void *ctx, int token, int prev_token, int gen_count);
+} server_spec_ctx_t;
+
+static void server_generate_spec_batched(server_spec_ctx_t *c, float *entry_logits,
+                                         int n_match, int draft_min, int draft_max,
+                                         int *gen_written_out)
+{
+    model_t *model = c->model;
+    int vocab = model->config.vocab_size;
+    int total_steps = c->n_prompt + c->max_tokens;
+    int *ctx_tokens = (int *)malloc((size_t)total_steps * sizeof(int));
+    int *draft_buf = (int *)malloc((size_t)draft_max * sizeof(int));
+    float *logits_buf = (float *)malloc((size_t)draft_max * (size_t)vocab * sizeof(float));
+    spec_ngram_t spec;
+    if (!ctx_tokens || !draft_buf || !logits_buf ||
+        spec_ngram_init(&spec, n_match, draft_max, draft_min) != 0) {
+        free(ctx_tokens); free(draft_buf); free(logits_buf);
+        *gen_written_out = 0;
+        return;
+    }
+    memcpy(ctx_tokens, c->ptokens, (size_t)c->n_prompt * sizeof(int));
+    spec_ngram_begin(&spec, c->ptokens, c->n_prompt);
+    int pos = c->n_prompt;              /* next position to forward */
+    int valid_upto = c->n_prompt;        /* exclusive bound of valid KV */
+    float *logits = entry_logits;
+    int stop_all = 0;
+    while (pos < total_steps && !stop_all) {
+        int n_draft;
+        if (!client_alive(c->sock)) break;
+        n_draft = spec_ngram_draft(&spec, ctx_tokens, pos, draft_buf);
+        if (n_draft > 0 && pos + n_draft >= total_steps) {
+            n_draft = total_steps - pos - 1;
+            if (n_draft <= 0) n_draft = 0;
+        }
+        if (n_draft == 0) {
+            int sampled;
+            if (!logits) break;
+            server_gbnf_apply(c->sg, logits);
+            if (server_gbnf_done(c->sg)) break;
+            sampled = sampler_sample(c->sampler, logits, vocab);
+            server_gbnf_accept(c->sg, sampled);
+            ctx_tokens[pos] = sampled;
+            c->gen_count++;
+            if (c->emit(c->emit_ctx, sampled, pos > 0 ? ctx_tokens[pos - 1] : 0, c->gen_count)) break;
+            logits = server_model_forward(model, sampled, pos);
+            pos++;
+            valid_upto = pos;
+            continue;
+        }
+        /* Position pos is sampled from entry logits; the batched forward
+         * is only needed if that token is accepted. */
+        {
+            int sampled0;
+            server_gbnf_apply(c->sg, logits);
+            if (server_gbnf_done(c->sg)) break;
+            sampled0 = sampler_sample(c->sampler, logits, vocab);
+            server_gbnf_accept(c->sg, sampled0);
+            ctx_tokens[pos] = sampled0;
+            c->gen_count++;
+            if (c->emit(c->emit_ctx, sampled0, pos > 0 ? ctx_tokens[pos - 1] : 0, c->gen_count)) break;
+            if (sampled0 != draft_buf[0]) {
+                logits = server_model_forward(model, sampled0, pos);
+                pos++;
+                valid_upto = pos;
+                continue;
+            }
+        }
+        if (model_forward_prefill_logits(model, draft_buf, n_draft, pos, logits_buf) != 0) {
+            logits = server_model_forward(model, draft_buf[0], pos);
+            pos++;
+            valid_upto = pos;
+            continue;
+        }
+        {
+            int n_accepted = 1; /* draft[0], accepted above */
+            int rejected = 0;
+            for (int i = 1; i < n_draft; i++) {
+                float *cur = logits_buf + (size_t)(i - 1) * (size_t)vocab;
+                int sampled;
+                server_gbnf_apply(c->sg, cur);
+                if (server_gbnf_done(c->sg)) { stop_all = 1; break; }
+                sampled = sampler_sample(c->sampler, cur, vocab);
+                server_gbnf_accept(c->sg, sampled);
+                ctx_tokens[pos + i] = sampled;
+                c->gen_count++;
+                if (c->emit(c->emit_ctx, sampled, ctx_tokens[pos + i - 1], c->gen_count)) {
+                    /* Batched forward wrote pos+i with the draft prefix:
+                     * valid iff sampled == draft[i]. */
+                    valid_upto = pos + i + (sampled == draft_buf[i] ? 1 : 0);
+                    stop_all = 1;
+                    break;
+                }
+                if (sampled != draft_buf[i]) {
+                    logits = server_model_forward(model, sampled, pos + i);
+                    valid_upto = pos + i + 1;
+                    n_accepted = i + 1;
+                    rejected = 1;
+                    break;
+                }
+                n_accepted = i + 1;
+            }
+            if (stop_all) break;
+            if (!rejected) {
+                float *cur = logits_buf + (size_t)(n_draft - 1) * (size_t)vocab;
+                int post_draft;
+                server_gbnf_apply(c->sg, cur);
+                if (server_gbnf_done(c->sg)) { valid_upto = pos + n_draft; break; }
+                post_draft = sampler_sample(c->sampler, cur, vocab);
+                server_gbnf_accept(c->sg, post_draft);
+                ctx_tokens[pos + n_draft] = post_draft;
+                c->gen_count++;
+                if (c->emit(c->emit_ctx, post_draft, ctx_tokens[pos + n_draft - 1], c->gen_count)) {
+                    valid_upto = pos + n_draft;
+                    break;
+                }
+                logits = server_model_forward(model, post_draft, pos + n_draft);
+                valid_upto = pos + n_draft + 1;
+                pos = pos + n_draft + 1;
+            }
+            (void)n_accepted;
+        }
+    }
+    *gen_written_out = valid_upto - c->n_prompt;
+    spec_ngram_free(&spec);
+    free(ctx_tokens);
+    free(draft_buf);
+    free(logits_buf);
+}
+
+typedef struct {
+    SOCKET sock; stop_matcher_t *sm; tokenizer_t *tokenizer;
+    int n_prompt, n_predict, return_tokens, ignore_eos;
+    const char **stop_type; const char **stopping_word;
+    int *gen_tok_buf; int *gen_tok_count;
+} spec_stream_ctx_t;
+
+static int spec_stream_emit(void *vctx, int tok, int prev, int gen_count) {
+    spec_stream_ctx_t *ctx = (spec_stream_ctx_t *)vctx;
+    stop_matcher_t *sm = ctx->sm;
+    const char *piece;
+    static char qwen_buf3[64];
+    if (srv.use_qwen_tok) {
+        qwen_tokenize_decode(&srv.qwen_enc, tok, qwen_buf3, sizeof(qwen_buf3));
+        piece = qwen_buf3;
+    } else {
+        piece = tokenizer_decode(ctx->tokenizer, prev, tok);
+    }
+    if (!piece) piece = "";
+    if (ctx->gen_tok_buf && ctx->gen_tok_count && *ctx->gen_tok_count < ctx->n_predict + 1)
+        ctx->gen_tok_buf[*ctx->gen_tok_count] = tok;
+    if (ctx->gen_tok_count) (*ctx->gen_tok_count)++;
+    stop_action_t action;
+    const char *send_piece = stop_matcher_feed(sm, piece, 1, &action);
+    int stopped = (action == STOP_FULL);
+    if (stopped) {
+        *ctx->stop_type = "word";
+        *ctx->stopping_word = stop_matcher_word(sm);
+        if (!*ctx->stopping_word) *ctx->stopping_word = "";
+    }
+    if (!stopped && tok == (int)ctx->tokenizer->eos_id) {
+        const char *tail = stop_matcher_flush(sm);
+        if (tail[0]) send_piece = tail;
+    }
+    cJSON *resp = cJSON_CreateObject();
+    cJSON_AddStringToObject(resp, "content", send_piece);
+    if (ctx->return_tokens || ctx->n_predict > 0) {
+        cJSON *tok_arr = cJSON_CreateArray();
+        cJSON_AddNumberToObject(tok_arr, "", tok);
+        cJSON_AddItemToObject(resp, "tokens", tok_arr);
+    }
+    int is_stop = stopped || tok == (int)ctx->tokenizer->eos_id;
+    if (is_stop) {
+        if (!stopped) *ctx->stop_type = "eos";
+        cJSON_AddBoolToObject(resp, "stop", 1);
+        char *rj = cJSON_PrintUnformatted(resp);
+        sse_send(ctx->sock, rj, NULL);
+        free(rj); cJSON_Delete(resp);
+        return 1;
+    }
+    cJSON_AddBoolToObject(resp, "stop", 0);
+    char *rj2 = cJSON_PrintUnformatted(resp);
+    int rc = sse_send(ctx->sock, rj2, NULL);
+    free(rj2); cJSON_Delete(resp);
+    if (rc < 0) return 1;
+    if (srv.max_checkpoints > 0 && model_has_recurrent_state(&srv.model) &&
+        srv.checkpoint_interval_gen > 0 && gen_count % srv.checkpoint_interval_gen == 0)
+        checkpoint_save(ctx->n_prompt + gen_count - 1);
+    checkpoint_rolling_update(ctx->n_prompt + gen_count - 1);
+    if (!ctx->ignore_eos && tok == (int)ctx->tokenizer->eos_id) {
+        *ctx->stop_type = "eos";
+        return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    SOCKET sock; stop_matcher_t *sm; tokenizer_t *tokenizer;
+    int n_prompt, n_predict, ignore_eos;
+    const char **stop_type; const char **stopping_word;
+    int *gen_token_ids;
+} spec_ns_ctx_t;
+static int spec_ns_emit(void *vctx, int tok, int prev, int gen_count) {
+    spec_ns_ctx_t *ctx = (spec_ns_ctx_t *)vctx;
+    static char qwen_buf4[64];
+    const char *piece;
+    if (srv.use_qwen_tok) {
+        qwen_tokenize_decode(&srv.qwen_enc, tok, qwen_buf4, sizeof(qwen_buf4));
+        piece = qwen_buf4;
+    } else {
+        piece = tokenizer_decode(ctx->tokenizer, prev, tok);
+    }
+    if (!piece) piece = "";
+    if (gen_count < ctx->n_predict) ctx->gen_token_ids[gen_count] = tok;
+    if (srv.max_checkpoints > 0 && model_has_recurrent_state(&srv.model) &&
+        srv.checkpoint_interval_gen > 0 && gen_count % srv.checkpoint_interval_gen == 0)
+        checkpoint_save(ctx->n_prompt + gen_count - 1);
+    checkpoint_rolling_update(ctx->n_prompt + gen_count - 1);
+    {
+        stop_action_t action;
+        stop_matcher_feed(ctx->sm, piece, 0, &action);
+        if (action == STOP_FULL) {
+            *ctx->stop_type = "word";
+            *ctx->stopping_word = stop_matcher_word(ctx->sm);
+            if (!*ctx->stopping_word) *ctx->stopping_word = "";
+            return 1;
+        }
+    }
+    if (!ctx->ignore_eos && tok == (int)ctx->tokenizer->eos_id) {
+        *ctx->stop_type = "eos";
+        return 1;
+    }
+    return 0;
+}
+
 static void handle_llama_completion(SOCKET sock, const char *request_body) {
     double t0 = get_time_ms();
     fprintf(stderr, "\n[server] === /completion request start ===\n");
@@ -4774,6 +5041,23 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
         return_tokens = 1;
     if ((item = cJSON_GetObjectItem(req, "ignore_eos")) && cJSON_IsTrue(item))
         ignore_eos = 1;
+    /* Batched speculative decoding (ngram-mod): "speculative": "ngram-mod",
+     * with optional "spec_ngram_size_n" (24), "draft_min" (48),
+     * "draft_max" (64). Falls back to the sequential loops when disabled
+     * or on GPU-active builds (batched forward is CPU-only). */
+    int spec_enabled = 0;
+    int spec_n_match = SPEC_NGRAM_DEFAULT_MATCH;
+    int spec_draft_min = SPEC_NGRAM_DEFAULT_MIN;
+    int spec_draft_max = SPEC_NGRAM_DEFAULT_MAX;
+    if ((item = cJSON_GetObjectItem(req, "speculative")) && cJSON_IsString(item) &&
+        !strcmp(cJSON_GetStringValue(item), "ngram-mod"))
+        spec_enabled = 1;
+    if ((item = cJSON_GetObjectItem(req, "spec_ngram_size_n")) && cJSON_IsNumber(item))
+        spec_n_match = (int)cJSON_GetNumberValue(item);
+    if ((item = cJSON_GetObjectItem(req, "draft_min")) && cJSON_IsNumber(item))
+        spec_draft_min = (int)cJSON_GetNumberValue(item);
+    if ((item = cJSON_GetObjectItem(req, "draft_max")) && cJSON_IsNumber(item))
+        spec_draft_max = (int)cJSON_GetNumberValue(item);
     if ((item = cJSON_GetObjectItem(req, "cache_prompt")) && cJSON_IsBool(item))
         cache_prompt = cJSON_IsTrue(item) ? 1 : 0;
     if ((item = cJSON_GetObjectItem(req, "model")) && cJSON_IsString(item))
@@ -5101,90 +5385,97 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
          * row earlier than gen_count claims. */
         int gen_written = 0;
         token = ptokens[n_prompt - 1];
-        for (int pos = n_prompt; pos < n_prompt + n_predict && logits; pos++) {
-            if (!client_alive(sock)) {
-                fprintf(stderr, "\n[server] /completion stream: client disconnected at pos %d\n", pos);
-                break;
+        /* Batched speculative path (ngram-mod), CPU only. */
+        if (spec_enabled && logits && spec_n_match > 0 && spec_draft_max > 0) {
+            extern int server_spec_batched_ok(model_t *);
+            if (server_spec_batched_ok(model)) {
+                spec_stream_ctx_t sc;
+                memset(&sc, 0, sizeof(sc));
+                sc.sock = sock; sc.sm = &sm; sc.tokenizer = tokenizer;
+                sc.n_prompt = n_prompt; sc.n_predict = n_predict;
+                sc.return_tokens = return_tokens; sc.ignore_eos = ignore_eos;
+                sc.stop_type = &stop_type; sc.stopping_word = &stopping_word;
+                sc.gen_tok_buf = gen_tok_buf; sc.gen_tok_count = &gen_tok_count;
+                server_spec_ctx_t sctx;
+                memset(&sctx, 0, sizeof(sctx));
+                sctx.sock = sock; sctx.model = model; sctx.tokenizer = tokenizer;
+                sctx.sampler = &sampler; sctx.sg = &sg_llama;
+                sctx.ptokens = ptokens; sctx.n_prompt = n_prompt;
+                sctx.max_tokens = n_predict; sctx.ignore_eos = ignore_eos;
+                sctx.emit_ctx = &sc; sctx.emit = spec_stream_emit;
+                server_generate_spec_batched(&sctx, logits, spec_n_match, spec_draft_min,
+                                            spec_draft_max, &gen_written);
+                gen_count = sctx.gen_count;
+                if (strcmp(stop_type, "none") == 0 && gen_count >= n_predict)
+                    stop_type = "limit";
             }
-
-            server_gbnf_apply(&sg_llama, logits);
-            int next = sampler_sample(&sampler, logits, model->config.vocab_size);
-            server_gbnf_accept(&sg_llama, next);
-            debug_print_token(next);
-            if (gen_tok_count < n_predict + 1) gen_tok_buf[gen_tok_count++] = next;
-            static char qwen_buf3[64];
-            const char *piece;
-            if (srv.use_qwen_tok) {
-                qwen_tokenize_decode(&srv.qwen_enc, next, qwen_buf3, sizeof(qwen_buf3));
-                piece = qwen_buf3;
-            } else {
-                piece = tokenizer_decode(tokenizer, token, next);
-            }
-            if (!piece) piece = "";
-
-            /* Check stop words and get the text to send */
-            stop_action_t action;
-            const char *send_piece = stop_matcher_feed(&sm, piece, 1, &action);
-            int stopped = (action == STOP_FULL);
-            if (stopped) {
-                stop_type = "word";
-                stopping_word = stop_matcher_word(&sm);
-                if (!stopping_word) stopping_word = "";
-            }
-
-            /* On EOS without a full stop match, release the withheld tail in
-             * this same (final, stop:true) chunk: clients stop reading after it. */
-            if (!stopped && next == (int)tokenizer->eos_id) {
-                const char *tail = stop_matcher_flush(&sm);
-                if (tail[0]) send_piece = tail;
-            }
-
-            /* Build streaming response: {content, tokens, stop} */
-            cJSON *resp = cJSON_CreateObject();
-            cJSON_AddStringToObject(resp, "content", send_piece);
-
-            if (return_tokens || do_stream) {
-                cJSON *tok_arr = cJSON_CreateArray();
-                cJSON_AddNumberToObject(tok_arr, "", next);
-                cJSON_AddItemToObject(resp, "tokens", tok_arr);
-            }
-
-            if (stopped || next == (int)tokenizer->eos_id || server_gbnf_done(&sg_llama)) {
-                if (!stopped) stop_type = "eos";
-                cJSON_AddBoolToObject(resp, "stop", 1);
-                { char *rj = cJSON_PrintUnformatted(resp); sse_send(sock, rj, NULL); free(rj); }
+        }
+        if (!spec_enabled || !logits || gen_count == 0) {
+            /* Sequential fallback (also runs when spec was disabled, or when
+             * the batched path produced no tokens because entry logits were
+             * missing -- in which case the loop below is a no-op). */
+            for (int pos = n_prompt; pos < n_prompt + n_predict && logits; pos++) {
+                if (!client_alive(sock)) break;
+                server_gbnf_apply(&sg_llama, logits);
+                int next = sampler_sample(&sampler, logits, model->config.vocab_size);
+                server_gbnf_accept(&sg_llama, next);
+                debug_print_token(next);
+                if (gen_tok_count < n_predict + 1) gen_tok_buf[gen_tok_count++] = next;
+                static char qwen_buf3[64];
+                const char *piece;
+                if (srv.use_qwen_tok) {
+                    qwen_tokenize_decode(&srv.qwen_enc, next, qwen_buf3, sizeof(qwen_buf3));
+                    piece = qwen_buf3;
+                } else {
+                    piece = tokenizer_decode(tokenizer, token, next);
+                }
+                if (!piece) piece = "";
+                stop_action_t action;
+                const char *send_piece = stop_matcher_feed(&sm, piece, 1, &action);
+                int stopped = (action == STOP_FULL);
+                if (stopped) {
+                    stop_type = "word";
+                    stopping_word = stop_matcher_word(&sm);
+                    if (!stopping_word) stopping_word = "";
+                }
+                if (!stopped && next == (int)tokenizer->eos_id) {
+                    const char *tail = stop_matcher_flush(&sm);
+                    if (tail[0]) send_piece = tail;
+                }
+                cJSON *resp = cJSON_CreateObject();
+                cJSON_AddStringToObject(resp, "content", send_piece);
+                if (return_tokens || do_stream) {
+                    cJSON *tok_arr = cJSON_CreateArray();
+                    cJSON_AddNumberToObject(tok_arr, "", next);
+                    cJSON_AddItemToObject(resp, "tokens", tok_arr);
+                }
+                if (stopped || next == (int)tokenizer->eos_id || server_gbnf_done(&sg_llama)) {
+                    if (!stopped) stop_type = "eos";
+                    cJSON_AddBoolToObject(resp, "stop", 1);
+                    { char *rj = cJSON_PrintUnformatted(resp); sse_send(sock, rj, NULL); free(rj); }
+                    cJSON_Delete(resp);
+                    gen_count++;
+                    break;
+                }
+                cJSON_AddBoolToObject(resp, "stop", 0);
+                char *rj2 = cJSON_PrintUnformatted(resp);
+                int send_rc = sse_send(sock, rj2, NULL);
+                free(rj2);
                 cJSON_Delete(resp);
+                if (send_rc < 0) break;
                 gen_count++;
-                break;
+                if (srv.max_checkpoints > 0 && model_has_recurrent_state(model) &&
+                    srv.checkpoint_interval_gen > 0 && gen_count % srv.checkpoint_interval_gen == 0)
+                    checkpoint_save(n_prompt + gen_count - 1);
+                checkpoint_rolling_update(n_prompt + gen_count - 1);
+                if (!ignore_eos && next == (int)tokenizer->eos_id) {
+                    stop_type = "eos";
+                    break;
+                }
+                token = next;
+                logits = server_model_forward(model, token, pos);
+                gen_written++;
             }
-
-            cJSON_AddBoolToObject(resp, "stop", 0);
-            char *rj2 = cJSON_PrintUnformatted(resp);
-            int send_rc = sse_send(sock, rj2, NULL);
-            free(rj2);
-            cJSON_Delete(resp);
-            if (send_rc < 0) {
-                fprintf(stderr, "\n[server] /completion stream: send failed\n");
-                break;
-            }
-
-            gen_count++;
-
-            /* Generation checkpoint */
-            if (srv.max_checkpoints > 0 && model_has_recurrent_state(model) &&
-                srv.checkpoint_interval_gen > 0 && gen_count % srv.checkpoint_interval_gen == 0) {
-                checkpoint_save(n_prompt + gen_count - 1); /* see GEN_CKPT_POS note */
-            }
-            /* Rolling checkpoint: time-based, independent of token interval */
-            checkpoint_rolling_update(n_prompt + gen_count - 1);
-
-            if (!ignore_eos && next == (int)tokenizer->eos_id) {
-                stop_type = "eos";
-                break;
-            }
-            token = next;
-            logits = server_model_forward(model, token, pos);
-            gen_written++;                      /* see KV_WRITTEN */
         }
 
         /* Rolling checkpoint deliberately NOT cleared here; see the note
@@ -5334,61 +5625,81 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
         }
 
         token = ptokens[n_prompt - 1];
-        for (int pos = n_prompt; pos < n_prompt + n_predict && logits_ns2; pos++) {
-            if (!client_alive(sock)) {
-                fprintf(stderr, "\n[server] /completion non-stream: client disconnected at pos %d\n", pos);
-                break;
-            }
-
-            server_gbnf_apply(&sg_llama, logits_ns2);
-            int next = sampler_sample(&sampler, logits_ns2, model->config.vocab_size);
-            server_gbnf_accept(&sg_llama, next);
-            debug_print_token(next);
-            static char qwen_buf4[64];
-            const char *piece;
-            if (srv.use_qwen_tok) {
-                qwen_tokenize_decode(&srv.qwen_enc, next, qwen_buf4, sizeof(qwen_buf4));
-                piece = qwen_buf4;
-            } else {
-                piece = tokenizer_decode(tokenizer, token, next);
-            }
-            if (!piece) piece = "";
-
-            gen_token_ids[gen_count] = next;
-            gen_count++;
-
-            /* Generation checkpoint */
-            if (srv.max_checkpoints > 0 && model_has_recurrent_state(model) &&
-                srv.checkpoint_interval_gen > 0 && gen_count % srv.checkpoint_interval_gen == 0) {
-                checkpoint_save(n_prompt + gen_count - 1); /* see GEN_CKPT_POS note */
-            }
-            /* Rolling checkpoint: time-based, independent of token interval */
-            checkpoint_rolling_update(n_prompt + gen_count - 1);
-
-            /* Check stop words (full match, no withholding) */
-            {
-                stop_action_t action;
-                stop_matcher_feed(&sm, piece, 0, &action);
-                if (action == STOP_FULL) {
-                    stop_type = "word";
-                    stopping_word = stop_matcher_word(&sm);
-                    if (!stopping_word) stopping_word = "";
-                    gen_count--;
+        /* Batched speculative path (ngram-mod), CPU only. */
+        int spec_used = 0;
+        if (spec_enabled && logits_ns2 && spec_n_match > 0 && spec_draft_max > 0 &&
+            server_spec_batched_ok(model)) {
+            spec_ns_ctx_t nctx;
+            memset(&nctx, 0, sizeof(nctx));
+            nctx.sock = sock; nctx.sm = &sm; nctx.tokenizer = tokenizer;
+            nctx.n_prompt = n_prompt; nctx.n_predict = n_predict;
+            nctx.ignore_eos = ignore_eos;
+            nctx.stop_type = &stop_type; nctx.stopping_word = &stopping_word;
+            nctx.gen_token_ids = gen_token_ids;
+            server_spec_ctx_t sctx;
+            memset(&sctx, 0, sizeof(sctx));
+            sctx.sock = sock; sctx.model = model; sctx.tokenizer = tokenizer;
+            sctx.sampler = &sampler; sctx.sg = &sg_llama;
+            sctx.ptokens = ptokens; sctx.n_prompt = n_prompt;
+            sctx.max_tokens = n_predict; sctx.ignore_eos = ignore_eos;
+            sctx.emit_ctx = &nctx; sctx.emit = spec_ns_emit;
+            server_generate_spec_batched(&sctx, logits_ns2, spec_n_match, spec_draft_min,
+                                         spec_draft_max, &gen_written_cn);
+            gen_count = sctx.gen_count;
+            spec_used = 1;
+            if (strcmp(stop_type, "none") == 0 && gen_count >= n_predict)
+                stop_type = "limit";
+            /* gen_token_ids beyond gen_count may hold stale entries from a
+             * previous choice; the response only reads gen_count entries. */
+        }
+        if (!spec_used) {
+            for (int pos = n_prompt; pos < n_prompt + n_predict && logits_ns2; pos++) {
+                if (!client_alive(sock)) {
+                    fprintf(stderr, "\n[server] /completion non-stream: client disconnected at pos %d\n", pos);
+                    break;
                 }
+                server_gbnf_apply(&sg_llama, logits_ns2);
+                int next = sampler_sample(&sampler, logits_ns2, model->config.vocab_size);
+                server_gbnf_accept(&sg_llama, next);
+                debug_print_token(next);
+                static char qwen_buf4[64];
+                const char *piece;
+                if (srv.use_qwen_tok) {
+                    qwen_tokenize_decode(&srv.qwen_enc, next, qwen_buf4, sizeof(qwen_buf4));
+                    piece = qwen_buf4;
+                } else {
+                    piece = tokenizer_decode(tokenizer, token, next);
+                }
+                if (!piece) piece = "";
+                gen_token_ids[gen_count] = next;
+                gen_count++;
+                if (srv.max_checkpoints > 0 && model_has_recurrent_state(model) &&
+                    srv.checkpoint_interval_gen > 0 && gen_count % srv.checkpoint_interval_gen == 0)
+                    checkpoint_save(n_prompt + gen_count - 1);
+                checkpoint_rolling_update(n_prompt + gen_count - 1);
+                {
+                    stop_action_t action;
+                    stop_matcher_feed(&sm, piece, 0, &action);
+                    if (action == STOP_FULL) {
+                        stop_type = "word";
+                        stopping_word = stop_matcher_word(&sm);
+                        if (!stopping_word) stopping_word = "";
+                        gen_count--;
+                    }
+                }
+                if (strcmp(stop_type, "word") == 0) break;
+                if (!ignore_eos && next == (int)tokenizer->eos_id) {
+                    stop_type = "eos";
+                    break;
+                }
+                if (server_gbnf_done(&sg_llama)) { stop_type = "stop"; break; }
+                if (gen_count >= n_predict) { stop_type = "limit"; break; }
+                token = next;
+                logits_ns2 = server_model_forward(model, token, pos);
+                gen_written_cn++;                   /* see KV_WRITTEN */
+                if (getenv("PICOLM_LOGITS_DUMP"))
+                    dump_top_logits("LOGITS", logits_ns2, model->config.vocab_size, pos, 5);
             }
-            if (strcmp(stop_type, "word") == 0) break;
-
-            if (!ignore_eos && next == (int)tokenizer->eos_id) {
-                stop_type = "eos";
-                break;
-            }
-            if (server_gbnf_done(&sg_llama)) { stop_type = "stop"; break; }
-            if (gen_count >= n_predict) { stop_type = "limit"; break; }
-            token = next;
-            logits_ns2 = server_model_forward(model, token, pos);
-            gen_written_cn++;                   /* see KV_WRITTEN */
-            if (getenv("PICOLM_LOGITS_DUMP"))
-                dump_top_logits("LOGITS", logits_ns2, model->config.vocab_size, pos, 5);
         }
 
         /* Rolling checkpoint deliberately NOT cleared here; see the note
