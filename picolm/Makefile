@@ -887,6 +887,9 @@ check-iq5_k: test_iq5_k
 bench_iq5_k: tests/bench_iq5_k.c quant.c $(SGEMM_SRCS)
 	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ tests/bench_iq5_k.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp
 
+bench_batched_decode: tests/bench_batched_decode.c $(filter-out qprobe_picolm.c,$(MODEL_SRCS)) tools/q4probe/qprobe_picolm.c steer.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) tokenizer.c qwen_tokenize.c grammar.c gbnf.c cJSON.c csafetensors.c json.c safetensors.c spec_ngram.c
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ tests/bench_batched_decode.c $(filter-out qprobe_picolm.c,$(MODEL_SRCS)) tools/q4probe/qprobe_picolm.c steer.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) tokenizer.c qwen_tokenize.c grammar.c gbnf.c cJSON.c csafetensors.c json.c safetensors.c spec_ngram.c -lm -lpthread -fopenmp
+
 # Differential test for the row-interleaved (R4/R8) GEMVs. Synthetic groups +
 # the verified vec_dot_r4_q8_k_dequant_ref() oracle, so it needs no model and
 # runs in under a second. This is the gate for any change to a *_r4/_r8 dot:
