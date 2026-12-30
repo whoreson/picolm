@@ -3384,7 +3384,194 @@ int main(int argc, char **argv) {
         cli_rolling_checkpoint_last_ms = get_time_ms(); /* first update after interval */
     }
 
+    /* Batched speculative decode: one prefill_range forward verifies
+     * all draft positions at once (per-position logits), instead of one
+     * model_forward() per draft token. CPU only -- the GPU path is
+     * single-token only, so GPU-active runs keep the sequential spec
+     * loop below. PICOLM_SPEC_BATCHED=0 disables this path. */
+    int spec_batched_ok = 1;
+#ifdef PICOLM_GPU
+    if (model.gpu.kv_active && gpu_path == 1) spec_batched_ok = 0;
+#endif
+    if (getenv("PICOLM_SPEC_BATCHED") && !strcmp(getenv("PICOLM_SPEC_BATCHED"), "0"))
+        spec_batched_ok = 0;
     if (spec_type && strcmp(spec_type, "ngram-mod") == 0 &&
+        n_prompt > 0 && max_tokens > 0 &&
+        spec_ngram_n_match > 0 && spec_draft_max > 0 && spec_batched_ok) {
+        /* Emit one accepted token: grammar advance is done by the caller,
+         * this does decode/print, gen_buf capture, and SSM checkpoints. */
+#define SPEC_EMIT(sp_tok, sp_prev) do { \
+            const char *ds; static char spec_qwen_buf[64]; \
+            if (use_qwen_tok) { \
+                qwen_tokenize_decode(&qwen_enc, sp_tok, spec_qwen_buf, sizeof(spec_qwen_buf)); \
+                ds = spec_qwen_buf; \
+            } else ds = tokenizer_decode(&tokenizer, sp_prev, sp_tok); \
+            printf("%s", ds); fflush(stdout); \
+            { int plen = (int)strlen(ds); \
+              if (gen_buf_len + plen < max_tokens * 16 - 1) { \
+                  memcpy(gen_buf + gen_buf_len, ds, (size_t)plen); \
+                  gen_buf_len += plen; \
+              } } \
+            total_gen++; \
+            if (checkpoint_max > 0 && checkpoint_interval_gen > 0 && \
+                model_has_recurrent_state(&model) && cli_checkpoint_snapshot_size > 0 && \
+                total_gen % checkpoint_interval_gen == 0) \
+                cli_checkpoint_save(&model, checkpoint_max, start_pos + n_prompt + total_gen); \
+            cli_checkpoint_rolling_update(&model, start_pos + n_prompt + total_gen - 1, \
+                                          checkpoint_rolling_interval); \
+        } while (0)
+        spec_ngram_t spec;
+        int *ctx_tokens = NULL, *draft_buf = NULL, *logits_buf = NULL;
+        int ctx_len = n_prompt;
+        int spec_steps = 0, spec_drafted = 0, spec_accepted = 0, spec_forwards = 0;
+#ifdef PICOLM_GPU
+        int spec_gpu_path = gpu_path;
+#else
+        int spec_gpu_path = 0;
+#endif
+        static int ignore_eos = -1;
+        if (ignore_eos < 0) ignore_eos = getenv("PICOLM_IGNORE_EOS") ? 1 : 0;
+        if (spec_ngram_init(&spec, spec_ngram_n_match, spec_draft_max,
+                            spec_draft_min) == 0 &&
+            (ctx_tokens = (int *)malloc((size_t)total_steps * sizeof(int))) &&
+            (draft_buf = (int *)malloc((size_t)spec_draft_max * sizeof(int))) &&
+            (logits_buf = (float *)malloc((size_t)spec_draft_max *
+                                          (size_t)model.config.vocab_size * sizeof(float)))) {
+            memcpy(ctx_tokens, prompt_tokens, (size_t)n_prompt * sizeof(int));
+            spec_ngram_begin(&spec, prompt_tokens, n_prompt);
+            while (ctx_len < total_steps) {
+                int n_draft, stop = 0;
+                if (t_first_token == 0) t_first_token = get_time_ms();
+                n_draft = spec_ngram_draft(&spec, ctx_tokens, ctx_len, draft_buf);
+                if (n_draft > 0 && ctx_len + n_draft >= total_steps) {
+                    n_draft = total_steps - ctx_len - 1;
+                    if (n_draft <= 0) n_draft = 0;
+                }
+                if (n_draft == 0) {
+                    /* No draft: single-token generation from entry logits. */
+                    int next_tok;
+                    if (gbnf_active) gbnf_apply(&gbnf, logits, model.config.vocab_size);
+                    else             grammar_apply(&grammar, logits, model.config.vocab_size);
+                    if (gbnf_active && gbnf_is_complete(&gbnf)) break;
+                    next_tok = sampler_sample(&sampler, logits, model.config.vocab_size);
+                    ctx_tokens[ctx_len] = next_tok;
+                    if (gbnf_active) gbnf_accept_token(&gbnf, next_tok);
+                    else             grammar_advance(&grammar, &tokenizer, next_tok);
+                    SPEC_EMIT(next_tok, ctx_tokens[ctx_len - 1]);
+                    if (!ignore_eos && next_tok == (int)tokenizer.eos_id) break;
+                    if (gbnf_active ? gbnf_is_complete(&gbnf) : grammar_is_complete(&grammar)) break;
+                    logits = spec_forward(&model, next_tok, ctx_len, spec_gpu_path);
+                    spec_forwards++;
+                    ctx_len++;
+                    if (!logits) break;
+                    continue;
+                }
+                /* Position ctx_len is sampled from the entry logits;
+                 * the batched forward is only needed if that token is
+                 * accepted (it is the first draft token). */
+                {
+                    int sampled0;
+                    if (gbnf_active) gbnf_apply(&gbnf, logits, model.config.vocab_size);
+                    else             grammar_apply(&grammar, logits, model.config.vocab_size);
+                    if (gbnf_active && gbnf_is_complete(&gbnf)) break;
+                    sampled0 = sampler_sample(&sampler, logits, model.config.vocab_size);
+                    ctx_tokens[ctx_len] = sampled0;
+                    if (gbnf_active) gbnf_accept_token(&gbnf, sampled0);
+                    else             grammar_advance(&grammar, &tokenizer, sampled0);
+                    SPEC_EMIT(sampled0, ctx_tokens[ctx_len - 1]);
+                    if (!ignore_eos && sampled0 == (int)tokenizer.eos_id) break;
+                    if (sampled0 != draft_buf[0]) {
+                        logits = spec_forward(&model, sampled0, ctx_len, spec_gpu_path);
+                        spec_forwards++;
+                        ctx_len++;
+                        spec_ngram_accept(&spec, 1, n_draft);
+                        spec_accepted += 1;
+                        if (!logits) break;
+                        continue;
+                    }
+                }
+                /* All draft positions in one batched forward. */
+                spec_steps++;
+                spec_drafted += n_draft;
+                if (model_forward_prefill_logits(&model, draft_buf, n_draft,
+                                                 ctx_len, logits_buf) != 0) {
+                    /* Fall back to a single forward for draft[0]. */
+                    logits = spec_forward(&model, draft_buf[0], ctx_len, spec_gpu_path);
+                    spec_forwards++;
+                    ctx_len++;
+                    if (!logits) break;
+                    continue;
+                }
+                {
+                    int n_accepted = 1; /* draft[0], accepted above */
+                    int rejected = 0;
+                    for (int i = 1; i < n_draft; i++) {
+                        /* logits_buf[i-1] is the forward at position
+                         * ctx_len + i - 1, predicting token ctx_len + i. */
+                        float *cur = logits_buf + (size_t)(i - 1) * (size_t)model.config.vocab_size;
+                        int sampled;
+                        if (gbnf_active) gbnf_apply(&gbnf, cur, model.config.vocab_size);
+                        else             grammar_apply(&grammar, cur, model.config.vocab_size);
+                        if (gbnf_active && gbnf_is_complete(&gbnf)) { stop = 1; break; }
+                        sampled = sampler_sample(&sampler, cur, model.config.vocab_size);
+                        ctx_tokens[ctx_len + i] = sampled;
+                        if (gbnf_active) gbnf_accept_token(&gbnf, sampled);
+                        else             grammar_advance(&grammar, &tokenizer, sampled);
+                        SPEC_EMIT(sampled, ctx_tokens[ctx_len + i - 1]);
+                        if (!ignore_eos && sampled == (int)tokenizer.eos_id) { stop = 1; n_accepted = i + 1; break; }
+                        if (sampled != draft_buf[i]) {
+                            logits = spec_forward(&model, sampled, ctx_len + i, spec_gpu_path);
+                            spec_forwards++;
+                            n_accepted = i + 1;
+                            rejected = 1;
+                            break;
+                        }
+                        n_accepted = i + 1;
+                    }
+                    if (!stop && !rejected) {
+                        /* Post-draft token from the last batched position. */
+                        float *cur = logits_buf + (size_t)(n_draft - 1) * (size_t)model.config.vocab_size;
+                        int post_draft;
+                        if (gbnf_active) gbnf_apply(&gbnf, cur, model.config.vocab_size);
+                        else             grammar_apply(&grammar, cur, model.config.vocab_size);
+                        if (gbnf_active && gbnf_is_complete(&gbnf)) stop = 1;
+                        else {
+                            post_draft = sampler_sample(&sampler, cur, model.config.vocab_size);
+                            ctx_tokens[ctx_len + n_draft] = post_draft;
+                            if (gbnf_active) gbnf_accept_token(&gbnf, post_draft);
+                            else             grammar_advance(&grammar, &tokenizer, post_draft);
+                            SPEC_EMIT(post_draft, ctx_tokens[ctx_len + n_draft - 1]);
+                            n_accepted++;
+                            if (!ignore_eos && post_draft == (int)tokenizer.eos_id) stop = 1;
+                            else {
+                                logits = spec_forward(&model, post_draft, ctx_len + n_draft, spec_gpu_path);
+                                spec_forwards++;
+                                if (!logits) stop = 1;
+                            }
+                        }
+                    }
+                    ctx_len += n_accepted;
+                    spec_ngram_accept(&spec, n_accepted, n_draft);
+                    spec_accepted += n_accepted;
+                    if (stop) break;
+                    if (gbnf_active ? gbnf_is_complete(&gbnf) : grammar_is_complete(&grammar)) break;
+                }
+            }
+            fprintf(stderr, "Speculative (batched): %d steps, %d drafted, %d accepted (%.1f%% accept rate)\n",
+                    spec_steps, spec_drafted, spec_accepted,
+                    spec_drafted > 0 ? 100.0 * (double)spec_accepted / (double)spec_drafted : 0.0);
+            fprintf(stderr, "Effective: %d tokens in %d forward passes (%.2f passes/token)\n",
+                    total_gen, spec_forwards,
+                    total_gen > 0 ? (double)spec_forwards / (double)total_gen : 0.0);
+        } else {
+            fprintf(stderr, "WARNING: batched speculative setup failed (OOM); using plain loop\n");
+        }
+        spec_ngram_free(&spec);
+        free(ctx_tokens);
+        free(draft_buf);
+        free(logits_buf);
+#undef SPEC_EMIT
+    } else if (spec_type && strcmp(spec_type, "ngram-mod") == 0 &&
         n_prompt > 0 && max_tokens > 0 &&
         spec_ngram_n_match > 0 && spec_draft_max > 0) {
         /* Speculative (ngram-mod) generation. How the KV cache was

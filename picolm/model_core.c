@@ -7073,10 +7073,11 @@ static float *model_forward_prefill_spark25(model_t *m, const int *tokens, int n
  *
  * ================================================================ */
 
-float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, int start_pos,
+static float *model_forward_prefill_range_ex(model_t *m, const int *tokens, int n_tokens, int start_pos,
                                    volatile int *interrupt, int l_lo, int l_hi,
                                    int do_embed, int do_output,
-                                   const float *x_in, int x_in_stride, float *x_out);
+                                   const float *x_in, int x_in_stride, float *x_out,
+                                   int all_logits, float *out_logits);
 
 float *model_forward_prefill(model_t *m, const int *tokens, int n_tokens, int start_pos, volatile int *interrupt) {
     return model_forward_prefill_range(m, tokens, n_tokens, start_pos, interrupt,
@@ -7088,6 +7089,50 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
                                    volatile int *interrupt, int l_lo, int l_hi,
                                    int do_embed, int do_output,
                                    const float *x_in, int x_in_stride, float *x_out) {
+    return model_forward_prefill_range_ex(m, tokens, n_tokens, start_pos, interrupt,
+                                           l_lo, l_hi, do_embed, do_output,
+                                           x_in, x_in_stride, x_out, 0, NULL);
+}
+
+int model_forward_prefill_logits(model_t *m, const int *tokens, int n_tokens,
+                                 int start_pos, float *out_logits)
+{
+    if (!m || !tokens || !out_logits || n_tokens <= 0) return -1;
+    if (start_pos + n_tokens > m->config.max_seq_len) return -1;
+    if (n_tokens == 1) {
+        float *l = model_forward(m, tokens[0], start_pos);
+        if (!l) return -1;
+        memcpy(out_logits, l, (size_t)m->config.vocab_size * sizeof(float));
+        return 0;
+    }
+    /* Architectures whose batched prefill returns only last-position
+     * logits: fall back to per-token forwards, which are correct for
+     * every position. The standard Llama-family path below handles
+     * all_logits natively. */
+    if (m->config.is_gemma4 || m->config.is_qwen4 || m->config.is_gemma3n ||
+        m->config.is_muse_glimmer || m->config.is_falcon_h1 ||
+        m->config.is_hieronymus || m->config.is_daughter ||
+        m->config.is_deepseek2 || m->config.is_glm5 || m->config.is_gpt2 ||
+        m->config.is_gptneox || m->config.is_spark25 || m->config.is_ergo ||
+        m->config.is_deepseek41) {
+        for (int i = 0; i < n_tokens; i++) {
+            float *l = model_forward(m, tokens[i], start_pos + i);
+            if (!l) return -1;
+            memcpy(out_logits + (size_t)i * m->config.vocab_size, l,
+                   (size_t)m->config.vocab_size * sizeof(float));
+        }
+        return 0;
+    }
+    return model_forward_prefill_range_ex(m, tokens, n_tokens, start_pos, NULL,
+                                           0, m->config.n_layers - m->config.n_mtp_layers,
+                                           1, 1, NULL, 0, NULL, 1, out_logits) != NULL ? 0 : -1;
+}
+
+static float *model_forward_prefill_range_ex(model_t *m, const int *tokens, int n_tokens, int start_pos,
+                                   volatile int *interrupt, int l_lo, int l_hi,
+                                   int do_embed, int do_output,
+                                   const float *x_in, int x_in_stride, float *x_out,
+                                   int all_logits, float *out_logits) {
     /* Bounds check: truncate n_tokens if start_pos + n_tokens exceeds max_seq_len */
     if (start_pos + n_tokens > m->config.max_seq_len) {
         int orig = n_tokens;
@@ -8210,6 +8255,31 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
     }
 
     pp_report(n_tokens, c->n_layers);
+    if (all_logits && out_logits) {
+        /* Per-position logits: norm every row, then one batched head
+         * projection. out_logits[i] predicts the token at
+         * start_pos + i + 1. */
+        float *normed = (float *)malloc((size_t)n_tokens * (size_t)dim * sizeof(float));
+        if (!normed) { fprintf(stderr, "OOM: prefill all-logits\n"); free(buf); return NULL; }
+        for (int _bi = 0; _bi < n_tokens; _bi++) {
+            float *src = x_batch + (size_t)_bi * dim;
+            float *dst = normed + (size_t)_bi * dim;
+            if (s->output_norm_b) layernorm(dst, src, s->output_norm_w, s->output_norm_b, dim, c->rms_norm_eps);
+            else rmsnorm(dst, src, s->output_norm_w, dim, c->rms_norm_eps);
+        }
+        tensor_set_repacked(m->repack_used[1] ? m->repack_buffers[1] : NULL);
+#ifdef PICOLM_GPU
+        if (gpu_ok) tensor_set_gpu_tensor((picolm_gpu_tensor_t *)m->gpu.output, gpu_dev); else tensor_set_gpu_tensor(NULL, 0);
+#endif
+        matmul_batch(out_logits, normed, n_tokens, w->output, dim, c->vocab_size, w->type_output);
+        tensor_set_repacked(NULL);
+#ifdef PICOLM_GPU
+        tensor_set_gpu_tensor(NULL, 0);
+#endif
+        free(normed);
+        free(buf);
+        return s->logits;
+    }
     if (!do_output) {
         if (x_out) {
             for (int _bi = 0; _bi < n_tokens; _bi++)

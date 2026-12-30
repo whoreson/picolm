@@ -1532,6 +1532,16 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
                                    const float *x_in, int x_in_stride, float *x_out);
 float *model_forward_prefill(model_t *m, const int *tokens, int n_tokens, int start_pos, volatile int *interrupt);
 
+/* Batched forward that writes logits for EVERY position into
+ * out_logits[n_tokens][vocab_size] (position i predicts the token at
+ * start_pos + i + 1). Returns 0 on success, -1 on error. For
+ * architectures whose batched prefill only returns last-position
+ * logits, this falls back to per-token model_forward() calls.
+ * Used by batched speculative decoding, which must sample from every
+ * draft position, not just the last. */
+int model_forward_prefill_logits(model_t *m, const int *tokens, int n_tokens,
+                                 int start_pos, float *out_logits);
+
 /* ---- Gemma 4 (model_gemma4.c): self-contained load and forward ---- */
 int    gemma4_parse_meta(model_t *m);        /* from parse_gguf(): fills config from the gemma4.* keys */
 int    gemma4_load(model_t *m);              /* from model_load(): tensors, state, KV cache */
