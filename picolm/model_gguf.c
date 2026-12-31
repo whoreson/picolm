@@ -762,6 +762,7 @@ const char *gguf_type_name(uint32_t type) {
         case 338: return "iq3_k_r4";
         case 139: return "iq4_k";
         case 339: return "iq4_k_r4";
+        case 340: return "iq5_k_r4";
         case 140: return "iq5_k";
         case 141: return "iq6_k";
         case 220: return "iq4_nl_r4";
@@ -1236,6 +1237,8 @@ int model_dump_tensor(const char *path, const char *spec) {
             case GGUF_TYPE_Q5_K: bpr = n / 256 * sizeof(block_q5_K); break;
             case GGUF_TYPE_Q6_K: bpr = n / 256 * sizeof(block_q6_K); break;
             case GGUF_TYPE_IQ6_K: bpr = n / 256 * sizeof(block_iq6_k); break;
+            case GGUF_TYPE_IQ5_K: bpr = n / 256 * sizeof(block_iq5_k); break;
+            case GGUF_TYPE_IQ5_K_R4: bpr = n / 256 * sizeof(block_iq5_k_r4) / 4; break;
             case GGUF_TYPE_Q6_0: bpr = n / 32 * sizeof(block_q6_0); break;
             case GGUF_TYPE_IQ4_NL: bpr = n / 32 * sizeof(block_iq4_nl); break;
             case GGUF_TYPE_MXFP4:  bpr = n / 32 * sizeof(block_mxfp4); break;
@@ -1288,6 +1291,11 @@ int model_dump_tensor(const char *path, const char *spec) {
                 const uint8_t *gp = addr + base + t_offset +
                                     (uint64_t)(row / 8) * bpr * 8;
                 dequantize_row_iq4_xs_r8_single(gp, f, (int)n, row % 8);
+            }
+            else if (t_type == GGUF_TYPE_IQ5_K_R4) {
+                const uint8_t *gp = addr + base + t_offset +
+                                    (uint64_t)(row / 4) * bpr * 4;
+                dequantize_row_iq5_k_r4_single((const block_iq5_k_r4 *)gp, f, (int)n, row % 4);
             }
             else dequantize_row(rowp, f, (int)n, (gguf_type_t)t_type);
             printf("DUMP %s[%ld] n=%zu:", tname, row, n);

@@ -815,6 +815,7 @@ typedef enum {
     GGUF_TYPE_IQ2_K_R4  = 337, /* 4-row interleaved IQ2_K (repacked, AVX-512/AVX2 target) */
     GGUF_TYPE_IQ3_K_R4  = 338, /* 4-row interleaved IQ3_K (repacked, AVX-512/AVX2 target) */
     GGUF_TYPE_IQ4_K_R4  = 339, /* 4-row interleaved IQ4_K (repacked, AVX-512/AVX2 target) */
+    GGUF_TYPE_IQ5_K_R4  = 340, /* 4-row interleaved IQ5_K (repacked, AVX2 target) */
     GGUF_TYPE_Q1_0       = 41,  /* 1-bit sign + scale, 128 values/block */
     GGUF_TYPE_Q2_0       = 42,  /* 2-bit values + scale, 128 values/block */
     GGUF_TYPE_Q6_0       = 133, /* 6-bit values + FP16 scale, 32 values/block (legacy GGML) */
@@ -915,6 +916,7 @@ static inline int gguf_type_rows_per_block(gguf_type_t type) {
     case GGUF_TYPE_IQ2_K_R4:
     case GGUF_TYPE_IQ3_K_R4:
     case GGUF_TYPE_IQ4_K_R4:
+    case GGUF_TYPE_IQ5_K_R4:
     case GGUF_TYPE_IQ4_NL_R4:
     case GGUF_TYPE_IQ3_XXS_R4:
     case GGUF_TYPE_Q4_K_R4:
@@ -1640,6 +1642,34 @@ typedef struct PICOLM_PACKED_ATTR {
 } block_iq5_k;               /* 176 bytes */
 #pragma pack(pop)
 
+/* IQ5_K_R4 block (GGUF type 340): 4 rows of IQ5_K repacked together.
+ * Size = 4 * sizeof(block_iq5_k) = 704 bytes. Layout from
+ * ik_llama.cpp ggml-common.h / repack_iq5_k():
+ *   d[4]:        FP16 global scales, one per row
+ *   extra[8]:    LUT selection: extra[k] bit ib = first-half (dl1)
+ *                flag for row k, 32-value subblock ib; extra[k+4]
+ *                bit ib = second-half (dl2) flag
+ *   scales_h[16]: 2 bits per scale, index is = 8*ib + k (+4 for dl2),
+ *                field scales_h[is%16] >> 2*(is/16) & 3
+ *   scales_l[32]: 4-bit magnitude scales, scales_l[is%32] >> 4*(is/32) & 0xf
+ *   qs[512]:     per 32-value subblock ib, 64 bytes: row k's 4 bytes
+ *                at 64*ib+4*k+i (positions i and i+8), +16 (i+16, i+24),
+ *                +32 (i+4, i+12), +48 (i+20, i+28); low nibble = first
+ *                position, high nibble = second
+ *   qh[128]:     per subblock, byte 16*ib+4*k+i packs the 5th bits for
+ *                positions i, i+8, i+16, i+24, i+4, i+12, i+20, i+28
+ *                in bits 0..7 respectively. */
+#pragma pack(push, 1)
+typedef struct PICOLM_PACKED_ATTR {
+    uint16_t d[4];
+    uint8_t  extra[8];
+    uint8_t  scales_h[16];
+    uint8_t  scales_l[32];
+    uint8_t  qs[512];
+    uint8_t  qh[128];
+} block_iq5_k_r4;            /* 704 bytes = 4 * 176 */
+#pragma pack(pop)
+
 /* IQ6_K non-linear LUT: 64 entries, uint8 offset by +128.
  * iq6nl_lut[q] - 128 gives the signed dequantized value for index q (0..63). */
 extern const uint8_t iq6nl_lut[64];
@@ -2147,6 +2177,13 @@ float vec_dot_iq5_k_q8_k(const void *vx, const void *wy, int n);
 void vec_dot_iq5_k_q8_k_avx2(const void *vx, const void *wy, int n, float *out);
 void vec_dot_iq5_k_q8_k_avx512(const void *vx, const void *wy, int n, float *out);
 void vec_dot_iq5_k_q8_k_neon(const void *vx, const void *wy, int n, float *out);
+/* IQ5_K_R4 (GGUF type 340): 4-row interleaved IQ5_K. */
+void dequantize_row_iq5_k_r4_single(const block_iq5_k_r4 *x, float *dst, int n, int row);
+void dequantize_row_iq5_k_r4(const void *src, float *dst, int n);
+void vec_dot_iq5_k_r4_q8_k_avx2(const void *vx, const void *wy, int n, float *out, int nrows);
+void vec_dot_iq5_k_r4_q8_k_batch4(const void *vx, const void *vy, int n, float *out);
+int sgemm_iq5_k_r4_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy,
+                             float *out, size_t bs, int ith, int nth);
 void quantize_row_iq5_k(const float *x, void *y, int n);
 int sgemm_iq5_k_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy,
                            float *out, size_t bs, int ith, int nth);

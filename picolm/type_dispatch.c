@@ -177,6 +177,11 @@ static void gemv_iq4_k_r4(const void *w, const void *a, int n, float *out, int n
     vec_dot_iq4_k_r4_q8_k_batch4(w, a, n, out);
 }
 
+static void gemv_iq5_k_r4(const void *w, const void *a, int n, float *out, int nrows) {
+    (void)nrows;
+    vec_dot_iq5_k_r4_q8_k_batch4(w, a, n, out);
+}
+
 static void gemv_iq4_nl_r4(const void *w, const void *a, int n, float *out, int nrows) {
     (void)nrows;
     vec_dot_iq4_nl_r4_q8_0_batch4(w, a, n, out);
@@ -701,6 +706,22 @@ PICOLM_ALIGNED8 const type_info_t type_info_table[] = {
 #endif
         .has_qgemm_d = 0,
         .fn_dequant_single = (type_dequant_single_fn)dequantize_row_iq4_k_r4_single,
+        .needs_qx = 1,
+        .use_repacked = 0,
+        .has_dual_scalar_path = 0,
+    },
+    [GGUF_TYPE_IQ5_K_R4] = {
+        .act_fmt = ACT_FMT_Q8_K,
+        .rows_per_block = 4,
+        .fn_gemv = gemv_iq5_k_r4,
+#if defined(__AVX2__)
+        .fn_gemm = sgemm_iq5_k_r4_q8_k_best,
+#else
+        /* No ARM GEMM yet: scalar dequant GEMV path only. */
+        .fn_gemm = NULL,
+#endif
+        .has_qgemm_d = 0,
+        .fn_dequant_single = (type_dequant_single_fn)dequantize_row_iq5_k_r4_single,
         .needs_qx = 1,
         .use_repacked = 0,
         .has_dual_scalar_path = 0,
