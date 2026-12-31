@@ -884,6 +884,11 @@ test_iq5_k: tests/test_iq5_k.c quant.c $(SGEMM_SRCS)
 check-iq5_k: test_iq5_k
 	./test_iq5_k
 
+test_iq5_k_r4: tests/test_iq5_k_r4.c quant.c $(SGEMM_SRCS)
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ tests/test_iq5_k_r4.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp
+check-iq5_k_r4: test_iq5_k_r4
+	./test_iq5_k_r4
+
 bench_iq5_k: tests/bench_iq5_k.c quant.c $(SGEMM_SRCS)
 	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ tests/bench_iq5_k.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp
 

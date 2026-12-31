@@ -1110,6 +1110,7 @@ case GGUF_TYPE_Q4_0_R8:  dequantize_row_q4_0_r8(src, dst, n); break;
         case GGUF_TYPE_IQ4_K:    dequantize_row_iq4_k(src, dst, n); break;
         case GGUF_TYPE_IQ4_K_R4: dequantize_row_iq4_k_r4(src, dst, n); break;
         case GGUF_TYPE_IQ5_K:    dequantize_row_iq5_k(src, dst, n); break;
+        case GGUF_TYPE_IQ5_K_R4: dequantize_row_iq5_k_r4(src, dst, n); break;
         case GGUF_TYPE_IQ6_K:    dequantize_row_iq6_k(src, dst, n); break;
         case GGUF_TYPE_Q6_K_R4:  dequantize_row_q6_K_R4(src, dst, n); break;
         case GGUF_TYPE_Q4_K_R4:  dequantize_row_q4_k_r4(src, dst, n); break;
@@ -1174,6 +1175,7 @@ int gguf_type_block_size(gguf_type_t type) {
         case GGUF_TYPE_IQ4_K:    return 256;  /* QK_K values per row */
         case GGUF_TYPE_IQ4_K_R4: return 256;  /* QK_K values per row */
         case GGUF_TYPE_IQ5_K:    return 256;  /* QK_K values per row */
+        case GGUF_TYPE_IQ5_K_R4: return 256;  /* QK_K values per row */
         case GGUF_TYPE_IQ6_K:    return 256;  /* QK_K values per row */
         case GGUF_TYPE_Q5_0:  return 32;
         case GGUF_TYPE_Q5_1:  return 32;
@@ -1230,6 +1232,7 @@ int gguf_type_quant_size(gguf_type_t type) {
         case GGUF_TYPE_IQ4_K:    return (int)sizeof(block_iq4_k);     /* 144: single row */
         case GGUF_TYPE_IQ4_K_R4: return (int)sizeof(block_iq4_k_r4);  /* 576: 4 rows interleaved */
         case GGUF_TYPE_IQ5_K:    return (int)sizeof(block_iq5_k);     /* 176: single row */
+        case GGUF_TYPE_IQ5_K_R4: return (int)sizeof(block_iq5_k_r4);  /* 704: 4 rows interleaved */
         case GGUF_TYPE_IQ6_K:    return (int)sizeof(block_iq6_k);     /* 212: single row */
         case GGUF_TYPE_Q5_0:  return 22;
         case GGUF_TYPE_Q5_1:  return 24;
@@ -1286,6 +1289,10 @@ size_t gguf_type_row_size(gguf_type_t type, int n) {
     /* IQ4_K_R4: 4 rows per block. Each block = 568 bytes, covers 4 rows x 256 values. */
     if (type == GGUF_TYPE_IQ4_K_R4) {
         return (size_t)sizeof(block_iq4_k_r4) * (size_t)(n / QK_K) / 4;
+    }
+    /* IQ5_K_R4: 4 rows per block. Each block = 704 bytes, covers 4 rows x 256 values. */
+    if (type == GGUF_TYPE_IQ5_K_R4) {
+        return (size_t)sizeof(block_iq5_k_r4) * (size_t)(n / QK_K) / 4;
     }
     /* Q4_K_R4: 4 rows per block. Each block = 576 bytes, covers 4 rows x 256 values. */
     if (type == GGUF_TYPE_Q4_K_R4) {
@@ -8530,6 +8537,14 @@ case GGUF_TYPE_Q4_0_R8: {
             free(iq4_tmp);
             return result;
         }
+        case GGUF_TYPE_IQ5_K_R4: {
+            /* IQ5_K_R4: 4-row interleaved. Fallback: dequantize row 0, then f32 dot. */
+            float *iq5_tmp = (float *)malloc((size_t)n * sizeof(float));
+            dequantize_row_iq5_k_r4_single((const block_iq5_k_r4 *)src, iq5_tmp, n, 0);
+            float result = vec_dot_f32_f32(iq5_tmp, x, n);
+            free(iq5_tmp);
+            return result;
+        }
         case GGUF_TYPE_Q4_K_R4: {
             /* Q4_K_R4: 4-row interleaved. Fallback: dequantize row 0, then f32 dot. */
             float q4k_tmp[1024];
@@ -10519,6 +10534,42 @@ void dequantize_row_iq4_k_r4(const void *src, float *dst, int n) {
     dequantize_row_iq4_k_r4_single((const block_iq4_k_r4 *)src, dst, n, 0);
 }
 
+/* ================================================================
+ * IQ5_K_R4: 4-row interleaved IQ5_K
+ * GGUF type 340. Ported from ik_llama.cpp iqk_quantize.cpp
+ * dequantize_row_iq5_k_r4 (single-row extraction).
+ * ================================================================ */
+void dequantize_row_iq5_k_r4_single(const block_iq5_k_r4 *x, float *dst, int n, int row) {
+    const int nblock = n / QK_K;
+    for (int ibl = 0; ibl < nblock; ++ibl) {
+        const float d = fp16_to_fp32_lookup(x[ibl].d[row]);
+        for (int ib = 0; ib < QK_K / 32; ++ib) {
+            int is = 8 * ib + row;
+            float dl1 = d * ((((x[ibl].scales_l[is % 32] >> (4 * (is / 32))) & 0xf) |
+                              (((x[ibl].scales_h[is % 16] >> (2 * (is / 16))) & 3) << 4)) - 32);
+            is += 4;
+            float dl2 = d * ((((x[ibl].scales_l[is % 32] >> (4 * (is / 32))) & 0xf) |
+                              (((x[ibl].scales_h[is % 16] >> (2 * (is / 16))) & 3) << 4)) - 32);
+            const int8_t *values1 = iq5nl_values + (x[ibl].extra[row + 0] & (1 << ib) ? 32 : 0);
+            const int8_t *values2 = iq5nl_values + (x[ibl].extra[row + 4] & (1 << ib) ? 32 : 0);
+            for (int i = 0; i < 4; ++i) {
+                dst[QK_K * ibl + 32 * ib + i +  0] = dl1 * values1[(x[ibl].qs[64 * ib + 4 * row + i +  0] & 0xf) | (((x[ibl].qh[16 * ib + 4 * row + i] >> 0) & 1) << 4)];
+                dst[QK_K * ibl + 32 * ib + i +  8] = dl1 * values1[(x[ibl].qs[64 * ib + 4 * row + i +  0] >>  4) | (((x[ibl].qh[16 * ib + 4 * row + i] >> 1) & 1) << 4)];
+                dst[QK_K * ibl + 32 * ib + i + 16] = dl2 * values2[(x[ibl].qs[64 * ib + 4 * row + i + 16] & 0xf) | (((x[ibl].qh[16 * ib + 4 * row + i] >> 2) & 1) << 4)];
+                dst[QK_K * ibl + 32 * ib + i + 24] = dl2 * values2[(x[ibl].qs[64 * ib + 4 * row + i + 16] >>  4) | (((x[ibl].qh[16 * ib + 4 * row + i] >> 3) & 1) << 4)];
+                dst[QK_K * ibl + 32 * ib + i +  4] = dl1 * values1[(x[ibl].qs[64 * ib + 4 * row + i + 32] & 0xf) | (((x[ibl].qh[16 * ib + 4 * row + i] >> 4) & 1) << 4)];
+                dst[QK_K * ibl + 32 * ib + i + 12] = dl1 * values1[(x[ibl].qs[64 * ib + 4 * row + i + 32] >>  4) | (((x[ibl].qh[16 * ib + 4 * row + i] >> 5) & 1) << 4)];
+                dst[QK_K * ibl + 32 * ib + i + 20] = dl2 * values2[(x[ibl].qs[64 * ib + 4 * row + i + 48] & 0xf) | (((x[ibl].qh[16 * ib + 4 * row + i] >> 6) & 1) << 4)];
+                dst[QK_K * ibl + 32 * ib + i + 28] = dl2 * values2[(x[ibl].qs[64 * ib + 4 * row + i + 48] >>  4) | (((x[ibl].qh[16 * ib + 4 * row + i] >> 7) & 1) << 4)];
+            }
+        }
+    }
+}
+
+void dequantize_row_iq5_k_r4(const void *src, float *dst, int n) {
+    dequantize_row_iq5_k_r4_single((const block_iq5_k_r4 *)src, dst, n, 0);
+}
+
 /* IQ4_K_R4 x Q8_K scalar vec_dot (single row) */
 float vec_dot_iq4_k_r4_q8_k(const void *vx, const void *vy, int n) {
     const block_iq4_k_r4 *x = (const block_iq4_k_r4 *)vx;
@@ -11007,6 +11058,18 @@ void vec_dot_iq4_k_r4_q8_k_batch4(const void *vx, const void *vy, int n, float *
         free(w_tmp);
         free(a_tmp);
     }
+#endif
+}
+
+/* IQ5_K_R4 x Q8_K batched GEMV: 4 weight rows x 1 activation row.
+ * out: 4 output floats. n must be multiple of 256. */
+void vec_dot_iq5_k_r4_q8_k_batch4(const void *vx, const void *vy, int n, float *out) {
+#if defined(PICOLM_AVX2) && !defined(PICOLM_FORCE_SCALAR)
+    vec_dot_iq5_k_r4_q8_k_avx2(vx, vy, n, out, 4);
+#else
+    vec_dot_r4_q8_k_dequant_ref(vx, vy, n, out, 4,
+        (void (*)(const void *, float *, int, int))dequantize_row_iq5_k_r4_single,
+        sizeof(block_iq5_k_r4));
 #endif
 }
 
