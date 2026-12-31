@@ -391,6 +391,8 @@ int picolm_gpu_expert_mlp_dev(picolm_gpu_tensor_t *gate, picolm_gpu_tensor_t *up
 
 
 void *picolm_gpu_alloc_device(size_t bytes, int device);
+/* Release a pointer from picolm_gpu_alloc_device(). Safe on NULL. */
+void picolm_gpu_free_device(void *p);
 /* Device memory set to value (zero-fill). Returns 1 on success. */
 int picolm_gpu_device_memset(void *dev_ptr, int value, size_t bytes, int device);
 /* Upload a host int32 array to device. Returns device pointer or NULL. */

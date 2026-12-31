@@ -7610,7 +7610,15 @@ after_qkv:
  * Large prompts are split into ubatches of ~PICOLM_UBATCH tokens (default 1024).
  * Each ubatch goes through all layers; KV cache is incrementally built.
  * Falls back to model_forward_prefill() if pipeline not ready. */
-float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, int start_pos, volatile int *interrupt) {
+/* all_logits: when non-zero, write logits for every position into
+ * out_logits[n_tokens][vocab_size] (position i predicts the token at
+ * start_pos + i + 1) and return s->logits for the last position, as
+ * model_forward_prefill_logits() does on CPU. The ubatch loop is
+ * unchanged; only the epilogue differs (per-ubatch D2H + GPU lm_head
+ * instead of the single last-token D2H + host matmul). */
+static float *model_forward_prefill_gpu_impl(model_t *m, const int *tokens, int n_tokens, int start_pos, volatile int *interrupt,
+                                              int all_logits, float *out_logits) {
+    if (all_logits && !out_logits) return NULL;
     if (m->config.is_gemma4) return gemma4_forward_prefill_gpu(m, tokens, n_tokens, start_pos);
     /* PICOLM_ATTN_PREFILL_CPU: the GPU prefill ubatch loop has no per-layer
      * CPU fallback for attention layers (unlike SSM which has hybrid fallback).
@@ -7814,6 +7822,43 @@ float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, in
                             this_ubatch > 0 ? (t1 - _pw0) / this_ubatch : 0.0);
                 }
             }
+            if (all_logits) {
+                /* Per-ubatch logits: D2H this ubatch's hidden states,
+                 * rmsnorm each row on host, GPU lm_head over the chunk.
+                 * bx rows are xb_stride apart; normed rows are packed dim.
+                 * Muse-Glimmer logit scale/softcap applied per row. */
+                float *host_x = (float *)malloc((size_t)this_ubatch * dim * sizeof(float));
+                float *normed = (float *)malloc((size_t)this_ubatch * dim * sizeof(float));
+                if (!host_x || !normed) { free(host_x); free(normed); free(host_embd); return NULL; }
+                picolm_gpu_sync(gpu_dev);
+                for (int bi = 0; bi < this_ubatch; bi++)
+                    picolm_gpu_memcpy(host_x + (size_t)bi * dim, bx + (size_t)bi * xb_stride,
+                                       dim * sizeof(float), -1, gpu_dev);
+                for (int bi = 0; bi < this_ubatch; bi++) {
+                    float *src = host_x + (size_t)bi * dim, *dst = normed + (size_t)bi * dim;
+                    if (s->output_norm_b) layernorm(dst, src, s->output_norm_w, s->output_norm_b, dim, c->rms_norm_eps);
+                    else rmsnorm(dst, src, s->output_norm_w, dim, c->rms_norm_eps);
+                }
+                float *normed_dev = picolm_gpu_alloc_device((size_t)this_ubatch * dim * sizeof(float), gpu_dev);
+                if (!normed_dev) { free(host_x); free(normed); free(host_embd); return NULL; }
+                picolm_gpu_memcpy(normed_dev, normed, (size_t)this_ubatch * dim * sizeof(float), 1, gpu_dev);
+                float *out_dev = picolm_gpu_alloc_device((size_t)this_ubatch * c->vocab_size * sizeof(float), gpu_dev);
+                if (!out_dev) { picolm_gpu_free_device(normed_dev); free(host_x); free(normed); free(host_embd); return NULL; }
+                tensor_set_gpu_tensor((picolm_gpu_tensor_t *)gw->output, gpu_dev);
+                int ok = picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gw->output, out_dev, normed_dev,
+                                               this_ubatch, gpu_dev, 0, dim);
+                tensor_set_repacked(NULL);
+                tensor_set_gpu_tensor(NULL, 0);
+                picolm_gpu_free_device(normed_dev);
+                if (!ok) { picolm_gpu_free_device(out_dev); free(host_x); free(normed); free(host_embd); return NULL; }
+                picolm_gpu_memcpy(out_logits + (size_t)offset * c->vocab_size, out_dev,
+                                  (size_t)this_ubatch * c->vocab_size * sizeof(float), -1, gpu_dev);
+                picolm_gpu_free_device(out_dev);
+                if (c->is_muse_glimmer)
+                    for (int bi = 0; bi < this_ubatch; bi++)
+                        mg_apply_logits_scale_softcap(c, out_logits + ((size_t)offset + bi) * c->vocab_size);
+                free(host_x); free(normed);
+            }
             last_ubatch_size = this_ubatch;
             offset += this_ubatch;
         }
@@ -7823,8 +7868,10 @@ float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, in
     /* 3. Final rmsnorm + sync + D2H + host lm_head matmul
      * After the last ubatch, bx[0..last_ubatch_size-1] holds the hidden
      * states for the last ubatch's tokens. The very last token is at
-     * bx[last_ubatch_size - 1] (0-indexed within the ubatch). */
-    {
+     * bx[last_ubatch_size - 1] (0-indexed within the ubatch).
+     * all_logits: per-ubatch logits were already written above; skip the
+     * last-token D2H (the KV flush below still runs). */
+    if (!all_logits) {
         float *last_x = bx + (size_t)(last_ubatch_size - 1) * xb_stride;
         picolm_gpu_sync(gpu_dev);
         /* Try mapped memory first (bypasses broken D2H on RADV/KAVERI) */
@@ -7886,12 +7933,14 @@ float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, in
         }
     }
 
-    tensor_set_gpu_tensor((picolm_gpu_tensor_t *)gw->output, gpu_dev);
-    matmul(s->logits, s->x, w->output, dim, c->vocab_size, w->type_output);
-    tensor_set_repacked(NULL);
-    tensor_set_gpu_tensor(NULL, 0);
-    /* Muse-Glimmer: logit_scale + tanh softcap. */
-    if (c->is_muse_glimmer) mg_apply_logits_scale_softcap(c, s->logits);
+    if (!all_logits) {
+        tensor_set_gpu_tensor((picolm_gpu_tensor_t *)gw->output, gpu_dev);
+        matmul(s->logits, s->x, w->output, dim, c->vocab_size, w->type_output);
+        tensor_set_repacked(NULL);
+        tensor_set_gpu_tensor(NULL, 0);
+        /* Muse-Glimmer: logit_scale + tanh softcap. */
+        if (c->is_muse_glimmer) mg_apply_logits_scale_softcap(c, s->logits);
+    }
 
     /* Note: SSM state sync is no longer needed here. During GPU prefill,
      * ssm_prefill_layer_gpu updates ssm_state_dev directly. The CPU
@@ -7925,6 +7974,16 @@ float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, in
     }
 
     return s->logits;
+}
+
+float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, int start_pos, volatile int *interrupt) {
+    return model_forward_prefill_gpu_impl(m, tokens, n_tokens, start_pos, interrupt, 0, NULL);
+}
+
+int model_forward_prefill_logits_gpu(model_t *m, const int *tokens, int n_tokens, int start_pos, float *out_logits) {
+    if (!m || !tokens || !out_logits || n_tokens <= 0) return -1;
+    if (m->config.is_gemma4) return -1; /* Gemma-4 batched prefill has no all-logits epilogue yet */
+    return model_forward_prefill_gpu_impl(m, tokens, n_tokens, start_pos, NULL, 1, out_logits) ? 0 : -1;
 }
 
 void picolm_ssm_state_sync_to_device(model_t *m, int device) {

@@ -3384,15 +3384,12 @@ int main(int argc, char **argv) {
         cli_rolling_checkpoint_last_ms = get_time_ms(); /* first update after interval */
     }
 
-    /* Batched speculative decode: one prefill_range forward verifies
-     * all draft positions at once (per-position logits), instead of one
-     * model_forward() per draft token. CPU only -- the GPU path is
-     * single-token only, so GPU-active runs keep the sequential spec
-     * loop below. PICOLM_SPEC_BATCHED=0 disables this path. */
+    /* Batched speculative decode: one batched forward verifies all draft
+     * positions at once (per-position logits), instead of one forward
+     * per draft token. CPU uses model_forward_prefill_logits(); GPU-active
+     * runs use model_forward_prefill_logits_gpu() (same ubatch loop,
+     * GPU lm_head). PICOLM_SPEC_BATCHED=0 disables this path. */
     int spec_batched_ok = 1;
-#ifdef PICOLM_GPU
-    if (model.gpu.kv_active && gpu_path == 1) spec_batched_ok = 0;
-#endif
     if (getenv("PICOLM_SPEC_BATCHED") && !strcmp(getenv("PICOLM_SPEC_BATCHED"), "0"))
         spec_batched_ok = 0;
     if (spec_type && strcmp(spec_type, "ngram-mod") == 0 &&
@@ -3493,8 +3490,16 @@ int main(int argc, char **argv) {
                 /* All draft positions in one batched forward. */
                 spec_steps++;
                 spec_drafted += n_draft;
-                if (model_forward_prefill_logits(&model, draft_buf, n_draft,
-                                                 ctx_len, logits_buf) != 0) {
+#ifdef PICOLM_GPU
+                int batched_ok;
+                if (model.gpu.kv_active && spec_gpu_path == 1)
+                    batched_ok = model_forward_prefill_logits_gpu(&model, draft_buf, n_draft, ctx_len, logits_buf) == 0;
+                else
+                    batched_ok = model_forward_prefill_logits(&model, draft_buf, n_draft, ctx_len, logits_buf) == 0;
+#else
+                int batched_ok = model_forward_prefill_logits(&model, draft_buf, n_draft, ctx_len, logits_buf) == 0;
+#endif
+                if (!batched_ok) {
                     /* Fall back to a single forward for draft[0]. */
                     logits = spec_forward(&model, draft_buf[0], ctx_len, spec_gpu_path);
                     spec_forwards++;

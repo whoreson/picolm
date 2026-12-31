@@ -1557,6 +1557,9 @@ void   gemma4_free(model_t *m);
  * Returns pointer to logits[vocab_size] on host. */
 float *model_forward_gpu(model_t *m, int token, int pos);
 float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, int start_pos, volatile int *interrupt);
+/* GPU all-logits prefill: like model_forward_prefill_logits() but on the
+ * GPU pipeline. Returns 0 on success. */
+int model_forward_prefill_logits_gpu(model_t *m, const int *tokens, int n_tokens, int start_pos, float *out_logits);
 void picolm_ssm_state_sync_to_device(model_t *m, int device);
 void picolm_ssm_state_sync_to_host(model_t *m, int device);
 

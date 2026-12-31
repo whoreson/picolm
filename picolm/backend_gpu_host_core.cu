@@ -1184,6 +1184,10 @@ void *picolm_gpu_alloc_device(size_t bytes, int device) {
     return ptr;
 }
 
+extern "C" void picolm_gpu_free_device(void *p) {
+    if (p) gpuFree(p);
+}
+
 /* Device memory set to value. Uses gpuMemset (zero-fill). */
 extern "C"
 int picolm_gpu_device_memset(void *dev_ptr, int value, size_t bytes, int device) {

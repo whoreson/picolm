@@ -2585,7 +2585,7 @@ __device__ static inline float dequant_iq5_K(const void *blk, int i) {
     const int shift = 2 * (ib64 & 3);
     const uint8_t *qs_c = qs + ib64 * 32;
     const uint8_t *qh_c = qh + (ib64 >> 1) * 32;
-    const int sc;
+    int sc;
     if (g == 0)      sc = ((sl[2*ib64] & 0xf) | ((sh[ib64] << 4) & 0x30)) - 32;
     else if (g == 1) sc = ((sl[2*ib64] >> 4) | ((sh[ib64] << 2) & 0x30)) - 32;
     else if (g == 2) sc = ((sl[2*ib64+1] & 0xf) | ((sh[ib64] >> 0) & 0x30)) - 32;
