@@ -72,13 +72,20 @@ static int load_config_hieronymus(const char *model_dir, cJSON *cfg_json,
     int LE  = json_get_int(cJSON_GetObjectItem(cfg_json, "loop_end"), 0);
     int LT  = json_get_int(cJSON_GetObjectItem(cfg_json, "loop_times"), 1);
     int passes = json_get_int(cJSON_GetObjectItem(cfg_json, "layer_passes"), 0);
-    (void)passes;
+    int is_v3 = 0;
+    {
+        cJSON *mt = cJSON_GetObjectItem(cfg_json, "model_type");
+        if (mt && cJSON_IsString(mt) && strstr(mt->valuestring, "9.9")) is_v3 = 1;
+        cJSON *arch = cJSON_GetObjectItem(cfg_json, "arch");
+        if (arch && cJSON_IsString(arch) && !strcmp(arch->valuestring, "v3")) is_v3 = 1;
+    }
     free(js);
     if (D <= 0 || L <= 0 || H <= 0 || KVH <= 0 || VOCAB <= 0) return 0;
     if (passes <= 0) passes = L + (LT - 1) * (LE - LS);
 
     memset(cfg, 0, sizeof(*cfg));
     cfg->is_hieronymus = 1;
+    cfg->hiero_v3 = is_v3;
     cfg->n_embd   = D;
     cfg->n_ffn    = HID;
     cfg->n_heads  = H;
@@ -89,7 +96,31 @@ static int load_config_hieronymus(const char *model_dir, cJSON *cfg_json,
     cfg->hiero_loop_start = LS;
     cfg->hiero_loop_end   = LE;
     cfg->hiero_loop_times = LT;
-    cfg->hiero_relu2 = (int)(cJSON_IsTrue(cJSON_GetObjectItem(cfg_json, "relu2")));
+    if (is_v3) {
+        cfg->hiero_peri_ln   = (int)cJSON_IsTrue(cJSON_GetObjectItem(cfg_json, "peri_ln"));
+        cfg->hiero_canon_a   = (int)cJSON_IsTrue(cJSON_GetObjectItem(cfg_json, "canon_a"));
+        cfg->hiero_val_res  = (int)cJSON_IsTrue(cJSON_GetObjectItem(cfg_json, "val_res"));
+        cfg->hiero_head_gate = (int)cJSON_IsTrue(cJSON_GetObjectItem(cfg_json, "head_gate"));
+        cfg->hiero_ngram_ple = (int)cJSON_IsTrue(cJSON_GetObjectItem(cfg_json, "ngram_ple"));
+        cfg->hiero_qk_norm   = (int)cJSON_IsTrue(cJSON_GetObjectItem(cfg_json, "qk_norm"));
+        cfg->hiero_relu2 = 1;
+        cfg->hiero_ple_edim = json_get_int(cJSON_GetObjectItem(cfg_json, "ple_edim"), 64);
+        cfg->hiero_ple_head_dim = json_get_int(cJSON_GetObjectItem(cfg_json, "ple_head_dim"), 8);
+        cJSON *sites = cJSON_GetObjectItem(cfg_json, "ple_sites");
+        if (sites && cJSON_IsArray(sites)) {
+            int n = 0;
+            for (cJSON *e = sites->child; e && n < 16; e = e->next)
+                cfg->hiero_ple_sites[n++] = (int)cJSON_GetNumberValue(e);
+            cfg->hiero_n_ple_sites = n;
+        }
+        cJSON *pr = cJSON_GetObjectItem(cfg_json, "ple_primes");
+        if (pr && cJSON_IsArray(pr)) {
+            int n = 0;
+            for (cJSON *e = pr->child; e && n < 8; e = e->next)
+                cfg->hiero_ple_primes[n++] = (int)cJSON_GetNumberValue(e);
+        }
+    }
+    cfg->hiero_relu2 = cfg->hiero_relu2 || (int)cJSON_IsTrue(cJSON_GetObjectItem(cfg_json, "relu2"));
     cfg->rms_norm_eps = 1e-5f;
     cfg->rope_freq_base = 10000.0f;
     cfg->rope_type = 0;              /* llama pairwise */
@@ -296,6 +327,7 @@ static const void *find_tensor(st_state_t *st, const char *name, int *out_type) 
             if (tensor->dtype == CSAFETENSORS_DTYPE_BFLOAT16) *out_type = GGUF_TYPE_BF16;
             else if (tensor->dtype == CSAFETENSORS_DTYPE_FLOAT16) *out_type = GGUF_TYPE_F16;
             else if (tensor->dtype == CSAFETENSORS_DTYPE_FLOAT32) *out_type = GGUF_TYPE_F32;
+            else if (tensor->dtype == CSAFETENSORS_DTYPE_INT64) *out_type = GGUF_TYPE_F32; /* placeholder: I64 tensors (canon_lut) are read as int64_t* directly */
             else return NULL;
             return data;
         }
@@ -321,6 +353,7 @@ static const void *find_tensor(st_state_t *st, const char *name, int *out_type) 
             if (tensor->dtype == CSAFETENSORS_DTYPE_BFLOAT16) *out_type = GGUF_TYPE_BF16;
             else if (tensor->dtype == CSAFETENSORS_DTYPE_FLOAT16) *out_type = GGUF_TYPE_F16;
             else if (tensor->dtype == CSAFETENSORS_DTYPE_FLOAT32) *out_type = GGUF_TYPE_F32;
+            else if (tensor->dtype == CSAFETENSORS_DTYPE_INT64) *out_type = GGUF_TYPE_F32; /* placeholder: I64 tensors (canon_lut) are read as int64_t* directly */
             else return NULL;
             return data;
         }
@@ -706,6 +739,60 @@ static int map_tensors_hieronymus(st_state_t *st, model_t *m) {
         lw->is_attn_layer = 1;
     }
 
+    if (cfg->hiero_v3) {
+        /* Peri-LN gains (indexed by pass) and v3 globals. */
+        hw->g1 = find_tensor(st, "g1", &type); hw->type_g1 = type;
+        hw->g2 = find_tensor(st, "g2", &type); hw->type_g2 = type;
+        hw->g1_post = find_tensor(st, "g1_post", &type); hw->type_g1_post = type;
+        hw->g2_post = find_tensor(st, "g2_post", &type); hw->type_g2_post = type;
+        hw->canon_w = find_tensor(st, "canon_w", &type); hw->type_canon_w = type;
+        hw->v_lambdas = find_tensor(st, "v_lambdas", &type); hw->type_v_lambdas = type;
+        hw->attn_gate_w = find_tensor(st, "attn_gate_w", &type); hw->type_attn_gate_w = type;
+        hw->attn_gate_b = find_tensor(st, "attn_gate_b", &type); hw->type_attn_gate_b = type;
+        /* QK-norm gains, pass-expanded like the block weights above:
+         * w->layers[p] gets the physical block for pass p. */
+        for (int p2 = 0; p2 < cfg->n_layers; p2++) {
+            char nm[512];
+            snprintf(nm, sizeof(nm), "blocks.%d.qn.g", pass_block[p2]);
+            w->layers[p2].attn_q_norm = find_tensor(st, nm, &type);
+            w->layers[p2].type_attn_q_norm = type;
+            snprintf(nm, sizeof(nm), "blocks.%d.kn.g", pass_block[p2]);
+            w->layers[p2].attn_k_norm = find_tensor(st, nm, &type);
+            w->layers[p2].type_attn_k_norm = type;
+        }
+        /* PLE: table + canon_lut + sites. */
+        hw->ple_n_sites = cfg->hiero_n_ple_sites;
+        hw->ple_edim = cfg->hiero_ple_edim;
+        hw->ple_head_dim = cfg->hiero_ple_head_dim;
+        for (int i = 0; i < 8; i++) hw->ple_primes[i] = cfg->hiero_ple_primes[i];
+        hw->ple_offs[0] = 0;
+        for (int i = 1; i < 8; i++) hw->ple_offs[i] = hw->ple_offs[i - 1] + hw->ple_primes[i - 1];
+        for (int i = 0; i < cfg->hiero_n_ple_sites && i < 16; i++)
+            hw->ple_site_pass[i] = cfg->hiero_ple_sites[i];
+        hw->ple_table = find_tensor(st, "ple_table.weight", &type);
+        hw->type_ple_table = type;
+        hw->canon_lut = find_tensor(st, "canon_lut", &type);
+        hw->type_canon_lut = type;
+        hw->canon_lut_i64 = (const int64_t *)hw->canon_lut;
+        for (int si = 0; si < 4; si++) {
+            hiero_ple_site_t *site = &hw->ple_sites[si];
+            char nm[512];
+            snprintf(nm, sizeof(nm), "ple_sites.%d.n_eng.g", si);
+            site->n_eng = find_tensor(st, nm, &type); site->type_n_eng = type;
+            snprintf(nm, sizeof(nm), "ple_sites.%d.w_g.weight", si);
+            site->w_g = find_tensor(st, nm, &type); site->type_w_g = type;
+            snprintf(nm, sizeof(nm), "ple_sites.%d.b_g", si);
+            site->b_g = find_tensor(st, nm, &type); site->type_b_g = type;
+            snprintf(nm, sizeof(nm), "ple_sites.%d.w_v.weight", si);
+            site->w_v = find_tensor(st, nm, &type); site->type_w_v = type;
+            snprintf(nm, sizeof(nm), "ple_sites.%d.g_eng_post", si);
+            site->g_eng_post = find_tensor(st, nm, &type); site->type_g_eng_post = type;
+        }
+        if (!hw->g1 || !hw->g2 || !hw->g1_post || !hw->g2_post) {
+            fprintf(stderr, "ERROR: hieronymus v3: missing peri-LN gains\n");
+            return -1;
+        }
+    } else {
     /* Loop gates + per-loop-pass norm gains. The loop passes are the ones in
      * [LS,LE) that repeat; there are (LT-1)*(LE-LS) of them. */
     hw->n_loop = (LT - 1) * (LE - LS);
@@ -762,6 +849,7 @@ static int map_tensors_hieronymus(st_state_t *st, model_t *m) {
         fprintf(stderr,"[ENGDUMP] proj: max=%.4g min=%.4g finite=%d/12288 p0..3=%.3f %.3f %.3f %.3f\n",pmax,pmin,pfin,pj[0],pj[1],pj[2],pj[3]);
         fprintf(stderr,"[ENGDUMP] table: max=%.4g min=%.4g finite=%d/2097152 t0..3=%.3f %.3f %.3f %.3f\n",tmax,tmin,tfin,tb[0],tb[1],tb[2],tb[3]);
     }
+    }
     return 0;
 }
 
@@ -773,9 +861,13 @@ static int map_tensors_hieronymus(st_state_t *st, model_t *m) {
  * as "A B" strings) in the [u64 len][bytes] format the qwen tokenizer uses. */
 static int load_tokenizer_hieronymus(const char *model_dir, model_t *m) {
     char path[4096];
-    snprintf(path, sizeof(path), "%s/bpe1024.json", model_dir);
+    snprintf(path, sizeof(path), "%s/bpe99t_4096.json", model_dir);
     FILE *f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "ERROR: hieronymus: no bpe1024.json\n"); return -1; }
+    if (!f) {
+        snprintf(path, sizeof(path), "%s/bpe1024.json", model_dir);
+        f = fopen(path, "rb");
+    }
+    if (!f) { fprintf(stderr, "ERROR: hieronymus: no bpe99t_4096.json / bpe1024.json\n"); return -1; }
     fseek(f, 0, SEEK_END);
     long fsize = ftell(f);
     fseek(f, 0, SEEK_SET);
@@ -793,11 +885,14 @@ static int load_tokenizer_hieronymus(const char *model_dir, model_t *m) {
     cJSON *merges_json = cJSON_GetObjectItem(root, "merges");
     int n_merges = merges_json ? cJSON_GetArraySize(merges_json) : 0;
     if (n_merges <= 0) { cJSON_Delete(root); return -1; }
-
+    /* bpe99t format: specials are ids 97..97+n_special-1, merges refer to
+     * inner ids (97 = first merge). bpe1024 format: no specials, merges are
+     * the whole vocab beyond the 97 base pieces. */
+    cJSON *spec_json = cJSON_GetObjectItem(root, "specials");
+    int n_special = (spec_json && cJSON_IsArray(spec_json)) ? cJSON_GetArraySize(spec_json) : 0;
     const int BASE = 97;
-    const int V = BASE + n_merges;
+    const int V = BASE + n_special + n_merges;
 
-    /* piece[i] = NUL-terminated string for vocab index i. */
     char **piece = (char **)calloc(V, sizeof(char *));
     if (!piece) { cJSON_Delete(root); return -1; }
     piece[0] = strdup("");
@@ -806,10 +901,17 @@ static int load_tokenizer_hieronymus(const char *model_dir, model_t *m) {
         char buf[2] = { (char)(i + 30), 0 };
         piece[i] = strdup(buf);
     }
-
-    /* Walk the merges in order. For merge i with inputs (a, b), the new piece
-     * is piece[a] ++ piece[b]; store it as piece[BASE + i] and record the
-     * (a, b) string pair for the merges table. */
+    char **specials = NULL;
+    if (n_special > 0) {
+        specials = (char **)calloc((size_t)n_special, sizeof(char *));
+        for (int i = 0; i < n_special; i++) {
+            cJSON *sp = cJSON_GetArrayItem(spec_json, i);
+            specials[i] = sp ? strdup(sp->valuestring) : strdup("");
+            piece[BASE + i] = specials[i];
+        }
+    }
+    /* Inner piece table: inner id < 97 is the base piece; inner id >= 97 is
+     * merge (inner id - 97). Build merges in order. */
     char **ma = (char **)calloc(n_merges, sizeof(char *));
     char **mb = (char **)calloc(n_merges, sizeof(char *));
     if (!ma || !mb) { cJSON_Delete(root); return -1; }
@@ -819,15 +921,19 @@ static int load_tokenizer_hieronymus(const char *model_dir, model_t *m) {
              me = me->next, idx++) {
             int a = (int)cJSON_GetNumberValue(me->child);
             int b = (int)cJSON_GetNumberValue(me->child->next);
-            if (a < 0 || a >= V || b < 0 || b >= V) continue;
-            ma[idx] = piece[a];
-            mb[idx] = piece[b];
-            size_t la = strlen(piece[a]), lb = strlen(piece[b]);
+            if (a < 0 || b < 0) continue;
+            /* inner piece for id x is piece[x] when x < 97, else the merge
+             * result already built at piece[BASE + n_special + (x-97)]. */
+            char *pa = (a < BASE) ? piece[a] : piece[BASE + n_special + (a - BASE)];
+            char *pb = (b < BASE) ? piece[b] : piece[BASE + n_special + (b - BASE)];
+            ma[idx] = pa;
+            mb[idx] = pb;
+            size_t la = strlen(pa), lb = strlen(pb);
             char *np = (char *)malloc(la + lb + 1);
-            memcpy(np, piece[a], la);
-            memcpy(np + la, piece[b], lb);
+            memcpy(np, pa, la);
+            memcpy(np + la, pb, lb);
             np[la + lb] = '\0';
-            piece[BASE + idx] = np;
+            piece[BASE + n_special + idx] = np;
         }
     }
     cJSON_Delete(root);
@@ -848,6 +954,14 @@ static int load_tokenizer_hieronymus(const char *model_dir, model_t *m) {
     *wp = '\0';
     m->tok_n_tokens = V;
     m->tok_tokens_data = tok;
+    if (n_special > 0) {
+        int32_t *ty = (int32_t *)calloc((size_t)V, sizeof(int32_t));
+        if (ty) {
+            for (int i = 0; i < n_special; i++) ty[BASE + i] = 4;
+            m->tok_token_type_data = ty;
+            m->tok_n_token_type = (uint64_t)V;
+        }
+    }
 
     /* ---- assemble tok_merges_data (Hieronymus record format) ----
      * Each merge: [u64 len][u16 LE left_len][left][right]. The left piece may

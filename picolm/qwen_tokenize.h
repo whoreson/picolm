@@ -51,6 +51,7 @@ typedef struct {
     int pretok_type; /* QWEN_PRETOK_DEFAULT / _TEKKEN / _GLM4 */
     int ignore_merges; /* Qwen4: if the whole pretoken is a vocab entry, emit it directly */
     int hiero_bpe;   /* Hieronymus: raw-byte BPE (no g_fwd byte remap; vocab is plain ASCII) */
+    int hiero_space_any; /* Hieronymus-9.9M: space attaches to any-case word */
     int char_vocab;  /* Daughter (EIM1): char-level vocab, one UTF-8 codepoint
                       * per token, exact lookup only, unknown -> tok 1 */
 } qwen_enc_t;

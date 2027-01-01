@@ -176,11 +176,12 @@ static int pretok_next_common(const char *s, int n, int glm4_digits);
  *   2. ' + ascii letter            -> ' + the full ascii-alpha run
  *   3. ascii letter (any case)       -> the full ascii-alpha run
  *   4. anything else                 -> a single byte */
+static int g_hiero_space_any;
 static int pretok_next_hiero(const char *s, int n) {
     if (n <= 0) return 0;
     unsigned char c = (unsigned char)s[0];
 #define HASC_ISALPHA(b) (((b) >= 'a' && (b) <= 'z') || ((b) >= 'A' && (b) <= 'Z'))
-    if (c == ' ' && n >= 2 && s[1] >= 'a' && s[1] <= 'z') {
+    if (c == ' ' && n >= 2 && ((s[1] >= 'a' && s[1] <= 'z') || (g_hiero_space_any && HASC_ISALPHA((unsigned char)s[1])))) {
         int j = 2;
         while (j < n && HASC_ISALPHA((unsigned char)s[j])) j++;
         return j;
@@ -1375,6 +1376,8 @@ int qwen_tokenize_init(qwen_enc_t *enc, const model_t *m) {
                      : QWEN_PRETOK_DEFAULT;
     enc->ignore_merges = m->config.tok_ignore_merges;
     enc->hiero_bpe = m->config.is_hieronymus ? 1 : 0;
+    g_hiero_space_any = m->config.hiero_v3 ? 1 : 0;
+    enc->hiero_space_any = g_hiero_space_any;
     enc->char_vocab = m->config.is_daughter ? 1 : 0;
     /* granite-docling (and all families): type-3+4 tokens are whole tokens
      * in EVERY mode -- verified against llama.cpp b12300, whose /tokenize

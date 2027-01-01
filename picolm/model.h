@@ -101,6 +101,21 @@ typedef struct {
     int   hiero_eng_vlayer;
     int   hiero_eng_buckets;
     int   hiero_eng_dim;
+    /* Hieronymus-9.9M (arch "v3"): peri-LN, Canon-A conv, value-residual,
+     * headwise gate and 4-site prime-modulo PLE. All flags are off for the
+     * 2.4M model. See model_hieronymus.c. */
+    int hiero_v3;
+    int hiero_peri_ln;
+    int hiero_canon_a;
+    int hiero_val_res;
+    int hiero_head_gate;
+    int hiero_ngram_ple;
+    int hiero_qk_norm;
+    int hiero_ple_sites[16];
+    int hiero_n_ple_sites;
+    int hiero_ple_edim;
+    int hiero_ple_head_dim;
+    int hiero_ple_primes[8];
     /* Daughter (EIM1): 640K-param char-level Chinese poetry transformer
      * (OpenAI "Surprising agent behavior in EIM1" sampler). Safetensors,
      * config.json carries {config:{vocab,width,period,heads,layers}, vocab[]}.
@@ -899,6 +914,16 @@ typedef struct {
     const void *ple_conv1d;    gguf_type_t type_ple_conv1d;     /* [K][HD] */
 } qwen4_layer_weights_t;
 
+/* One 9.9M PLE site: n_eng RMSNorm -> w_g -> sigmoid gate -> w_v. */
+typedef struct {
+    const void *n_eng;   gguf_type_t type_n_eng;   /* [D] */
+    const void *w_g;      gguf_type_t type_w_g;     /* [edim][D] */
+    const void *b_g;     gguf_type_t type_b_g;     /* [edim] */
+    const void *w_v;      gguf_type_t type_w_v;     /* [D][edim] */
+    const void *g_eng_post; gguf_type_t type_g_eng_post; /* [D] */
+    int row_len_g, row_len_v;
+} hiero_ple_site_t;
+
 /* ---- Hieronymus-2.4M (Windows-3.1 transformer, safetensors) ----
  * Loop + engram weights that do not belong to a single physical layer.
  * The per-pass layer weights (q/k/v/o/n1/n2/f1/f2) live in model_weights_t
@@ -923,6 +948,27 @@ typedef struct {
     int    emb_row_len, eng_table_row_len, eng_proj_row_len;
     float  eng_gate_scale;
     float  eng_gate_bias;
+    /* Hieronymus-9.9M (v3) global weights, all indexed by PASS (not physical
+     * block) where the reference indexes by pass. */
+    const void *g1;      gguf_type_t type_g1;       /* [n_pass][D] peri-LN pre-attn */
+    const void *g2;      gguf_type_t type_g2;       /* [n_pass][D] peri-LN pre-FFN */
+    const void *g1_post; gguf_type_t type_g1_post;   /* [n_pass][D] post-attn norm */
+    const void *g2_post; gguf_type_t type_g2_post;   /* [n_pass][D] post-FFN norm */
+    const void *canon_w; gguf_type_t type_canon_w;   /* [n_pass][D][4] Canon-A taps */
+    const void *v_lambdas; gguf_type_t type_v_lambdas; /* [n_pass-1][KVH][2] */
+    const void *attn_gate_w; gguf_type_t type_attn_gate_w; /* [n_pass][H][D] */
+    const void *attn_gate_b; gguf_type_t type_attn_gate_b; /* [n_pass][H] */
+    /* 4-site prime-modulo PLE (v3). ple_sites[] are filled by the loader. */
+    int    ple_n_sites;
+    int    ple_edim;          /* 64 */
+    int    ple_head_dim;       /* 8 */
+    int    ple_primes[8];
+    int    ple_offs[8];         /* cumulative prime offsets into ple_table */
+    int    ple_site_pass[16];   /* pass index for each site, in site order */
+    const void *ple_table; gguf_type_t type_ple_table; /* [sum(primes)][head_dim] */
+    const void *canon_lut; gguf_type_t type_canon_lut; /* [VOCAB] (F32 in GGUF) */
+    const int64_t *canon_lut_i64; /* safetensors stores canon_lut as I64 */
+    hiero_ple_site_t ple_sites[16];
 } hieronymus_weights_t;
 
 /* ---- Daughter (EIM1) raw weight pointers (all F32 safetensors) ----
@@ -1007,8 +1053,20 @@ typedef struct {
     int    ready;
     /* per-pass dequantized norm gains: [n_passes][n_embd] (g1, g2 per pass),
      * the loop g1/g2 rows, and the final norm. One malloc each. */
-    float *attn_norm_w;    /* [n_passes][n_embd]  (block n1.g / loop g1) */
-    float *post_attn_norm_w; /* [n_passes][n_embd] (block n2.g / loop g2) */
+    float *attn_norm_w;    /* [n_passes][n_embd]  (block n1.g / loop g1 / g1) */
+    float *post_attn_norm_w; /* [n_passes][n_embd] (block n2.g / loop g2 / g2) */
+    float *g1_post_w;      /* [n_passes][n_embd] (v3 peri-LN post-attn norm) */
+    float *g2_post_w;      /* [n_passes][n_embd] (v3 peri-LN post-FFN norm) */
+    float *qn_w;           /* [n_passes][head_dim] (v3 QK-norm, per pass) */
+    float *kn_w;           /* [n_passes][head_dim] (v3 QK-norm, per pass) */
+    float *canon_buf;      /* [n_passes*4][n_embd] Canon-A pre-conv h1 ring */
+    float *canon_tmp;      /* [n_embd] Canon-A scratch */
+    float *v0;             /* [KVH*head_dim] pass-0 v for val_res blending */
+    float *ple_e;           /* [ple_edim] computed PLE embedding for this token */
+    float *ple_h;          /* [n_embd] PLE site normed input */
+    float *ple_g;          /* [ple_edim] PLE gate values */
+    float *ple_out;        /* [n_embd] PLE site output */
+    float *ple_tmp;        /* [max(n_embd, ple_edim)] dequant scratch */
     float *final_norm;     /* [n_embd] (nf.g) */
     /* padded-activation / dequant scratch: max padded row is 768 floats
      * (576 -> 768 for 256-block quants; 576 -> 640 for 128-block quants) */
@@ -1019,6 +1077,7 @@ typedef struct {
     float *eng_qx;         /* [n_embd] cosine-gate scratch (x*sx, v*sv) */
     /* token history ring for the engram n-gram hashes (t, t-1, t-2, t-3) */
     int    tok_hist[4];
+    int    doc_hist[4];    /* document id per ring slot (v3 Canon-A / PLE) */
     int    tok_hist_pos;   /* ring write index (== current pos % 4) */
     int    cur_pos;        /* last position stepped (for the ring) */
 } hieronymus_state_t;
