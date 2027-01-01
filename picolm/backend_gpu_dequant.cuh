@@ -2573,10 +2573,10 @@ __device__ static inline float dequant_iq5_K(const void *blk, int i) {
     const uint8_t *b = (const uint8_t *)blk;
     const float d = gpu_fp16_to_fp32((uint16_t)(b[0] | ((uint16_t)b[1] << 8)));
     const uint16_t extra = (uint16_t)(b[2] | ((uint16_t)b[3] << 8));
-    const uint8_t *sl = b + 12;   /* scales_l[8] */
+    const uint8_t *sl = b + 8;    /* scales_l[8] (d@0 extra@2 scales_h@4) */
     const uint8_t *sh = b + 4;    /* scales_h[4] */
-    const uint8_t *qs = b + 20;
-    const uint8_t *qh = b + 148;
+    const uint8_t *qs = b + 16;
+    const uint8_t *qh = b + 144;
 
     const int ib64 = i >> 6;
     const int rem  = i & 63;
@@ -2584,7 +2584,11 @@ __device__ static inline float dequant_iq5_K(const void *blk, int i) {
     const int j    = rem & 15;
     const int shift = 2 * (ib64 & 3);
     const uint8_t *qs_c = qs + ib64 * 32;
-    const uint8_t *qh_c = qh + (ib64 >> 1) * 32;
+    /* qh is SHARED by all four 64-value sub-blocks: the 8 bits of each qh
+     * byte are four 2-bit planes (2*ib64), so the pointer never advances
+     * within a 256-value block (quant.c dequantize_row_iq5_k only does
+     * qh += 32 when shift wraps past 8, i.e. after the last ib64). */
+    const uint8_t *qh_c = qh;
     int sc;
     if (g == 0)      sc = ((sl[2*ib64] & 0xf) | ((sh[ib64] << 4) & 0x30)) - 32;
     else if (g == 1) sc = ((sl[2*ib64] >> 4) | ((sh[ib64] << 2) & 0x30)) - 32;
