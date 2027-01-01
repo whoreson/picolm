@@ -43,49 +43,131 @@
 #include <string.h>
 #include <stdlib.h>
 
+/* Physical block index for pass p, given loop bounds and physical count. */
+static int hiero_pass_block(int p, int ls, int le, int lt, int n_phys) {
+    int q = 0;
+    for (int l = 0; l < le && l < n_phys; l++, q++) if (q == p) return l;
+    for (int r = 0; r < lt - 1; r++)
+        for (int l = ls; l < le && l < n_phys; l++, q++) if (q == p) return l;
+    for (int l = le; l < n_phys; l++, q++) if (q == p) return l;
+    return n_phys - 1;
+}
+static int hiero_n_phys(const model_config_t *c) {
+    int extra = (c->hiero_loop_times > 1) ? (c->hiero_loop_times - 1) * (c->hiero_loop_end - c->hiero_loop_start) : 0;
+    return c->n_layers - extra;
+}
+/* In-place RMSNorm of one head vector. */
+static void hiero_rmsnorm_inplace(float *x, const float *g, int n, float eps) {
+    float ss = 0.0f;
+    for (int i = 0; i < n; i++) ss += x[i] * x[i];
+    float s = 1.0f / sqrtf(ss / (float)n + eps);
+    for (int i = 0; i < n; i++) x[i] *= s * g[i];
+}
+static int hiero_dump_on(void){ static int v=-1; if(v<0) v=getenv("PICOLM_HIERO_DUMP")?1:0; return v; }
+static unsigned long hiero_ck(const float *x,int n){ unsigned long c=0; for(int i=0;i<n;i++) c=c*131+(unsigned)(x[i]*1000.0f); return c; }
+static void hiero_dump(const char *tag,int p,int pos,const float *x,int n){
+    if(!hiero_dump_on()) return;
+    float mx=0; for(int i=0;i<n;i++){ float a=fabsf(x[i]); if(a>mx) mx=a; }
+    fprintf(stderr,"[HDUMP pos=%d p=%d %s] ck=%lu x0=%.6f x1=%.6f x2=%.6f x3=%.6f x4=%.6f x5=%.6f x6=%.6f x7=%.6f max=%.4f\n",pos,p,tag,hiero_ck(x,n),x[0],x[1],x[2],x[3],x[4],x[5],x[6],x[7],mx);
+}
+/* Canon-lut value for a token id (v3 PLE). Returns 0 for out-of-range. */
+static int hiero_canon_value(const hieronymus_weights_t *hw, int tok) {
+    if (tok < 0) return 0;
+    if (hw->canon_lut_i64) return (int)hw->canon_lut_i64[tok];
+    if (hw->canon_lut) {
+        float f = 0.0f;
+        /* GGUF stores canon_lut as F32 [VOCAB]; read element `tok`
+         * (row size is one element for F32/F16/BF16). */
+        dequantize_row((const char *)hw->canon_lut + (size_t)tok * gguf_type_row_size(hw->type_canon_lut, 1),
+                       &f, 1, hw->type_canon_lut);
+        return (int)(f + 0.5f);
+    }
+    return 0;
+}
+
 /* Lazily dequantized norm gains + engram scratch, allocated on first use. */
 int hieronymus_state_ensure(model_t *m) {
     hieronymus_state_t *hs = &m->state.hiero;
     if (hs->ready) return 1;
     const model_config_t *c = &m->config;
     const model_weights_t *w = &m->weights;
+    const hieronymus_weights_t *hw = &w->hiero;
     const int D = c->n_embd;
     const int npass = c->n_layers;   /* number of passes */
+    const int HD = c->head_dim;
 
     hs->attn_norm_w = (float *)malloc((size_t)npass * D * sizeof(float));
     hs->post_attn_norm_w = (float *)malloc((size_t)npass * D * sizeof(float));
     hs->final_norm = (float *)malloc((size_t)D * sizeof(float));
     hs->pad = (float *)malloc(1024 * sizeof(float));
     if (!hs->attn_norm_w || !hs->post_attn_norm_w || !hs->final_norm || !hs->pad) return 0;
-
-    /* Per-pass attention-norm gain (block n1.g) and post-attention gain
-     * (n2.g). Pure RMSNorm gains: NO +1 bias (unlike HF LayerNorm), so
-     * dequantize straight. */
-    const hieronymus_weights_t *hw = &w->hiero;
-    for (int p = 0; p < npass; p++) {
-        const layer_weights_t *lw = &w->layers[p];
-        dequantize_row(lw->attn_norm, hs->attn_norm_w + (size_t)p * D, D,
-                       lw->type_attn_norm);
-        dequantize_row(lw->post_attn_norm, hs->post_attn_norm_w + (size_t)p * D, D,
-                       lw->type_post_attn_norm);
-    }
-    /* The loop-repeat passes use DEDICATED norm gains (loop_g1/loop_g2), NOT
-     * the physical block's n1.g/n2.g (which is what a copied block would carry).
-     * The reference indexes self.order[vl] = (layer, gate, lg1, lg2) and uses
-     * lg1/lg2 for the norms of the repeat passes. Override those passes here. */
-    if (hw->loop_g1 && hw->loop_g2) {
-        for (int li = 0; li < hw->n_loop && li < 8; li++) {
-            int p = hw->loop_pass[li];
-            if (p < 0 || p >= npass) continue;
-            /* Row stride is the type's row size (F32: 4*D, F16: 2*D, ...),
-             * NOT D floats -- dequantize_row() reads from the row start. */
-            const char *lg1 = (const char *)hw->loop_g1
-                + (size_t)li * gguf_type_row_size(hw->type_loop_g1, D);
-            const char *lg2 = (const char *)hw->loop_g2
-                + (size_t)li * gguf_type_row_size(hw->type_loop_g2, D);
-            dequantize_row(lg1, hs->attn_norm_w + (size_t)p * D, D, hw->type_loop_g1);
-            dequantize_row(lg2, hs->post_attn_norm_w + (size_t)p * D, D, hw->type_loop_g2);
+    if (c->hiero_peri_ln) {
+        hs->g1_post_w = (float *)malloc((size_t)npass * D * sizeof(float));
+        hs->g2_post_w = (float *)malloc((size_t)npass * D * sizeof(float));
+        if (!hs->g1_post_w || !hs->g2_post_w) return 0;
+        for (int p = 0; p < npass; p++) {
+            dequantize_row((const char *)hw->g1 + (size_t)p * gguf_type_row_size(hw->type_g1, D),
+                           hs->attn_norm_w + (size_t)p * D, D, hw->type_g1);
+            dequantize_row((const char *)hw->g2 + (size_t)p * gguf_type_row_size(hw->type_g2, D),
+                           hs->post_attn_norm_w + (size_t)p * D, D, hw->type_g2);
+            dequantize_row((const char *)hw->g1_post + (size_t)p * gguf_type_row_size(hw->type_g1_post, D),
+                           hs->g1_post_w + (size_t)p * D, D, hw->type_g1_post);
+            dequantize_row((const char *)hw->g2_post + (size_t)p * gguf_type_row_size(hw->type_g2_post, D),
+                           hs->g2_post_w + (size_t)p * D, D, hw->type_g2_post);
         }
+    } else {
+        /* Per-pass attention-norm gain (block n1.g) and post-attention gain
+         * (n2.g). Pure RMSNorm gains: NO +1 bias, dequantize straight. */
+        for (int p = 0; p < npass; p++) {
+            const layer_weights_t *lw = &w->layers[p];
+            dequantize_row(lw->attn_norm, hs->attn_norm_w + (size_t)p * D, D,
+                           lw->type_attn_norm);
+            dequantize_row(lw->post_attn_norm, hs->post_attn_norm_w + (size_t)p * D, D,
+                           lw->type_post_attn_norm);
+        }
+        /* The loop-repeat passes use DEDICATED norm gains (loop_g1/loop_g2),
+         * NOT the physical block's n1.g/n2.g. */
+        if (hw->loop_g1 && hw->loop_g2) {
+            for (int li = 0; li < hw->n_loop && li < 8; li++) {
+                int p = hw->loop_pass[li];
+                if (p < 0 || p >= npass) continue;
+                const char *lg1 = (const char *)hw->loop_g1
+                    + (size_t)li * gguf_type_row_size(hw->type_loop_g1, D);
+                const char *lg2 = (const char *)hw->loop_g2
+                    + (size_t)li * gguf_type_row_size(hw->type_loop_g2, D);
+                dequantize_row(lg1, hs->attn_norm_w + (size_t)p * D, D, hw->type_loop_g1);
+                dequantize_row(lg2, hs->post_attn_norm_w + (size_t)p * D, D, hw->type_loop_g2);
+            }
+        }
+    }
+    if (c->hiero_qk_norm) {
+        hs->qn_w = (float *)malloc((size_t)npass * HD * sizeof(float));
+        hs->kn_w = (float *)malloc((size_t)npass * HD * sizeof(float));
+        if (!hs->qn_w || !hs->kn_w) return 0;
+        for (int p = 0; p < npass; p++) {
+            const layer_weights_t *lw = &w->layers[p];
+            dequantize_row(lw->attn_q_norm, hs->qn_w + (size_t)p * HD, HD, lw->type_attn_q_norm);
+            dequantize_row(lw->attn_k_norm, hs->kn_w + (size_t)p * HD, HD, lw->type_attn_k_norm);
+        }
+    }
+    if (c->hiero_canon_a) {
+        hs->canon_buf = (float *)malloc((size_t)npass * 4 * D * sizeof(float));
+        hs->canon_tmp = (float *)malloc((size_t)D * sizeof(float));
+        if (!hs->canon_buf || !hs->canon_tmp) return 0;
+        memset(hs->canon_buf, 0, (size_t)npass * 4 * D * sizeof(float));
+    }
+    if (c->hiero_val_res) {
+        hs->v0 = (float *)malloc((size_t)c->n_kv_heads * HD * sizeof(float));
+        if (!hs->v0) return 0;
+    }
+    if (c->hiero_ngram_ple) {
+        hs->ple_e = (float *)malloc((size_t)c->hiero_ple_edim * sizeof(float));
+        hs->ple_h = (float *)malloc((size_t)D * sizeof(float));
+        hs->ple_g = (float *)malloc((size_t)c->hiero_ple_edim * sizeof(float));
+        hs->ple_out = (float *)malloc((size_t)D * sizeof(float));
+        int tmpn = D > c->hiero_ple_edim ? D : c->hiero_ple_edim;
+        hs->ple_tmp = (float *)malloc((size_t)tmpn * sizeof(float));
+        if (!hs->ple_e || !hs->ple_h || !hs->ple_g || !hs->ple_out || !hs->ple_tmp) return 0;
     }
     /* Final (output) norm. */
     dequantize_row(w->output_norm, hs->final_norm, D, w->type_output_norm);
@@ -98,6 +180,7 @@ int hieronymus_state_ensure(model_t *m) {
         if (!hs->eng_e || !hs->eng_v || !hs->eng_qx) return 0;
     }
     memset(hs->tok_hist, 0, sizeof(hs->tok_hist));
+    memset(hs->doc_hist, 0, sizeof(hs->doc_hist));
     hs->tok_hist_pos = 0;
     hs->cur_pos = -1;
     hs->ready = 1;
@@ -110,6 +193,18 @@ void hieronymus_state_free(model_t *m) {
     if (!hs->ready) return;
     free(hs->attn_norm_w);       hs->attn_norm_w = NULL;
     free(hs->post_attn_norm_w);  hs->post_attn_norm_w = NULL;
+    free(hs->g1_post_w);        hs->g1_post_w = NULL;
+    free(hs->g2_post_w);        hs->g2_post_w = NULL;
+    free(hs->qn_w);             hs->qn_w = NULL;
+    free(hs->kn_w);             hs->kn_w = NULL;
+    free(hs->canon_buf);        hs->canon_buf = NULL;
+    free(hs->canon_tmp);        hs->canon_tmp = NULL;
+    free(hs->v0);               hs->v0 = NULL;
+    free(hs->ple_e);            hs->ple_e = NULL;
+    free(hs->ple_h);             hs->ple_h = NULL;
+    free(hs->ple_g);             hs->ple_g = NULL;
+    free(hs->ple_out);           hs->ple_out = NULL;
+    free(hs->ple_tmp);           hs->ple_tmp = NULL;
     free(hs->final_norm);        hs->final_norm = NULL;
     free(hs->pad);               hs->pad = NULL;
     free(hs->eng_e);             hs->eng_e = NULL;
@@ -275,7 +370,6 @@ float *model_forward_hieronymus(model_t *m, int token, int pos) {
         fprintf(stderr, "ERROR: hieronymus_state_ensure failed\n");
         return NULL;
     }
-    /* CPU attention path: make sure the KV mirror exists. */
     if (!kv_mirror_ensure(m)) return NULL;
 
     const int D = c->n_embd;
@@ -287,50 +381,80 @@ float *model_forward_hieronymus(model_t *m, int token, int pos) {
     const int npass = c->n_layers;
     const float eps = c->rms_norm_eps;
     const float att_div = 1.0f / sqrtf((float)HD);
+    const int is_v3 = c->hiero_v3;
 
-    /* ---- token history ring (for the engram n-gram hashes) ---- */
+    /* ---- token history ring (engram / PLE n-gram hashes) ---- */
     int t0 = token;
     int t1 = 0, t2 = 0, t3 = 0;
-    if (pos >= 1) t1 = (pos - 1 >= 0) ? s->hiero.tok_hist[(pos - 1) & 3] : 0;
+    if (pos >= 1) t1 = s->hiero.tok_hist[(pos - 1) & 3];
     if (pos >= 2) t2 = s->hiero.tok_hist[(pos - 2) & 3];
     if (pos >= 3) t3 = s->hiero.tok_hist[(pos - 3) & 3];
     s->hiero.tok_hist[pos & 3] = token;
 
+    /* Document id for this position (v3 Canon-A / PLE): a <doc> token (97)
+     * closes the previous document; the next token starts a new one. */
+    int cur_doc = 0;
+    if (pos >= 1) {
+        int prev_doc = s->hiero.doc_hist[(pos - 1) & 3];
+        cur_doc = prev_doc + (t1 == 97);
+    }
+    s->hiero.doc_hist[pos & 3] = cur_doc;
+
     /* ---- embedding lookup: x = emb[tok] (dequantized row) ---- */
     float *x = s->x;
     {
-        /* Dequantize into hs->pad (padded row, up to 768 floats) then take
-         * the first D values: the table may be F16/BF16 or any GGUF quant. */
         hiero_dequant_row(w->token_embd, token, D, w->type_token_embd, hs->pad, w->hiero.emb_row_len);
         memcpy(x, hs->pad, (size_t)D * sizeof(float));
     }
+    hiero_dump("emb",-1,pos,x,D);
 
-    if (getenv("PICOLM_HIERO_DBG")) {
-        const float *er = (const float *)w->token_embd + (size_t)token * D;
-        unsigned long ck = 0;
-        for (int i = 0; i < D; i++) ck = ck * 131 + (unsigned)(er[i] * 1000.0f);
-        fprintf(stderr, "[HDBG] token=%d emb[0..3]=%.4f %.4f %.4f %.4f emb_ck=%lu q0=%p\n",
-                token, er[0], er[1], er[2], er[3], ck, (void*)w->layers[0].attn_q);
+    /* ---- v3 PLE embedding for this token (computed once, used at sites) ---- */
+    if (is_v3 && c->hiero_ngram_ple && hw->ple_table) {
+        float *e = hs->ple_e;
+        for (int i = 0; i < c->hiero_ple_edim; i++) e[i] = 0.0f;
+        int c0 = hiero_canon_value(hw, t0);
+        int valid2 = (pos >= 1) && (s->hiero.doc_hist[(pos - 1) & 3] == cur_doc);
+        int valid3 = (pos >= 2) && (s->hiero.doc_hist[(pos - 2) & 3] == cur_doc);
+        int c1 = valid2 ? hiero_canon_value(hw, t1) : 0;
+        int c2 = valid3 ? hiero_canon_value(hw, t2) : 0;
+        static const uint32_t M2_A[4] = {2654435761u, 2246822519u, 3266489917u, 1597334677u};
+        static const uint32_t M2_B[4] = {1140071485u, 2862933555u, 3801415687u, 2374736453u};
+        static const uint32_t M3_A[4] = {374761393u, 2654435789u, 198491317u, 3392871299u};
+        static const uint32_t M3_B[4] = {668265263u, 2246822533u, 2971215073u, 179424691u};
+        static const uint32_t M3_C[4] = {2147483647u, 3266489933u, 1299827u, 402653189u};
+        float rowbuf[1024];
+        for (int k = 0; k < 4; k++) {
+            if (valid2) {
+                uint32_t raw2 = (uint32_t)c1 * M2_A[k] ^ (uint32_t)c0 * M2_B[k];
+                int row = (int)(raw2 % (uint32_t)hw->ple_primes[k]) + hw->ple_offs[k];
+                hiero_dequant_row(hw->ple_table, row, c->hiero_ple_head_dim,
+                                  hw->type_ple_table, rowbuf, 0);
+                for (int j = 0; j < c->hiero_ple_head_dim; j++) e[k * c->hiero_ple_head_dim + j] = rowbuf[j];
+            }
+            if (valid3) {
+                uint32_t raw3 = (uint32_t)c2 * M3_A[k] ^ (uint32_t)c1 * M3_B[k] ^ (uint32_t)c0 * M3_C[k];
+                int row = (int)(raw3 % (uint32_t)hw->ple_primes[4 + k]) + hw->ple_offs[4 + k];
+                hiero_dequant_row(hw->ple_table, row, c->hiero_ple_head_dim,
+                                  hw->type_ple_table, rowbuf, 0);
+                for (int j = 0; j < c->hiero_ple_head_dim; j++) e[(4 + k) * c->hiero_ple_head_dim + j] = rowbuf[j];
+            }
+        }
+        /* (debug dump removed) */
+        /* Soft-RMSNorm (eps 1e-2), matching model99_v3.lookup_ple. */
+        float ss = 0.0f;
+        for (int i = 0; i < c->hiero_ple_edim; i++) ss += e[i] * e[i];
+        float inv = 1.0f / sqrtf(ss / (float)c->hiero_ple_edim + 1e-2f);
+        for (int i = 0; i < c->hiero_ple_edim; i++) e[i] *= inv;
     }
-    /* scratch pointers (all distinct regions; see the note in the header).
-     *   x     = s->x    [D]   residual stream
-     *   h     = s->xb   [D]   normed input / attention out / ffn out
-     *   qv    = s->q    [D]   q projection (H*HD == D for this model)
-     *   x_in  = s->xb2  [D]   saved residual for the loop-blend gate
-     *   kv    = s->hb   [KVD] k projection   (first KVD floats of hb)
-     *   vv    = s->hb+KVD [KVD] v projection (next KVD floats of hb)
-     *   m     = s->hb2  [HID] ffn up buffer
-     * kv/vv are consumed (written to the KV cache) before m is written in
-     * the FFN sublayer, so sharing s->hb between {kv,vv} and m is safe. */
+
     float *h   = s->xb;
     float *qv  = s->q;
     float *x_in = s->xb2;
     float *kv  = s->hb;
     float *vv  = s->hb + KVD;
-    float *attn_out = s->hb + 2 * KVD;  /* attention_decode output (spare tail) */
+    float *attn_out = s->hb + 2 * KVD;
     float *hbuf = s->hb2;
 
-    /* KV cache strides (per pass) */
     const size_t seq = c->max_seq_len;
     const size_t krow = s->kv_row_size_k, vrow = s->kv_row_size_v;
 
@@ -341,10 +465,11 @@ float *model_forward_hieronymus(model_t *m, int token, int pos) {
         int l = p;
 #endif
         BENCH_LAYER_START();
-
-        const layer_weights_t *lw = &w->layers[l];
-        const float *g1 = hs->attn_norm_w + (size_t)l * D;
-        const float *g2 = hs->post_attn_norm_w + (size_t)l * D;
+        /* Both loaders expand the loop to one w->layers[] entry per pass,
+         * so index by pass, NOT by physical block. */
+        const layer_weights_t *lw = &w->layers[p];
+        const float *g1 = hs->attn_norm_w + (size_t)p * D;
+        const float *g2 = hs->post_attn_norm_w + (size_t)p * D;
 
         memcpy(x_in, x, (size_t)D * sizeof(float));
 
@@ -358,18 +483,59 @@ float *model_forward_hieronymus(model_t *m, int token, int pos) {
 
         /* ---- attention sublayer ---- */
         hiero_rmsnorm(h, x, g1, D, eps);
+        hiero_dump("h1",p,pos,h,D);
 
-        hiero_matmul(qv, h, D, lw->attn_q,  D,  lw->type_attn_q, hs->pad, lw->row_len_q);   /* q: [H*HD] */
-        hiero_matmul(kv, h, D, lw->attn_k,  KVD, lw->type_attn_k, hs->pad, lw->row_len_k);   /* k: [KVD] */
-        hiero_matmul(vv, h, D, lw->attn_v,  KVD, lw->type_attn_v, hs->pad, lw->row_len_v);   /* v: [KVD] */
+        if (is_v3 && c->hiero_canon_a) {
+            /* Canon-A: 4-tap depthwise causal conv on the normed h, with
+             * <doc> boundary masking. canon_w is [pass][D][4], index 3-d
+             * is lag d. */
+            const float *wp = (const float *)hw->canon_w + (size_t)p * D * 4;
+            memcpy(hs->canon_tmp, h, (size_t)D * sizeof(float));
+            int m1 = (pos >= 1) && (s->hiero.doc_hist[(pos - 1) & 3] == cur_doc);
+            int m2 = (pos >= 2) && (s->hiero.doc_hist[(pos - 2) & 3] == cur_doc);
+            int m3 = (pos >= 3) && (s->hiero.doc_hist[(pos - 3) & 3] == cur_doc);
+            for (int i = 0; i < D; i++) {
+                float conv = hs->canon_tmp[i] * wp[i * 4 + 3];
+                if (m1) conv += hs->canon_buf[((size_t)p * 4 + ((pos - 1) & 3)) * D + i] * wp[i * 4 + 2];
+                if (m2) conv += hs->canon_buf[((size_t)p * 4 + ((pos - 2) & 3)) * D + i] * wp[i * 4 + 1];
+                if (m3) conv += hs->canon_buf[((size_t)p * 4 + ((pos - 3) & 3)) * D + i] * wp[i * 4 + 0];
+                h[i] = hs->canon_tmp[i] + conv;
+            }
+            memcpy(hs->canon_buf + ((size_t)p * 4 + (pos & 3)) * D, hs->canon_tmp,
+                   (size_t)D * sizeof(float));
+        }
 
-        /* RoPE on q (H heads) and k (KVH heads). */
+        hiero_dump("canon",p,pos,h,D);
+        hiero_matmul(qv, h, D, lw->attn_q,  D,  lw->type_attn_q, hs->pad, lw->row_len_q);
+        hiero_matmul(kv, h, D, lw->attn_k,  KVD, lw->type_attn_k, hs->pad, lw->row_len_k);
+        hiero_matmul(vv, h, D, lw->attn_v,  KVD, lw->type_attn_v, hs->pad, lw->row_len_v);
+
+        hiero_dump("q",p,pos,qv,D); hiero_dump("k",p,pos,kv,KVD); hiero_dump("v",p,pos,vv,KVD);
+        if (is_v3 && c->hiero_val_res) {
+            if (p == 0) {
+                memcpy(hs->v0, vv, (size_t)KVD * sizeof(float));
+            } else {
+                const float *lam = (const float *)hw->v_lambdas + (size_t)(p - 1) * KVH * 2;
+                for (int kh = 0; kh < KVH; kh++) {
+                    float l1 = lam[kh * 2], l2 = lam[kh * 2 + 1];
+                    for (int j = 0; j < HD; j++) vv[kh * HD + j] = l1 * vv[kh * HD + j] + l2 * hs->v0[kh * HD + j];
+                }
+            }
+        }
+        if (is_v3 && c->hiero_qk_norm) {
+            for (int hi = 0; hi < H; hi++)
+                hiero_rmsnorm_inplace(qv + hi * HD, hs->qn_w + (size_t)p * HD, HD, eps);
+            for (int hi = 0; hi < KVH; hi++)
+                hiero_rmsnorm_inplace(kv + hi * HD, hs->kn_w + (size_t)p * HD, HD, eps);
+        }
+
         if (c->rope_type == 0 && c->rope_freq_base > 0.0f) {
             float *lcos = s->rope_cos + (size_t)pos * (HD / 2);
             float *lsin = s->rope_sin + (size_t)pos * (HD / 2);
             rope(qv, kv, HD, H, KVH, lcos, lsin, 0, HD / 2);
         }
 
+        hiero_dump("q_rope",p,pos,qv,D); hiero_dump("k_rope",p,pos,kv,KVD);
         /* Store K/V in this pass's KV cache. */
         {
             uint8_t *kcache_layer = s->key_cache + (size_t)p * seq * krow;
@@ -410,8 +576,6 @@ float *model_forward_hieronymus(model_t *m, int token, int pos) {
             gctx.kcache = kcache_layer;
             gctx.vcache = vcache_layer;
             gctx.q = qv;
-            /* attention output lands in the spare tail of s->hb (see the
-             * scratch note above); distinct from h (s->xb). */
             gctx.xb = attn_out;
             gctx.kv_hadamard_k = s->kv_hadamard_k;
             gctx.kv_hadamard_v = s->kv_hadamard_v;
@@ -421,43 +585,81 @@ float *model_forward_hieronymus(model_t *m, int token, int pos) {
             attention_decode(&gctx);
         }
 
-        /* x += o @ attn_out. attention_decode wrote its output into gctx.xb
-         * (set below to a scratch region distinct from h). */
-        {
-            hiero_matmul(h, attn_out, D, lw->attn_output, D, lw->type_attn_output, hs->pad, lw->row_len_out);
-            for (int i = 0; i < D; i++) x[i] += h[i];
-        }
-
-        /* ---- FFN sublayer (ReLU^2) ---- */
-        hiero_rmsnorm(h, x, g2, D, eps);
-        {
-            const int HID = c->n_ffn;
-            hiero_matmul(hbuf, h, D, lw->ffn_gate, HID, lw->type_ffn_gate, hs->pad, lw->row_len_gate);   /* hbuf = f1 @ norm(x) */
-            for (int i = 0; i < HID; i++) if (hbuf[i] < 0.0f) hbuf[i] = 0.0f;
-            if (c->hiero_relu2) {
-                for (int i = 0; i < HID; i++) hbuf[i] = hbuf[i] * hbuf[i];
+        hiero_dump("attn_out",p,pos,attn_out,D);
+        /* Headwise post-SDPA sigmoid gate (v3), computed from post-Canon h. */
+        float gate_mean = 1.0f;
+        if (is_v3 && c->hiero_head_gate) {
+            const float *gw = (const float *)hw->attn_gate_w + (size_t)p * H * D;
+            const float *gb = (const float *)hw->attn_gate_b + (size_t)p * H;
+            float gsum = 0.0f;
+            for (int hi = 0; hi < H; hi++) {
+                float dot = gb[hi];
+                for (int i = 0; i < D; i++) dot += h[i] * gw[hi * D + i];
+                float g = 1.0f / (1.0f + (float)exp(-dot));
+                gsum += g;
+                for (int j = 0; j < HD; j++) attn_out[hi * HD + j] *= g;
             }
-            hiero_matmul(h, hbuf, HID, lw->ffn_down, D, lw->type_ffn_down, hs->pad, lw->row_len_down);   /* f2 @ hbuf */
-            for (int i = 0; i < D; i++) x[i] += h[i];
+            gate_mean = gsum / (float)H;
         }
 
-        /* ---- loop gate (repeat passes only) ---- */
-        /* find which loop index this pass is, if any */
-        for (int li = 0; li < hw->n_loop; li++) {
-            if (hw->loop_pass[li] == l) {
-                float g = hw->loop_gate[li];
-                for (int i = 0; i < D; i++) x[i] = x_in[i] + g * (x[i] - x_in[i]);
-                break;
+        /* O projection into hbuf (reused as o_out), then residual. */
+        hiero_matmul(hbuf, attn_out, D, lw->attn_output, D, lw->type_attn_output, hs->pad, lw->row_len_out);
+        hiero_dump("o_out",p,pos,hbuf,D);
+        if (is_v3 && c->hiero_peri_ln) {
+            hiero_rmsnorm_inplace(hbuf, hs->g1_post_w + (size_t)p * D, D, eps);
+            for (int i = 0; i < D; i++) x[i] += gate_mean * hbuf[i];
+            /* FFN with peri-LN: g2 -> relu^2 -> g2_post. */
+            hiero_rmsnorm(h, x, g2, D, eps);
+            hiero_matmul(hbuf, h, D, lw->ffn_gate, c->n_ffn, lw->type_ffn_gate, hs->pad, lw->row_len_gate);
+            for (int i = 0; i < c->n_ffn; i++) { if (hbuf[i] < 0.0f) hbuf[i] = 0.0f; hbuf[i] *= hbuf[i]; }
+            hiero_matmul(h, hbuf, c->n_ffn, lw->ffn_down, D, lw->type_ffn_down, hs->pad, lw->row_len_down);
+            hiero_rmsnorm_inplace(h, hs->g2_post_w + (size_t)p * D, D, eps);
+            for (int i = 0; i < D; i++) x[i] += h[i];
+        } else {
+            for (int i = 0; i < D; i++) x[i] += hbuf[i];
+            /* ---- FFN sublayer (ReLU^2) ---- */
+            hiero_rmsnorm(h, x, g2, D, eps);
+            hiero_matmul(hbuf, h, D, lw->ffn_gate, c->n_ffn, lw->type_ffn_gate, hs->pad, lw->row_len_gate);
+            for (int i = 0; i < c->n_ffn; i++) if (hbuf[i] < 0.0f) hbuf[i] = 0.0f;
+            if (c->hiero_relu2) for (int i = 0; i < c->n_ffn; i++) hbuf[i] = hbuf[i] * hbuf[i];
+            hiero_matmul(h, hbuf, c->n_ffn, lw->ffn_down, D, lw->type_ffn_down, hs->pad, lw->row_len_down);
+            for (int i = 0; i < D; i++) x[i] += h[i];
+            /* ---- loop gate (repeat passes only, non-peri) ---- */
+            for (int li = 0; li < hw->n_loop; li++) {
+                if (hw->loop_pass[li] == p) {
+                    float g = hw->loop_gate[li];
+                    for (int i = 0; i < D; i++) x[i] = x_in[i] + g * (x[i] - x_in[i]);
+                    break;
+                }
             }
         }
 
-        /* ---- engram (after the chosen pass) ---- */
-        if (hw->eng_buckets > 0 && l == hw->eng_vlayer) {
-            hiero_eng_apply(m, x, t0, t1, t2, t3);
+        hiero_dump("ffn_out",p,pos,x,D);
+        /* ---- v3 PLE site after this pass ---- */
+        if (is_v3 && c->hiero_ngram_ple && hw->ple_n_sites > 0) {
+            for (int si = 0; si < hw->ple_n_sites && si < 16; si++) {
+                if (hw->ple_site_pass[si] != p) continue;
+                const hiero_ple_site_t *site = &hw->ple_sites[si];
+                /* (debug dump removed) */
+                if (!site->w_g || !site->w_v) continue;
+                dequantize_row(site->n_eng, hs->ple_tmp, D, site->type_n_eng);
+                hiero_rmsnorm(hs->ple_h, x, hs->ple_tmp, D, eps);
+                hiero_matmul(hs->ple_g, hs->ple_h, D, site->w_g, c->hiero_ple_edim,
+                             site->type_w_g, hs->pad, site->row_len_g);
+                dequantize_row(site->b_g, hs->ple_tmp, c->hiero_ple_edim, site->type_b_g);
+                for (int i = 0; i < c->hiero_ple_edim; i++) {
+                    float sg = 1.0f / (1.0f + (float)exp(-(hs->ple_g[i] + hs->ple_tmp[i])));
+                    hs->ple_g[i] = sg * hs->ple_e[i];
+                }
+                hiero_matmul(hs->ple_out, hs->ple_g, c->hiero_ple_edim, site->w_v, D,
+                             site->type_w_v, hs->pad, site->row_len_v);
+                dequantize_row(site->g_eng_post, hs->ple_tmp, D, site->type_g_eng_post);
+                for (int i = 0; i < D; i++) x[i] += hs->ple_out[i] * hs->ple_tmp[i];
+            }
         }
         if (getenv("PICOLM_HIERO_DBG2")) {
             unsigned long cxx=0; for(int i=0;i<D;i++) cxx=cxx*131+(unsigned)(x[i]*1000.0f);
-            fprintf(stderr, "[HPASS p=%d] x_ck=%lu x0=%.4f\n", p, cxx, x[0]);
+            fprintf(stderr, "[HPASS p=%d] x_ck=%lu x0=%.4f x0..7=%.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f\n", p, cxx, x[0], x[0],x[1],x[2],x[3],x[4],x[5],x[6],x[7]);
         }
         BENCH_LAYER_END(l, 0);
 #ifdef PICOLM_VIZ
@@ -471,10 +673,6 @@ float *model_forward_hieronymus(model_t *m, int token, int pos) {
         hiero_rmsnorm(nx, x, hs->final_norm, D, eps);
         float *logits = s->logits;
         const int V = c->vocab_size;
-        /* logits[i] = dot(emb[i], nx). Dequantize each row first: the tied
-         * table may be F16/BF16 or any GGUF quant (padded row, up to 768
-         * floats); pad nx to the same padded length so the dot is over
-         * the padded (zero-extended) vectors. */
         const int pn = w->hiero.emb_row_len ? w->hiero.emb_row_len
                                               : hiero_padded_n(w->type_token_embd, D);
         memcpy(hs->pad, nx, (size_t)D * sizeof(float));
@@ -489,9 +687,7 @@ float *model_forward_hieronymus(model_t *m, int token, int pos) {
         if (getenv("PICOLM_HIERO_DBG")) {
             unsigned long ckx = 0; for (int i=0;i<D;i++) ckx = ckx*131 + (unsigned)(nx[i]*1000.0f);
             int best=-1; float bv=-1e30f; for(int i=0;i<V;i++) if(logits[i]>bv){bv=logits[i];best=i;}
-            unsigned long cxx=0; for(int i=0;i<D;i++) cxx=cxx*131+(unsigned)(x[i]*1000.0f);
-            fprintf(stderr, "[HDBG] nx_ck=%lu argmax=%d(%.3f) x_final_ck=%lu nx0=%.4f\n",
-                    ckx, best, bv, cxx, nx[0]);
+            fprintf(stderr, "[HDBG] nx_ck=%lu argmax=%d(%.3f) nx0=%.4f\n", ckx, best, bv, nx[0]);
         }
     }
     return s->logits;

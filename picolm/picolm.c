@@ -338,6 +338,17 @@ static char *apply_chat_template(const char *model_path, const model_t *model, c
     }
     lower[blen] = '\0';
 
+    if (model && model->config.is_hieronymus && model->config.hiero_v3) {
+        /* Hieronymus-9.9M chat format (Rust chat_turn): <user> + question +
+         * newline + <bot>. The tokenizer emits the special tokens. */
+        char *result = (char *)malloc(strlen(raw_prompt) + 16);
+        if (result) {
+            strcpy(result, "<user>");
+            strcat(result, raw_prompt);
+            strcat(result, "\n<bot>");
+        }
+        return result;
+    }
     if (model && model->config.is_hieronymus) {
         /* No wrapper: just the (cleaned) question + a trailing newline token.
          * Apply the reference _clean() transform here (printable ASCII only,

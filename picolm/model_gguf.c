@@ -2274,6 +2274,50 @@ int parse_gguf(model_t *m, int max_seq_len) {
             int dummy; cfg->hiero_eng_buckets = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.eng_dim")) {
             int dummy; cfg->hiero_eng_dim = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.v3")) {
+            int dummy; cfg->hiero_v3 = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.peri_ln")) {
+            int dummy; cfg->hiero_peri_ln = (int)skip_meta_value(&r, vtype, &dummy);
+            if (cfg->hiero_peri_ln) cfg->hiero_v3 = 1; /* v3 is the only peri-LN variant */
+        } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.canon_a")) {
+            int dummy; cfg->hiero_canon_a = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.val_res")) {
+            int dummy; cfg->hiero_val_res = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.head_gate")) {
+            int dummy; cfg->hiero_head_gate = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.ngram_ple")) {
+            int dummy; cfg->hiero_ngram_ple = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.qk_norm")) {
+            int dummy; cfg->hiero_qk_norm = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.ple_edim")) {
+            int dummy; cfg->hiero_ple_edim = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.ple_head_dim")) {
+            int dummy; cfg->hiero_ple_head_dim = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.ple_sites")) {
+            if (vtype == GGUF_META_ARRAY) {
+                uint32_t arr_type = read_u32(&r);
+                uint64_t arr_len = read_u64(&r);
+                for (uint64_t j = 0; j < arr_len && j < 16; j++) {
+                    uint64_t v;
+                    if (arr_type == GGUF_META_UINT32) v = read_u32(&r);
+                    else if (arr_type == GGUF_META_INT32) { int32_t x = read_i32(&r); v = (uint64_t)(uint32_t)x; }
+                    else { int dummy; skip_meta_value(&r, arr_type, &dummy); v = 0; }
+                    cfg->hiero_ple_sites[j] = (int)v;
+                    if ((int)arr_len > cfg->hiero_n_ple_sites) cfg->hiero_n_ple_sites = (int)arr_len;
+                }
+            } else { int dummy; skip_meta_value(&r, vtype, &dummy); }
+        } else if (cfg->is_hieronymus && str_eq(key, "hieronymus.ple_primes")) {
+            if (vtype == GGUF_META_ARRAY) {
+                uint32_t arr_type = read_u32(&r);
+                uint64_t arr_len = read_u64(&r);
+                for (uint64_t j = 0; j < arr_len && j < 8; j++) {
+                    uint64_t v;
+                    if (arr_type == GGUF_META_UINT32) v = read_u32(&r);
+                    else if (arr_type == GGUF_META_INT32) { int32_t x = read_i32(&r); v = (uint64_t)(uint32_t)x; }
+                    else { int dummy; skip_meta_value(&r, arr_type, &dummy); v = 0; }
+                    cfg->hiero_ple_primes[j] = (int)v;
+                }
+            } else { int dummy; skip_meta_value(&r, vtype, &dummy); }
         } else if (str_eq(key, "tokenizer.ggml.bos_token_id")) {
             int dummy; m->tok_bos_id = (uint32_t)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "tokenizer.ggml.model")) {
@@ -3210,6 +3254,15 @@ int parse_gguf(model_t *m, int max_seq_len) {
         hw->eng_vlayer  = cfg->hiero_eng_vlayer;
         hw->eng_buckets = cfg->hiero_eng_buckets;
         hw->eng_dim     = cfg->hiero_eng_dim;
+        /* v3 PLE metadata (tensor pointers are bound below). */
+        hw->ple_n_sites = cfg->hiero_n_ple_sites;
+        hw->ple_edim = cfg->hiero_ple_edim;
+        hw->ple_head_dim = cfg->hiero_ple_head_dim;
+        for (int i = 0; i < 8; i++) hw->ple_primes[i] = cfg->hiero_ple_primes[i];
+        hw->ple_offs[0] = 0;
+        for (int i = 1; i < 8; i++) hw->ple_offs[i] = hw->ple_offs[i - 1] + hw->ple_primes[i - 1];
+        for (int i = 0; i < cfg->hiero_n_ple_sites && i < 16; i++)
+            hw->ple_site_pass[i] = cfg->hiero_ple_sites[i];
     }
 
     /* GLM-5 / DeepSeek V3: allocate the per-layer extension array (zeroed).
@@ -3266,6 +3319,43 @@ int parse_gguf(model_t *m, int max_seq_len) {
             if (tinfos[i].n_dims >= 2) w->hiero.emb_row_len = (int)tinfos[i].dims[0];
         } else if (str_eq(tinfos[i].name, "position_embd.weight")) {
             w->position_embd = ptr; w->type_position_embd = qtype;
+        } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.g1")) {
+            w->hiero.g1 = ptr; w->hiero.type_g1 = qtype;
+        } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.g2")) {
+            w->hiero.g2 = ptr; w->hiero.type_g2 = qtype;
+        } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.g1_post")) {
+            w->hiero.g1_post = ptr; w->hiero.type_g1_post = qtype;
+        } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.g2_post")) {
+            w->hiero.g2_post = ptr; w->hiero.type_g2_post = qtype;
+        } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.canon_w")) {
+            w->hiero.canon_w = ptr; w->hiero.type_canon_w = qtype;
+        } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.v_lambdas")) {
+            w->hiero.v_lambdas = ptr; w->hiero.type_v_lambdas = qtype;
+        } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.attn_gate_w")) {
+            w->hiero.attn_gate_w = ptr; w->hiero.type_attn_gate_w = qtype;
+        } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.attn_gate_b")) {
+            w->hiero.attn_gate_b = ptr; w->hiero.type_attn_gate_b = qtype;
+        } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.ple_table")) {
+            w->hiero.ple_table = ptr; w->hiero.type_ple_table = qtype;
+        } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.canon_lut")) {
+            w->hiero.canon_lut = ptr; w->hiero.type_canon_lut = qtype;
+        } else if (cfg->is_hieronymus && tinfos[i].name.len > 21 &&
+                   memcmp(tinfos[i].name.str, "hieronymus.ple_sites.", 21) == 0) {
+            /* hieronymus.ple_sites.<i>.<n_eng|w_g|b_g|w_v|g_eng_post> */
+            const char *rest = tinfos[i].name.str + 21;
+            int si = 0;
+            while (rest[si] >= '0' && rest[si] <= '9') { si = si * 10 + (rest[si] - '0'); rest++; }
+            if (rest[0] == '.') rest++;
+            if (si >= 0 && si < 16) {
+                    hiero_ple_site_t *site = &w->hiero.ple_sites[si];
+                size_t rlen = (size_t)(tinfos[i].name.str + tinfos[i].name.len - rest);
+                if (rlen == 5 && memcmp(rest, "n_eng", 5) == 0) { site->n_eng = ptr; site->type_n_eng = qtype; }
+                else if (rlen == 3 && memcmp(rest, "w_g", 3) == 0) { site->w_g = ptr; site->type_w_g = qtype; if (tinfos[i].n_dims >= 2) site->row_len_g = (int)tinfos[i].dims[0]; }
+                else if (rlen == 3 && memcmp(rest, "b_g", 3) == 0) { site->b_g = ptr; site->type_b_g = qtype; }
+                else if (rlen == 3 && memcmp(rest, "w_v", 3) == 0) { site->w_v = ptr; site->type_w_v = qtype; if (tinfos[i].n_dims >= 2) site->row_len_v = (int)tinfos[i].dims[0]; }
+                else if (rlen == 10 && memcmp(rest, "g_eng_post", 10) == 0) { site->g_eng_post = ptr; site->type_g_eng_post = qtype; }
+
+            }
         } else if (cfg->is_hieronymus && str_eq(tinfos[i].name, "hieronymus.loop_gate")) {
             /* [n_loop] blend gates for the loop-repeat passes */
             hieronymus_weights_t *hw = &w->hiero;
