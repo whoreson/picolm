@@ -7980,9 +7980,60 @@ float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, in
     return model_forward_prefill_gpu_impl(m, tokens, n_tokens, start_pos, interrupt, 0, NULL);
 }
 
+/* 1 iff model_forward_prefill_gpu_impl() will take the GPU ubatch path and
+ * write out_logits for every position. The impl falls back to
+ * model_forward_prefill() (LAST-position logits only) from several sites
+ * (PICOLM_ATTN_PREFILL_CPU, !gpu.active/!kv_active, missing muse-glimmer
+ * uploads, missing pipe/rope buffers, kv_mirror_ensure() failure, interleaved
+ * Q4_0_4_4/Q4_0_4_8/Q4_0_8_8 token embeddings, host_embd malloc failure);
+ * if any of those fire, the caller would read uninitialized heap as if it
+ * were per-position logits. This predicate mirrors exactly those conditions
+ * so model_forward_prefill_logits_gpu() can refuse (-1) instead of
+ * returning success with a half-written buffer.
+ * TODO(gpu-prefill): make the impl itself report a CPU-fallback exit
+ * (distinct return/status) instead of relying on this mirrored predicate,
+ * so the two cannot drift apart. */
+static int model_forward_prefill_logits_gpu_can_batch(model_t *m, int n_tokens, int start_pos) {
+#ifdef PICOLM_GPU
+    if (m->config.is_gemma4 || m->config.is_deepseek41) return 0;
+    if (getenv("PICOLM_ATTN_PREFILL_CPU")) return 0;
+    if (n_tokens <= 0) return 0;
+    gpu_weights_t *gw = &m->gpu;
+    if (!m->gpu.active || !gw->kv_active) return 0;
+    if (m->config.is_muse_glimmer) {
+        for (int _l = 0; _l < m->config.n_layers; _l++)
+            if (!gw->layers[_l].attn_gate_w || !gw->attn_post_norm_dev[_l] || !gw->post_ffw_norm_dev[_l])
+                return 0;
+    }
+    int gpu_dev = gw->device;
+    if (!picolm_gpu_pipe_x(gpu_dev) || !picolm_gpu_pipe_x_b(gpu_dev)) return 0;
+    if (!gw->rope_cos_dev || !gw->rope_sin_dev) return 0;
+    if (gw->stream_active && start_pos > 0 && !getenv("PICOLM_STREAM_NO_KV_REFRESH")) {
+        /* kv_mirror_ensure() is idempotent (returns 1 once created); a
+         * success here guarantees the impl's own call succeeds too. */
+        if (!kv_mirror_ensure(m)) return 0;
+    }
+    if (m->weights.type_token_embd == GGUF_TYPE_Q4_0_8_8 ||
+        m->weights.type_token_embd == GGUF_TYPE_Q4_0_4_4 ||
+        m->weights.type_token_embd == GGUF_TYPE_Q4_0_4_8) return 0;
+    /* The impl's host_embd allocation is the one fallback site that cannot
+     * be probed by inspection; probe the allocator the same way it allocates. */
+    {
+        float *probe = (float *)malloc((size_t)picolm_prefill_ubatch() *
+                                        (size_t)m->config.n_embd * sizeof(float));
+        if (!probe) return 0;
+        free(probe);
+    }
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 int model_forward_prefill_logits_gpu(model_t *m, const int *tokens, int n_tokens, int start_pos, float *out_logits) {
     if (!m || !tokens || !out_logits || n_tokens <= 0) return -1;
     if (m->config.is_gemma4) return -1; /* Gemma-4 batched prefill has no all-logits epilogue yet */
+    if (!model_forward_prefill_logits_gpu_can_batch(m, n_tokens, start_pos)) return -1;
     return model_forward_prefill_gpu_impl(m, tokens, n_tokens, start_pos, NULL, 1, out_logits) ? 0 : -1;
 }
 

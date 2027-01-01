@@ -3392,6 +3392,20 @@ int main(int argc, char **argv) {
     int spec_batched_ok = 1;
     if (getenv("PICOLM_SPEC_BATCHED") && !strcmp(getenv("PICOLM_SPEC_BATCHED"), "0"))
         spec_batched_ok = 0;
+    /* Recurrent-state models (SSM/KDA/DSA) must not use the batched verify:
+     * the batched forward folds ALL n_draft draft tokens into the recurrent
+     * state in one call, and there is no rollback when a draft is rejected
+     * part-way through -- the repair forward would continue from state
+     * contaminated by the rejected tokens. The sequential path forwards one
+     * token at a time, in order, so it is always safe. This also keeps
+     * checkpoint saves honest: SPEC_EMIT checkpoints only run after a
+     * single-token forward, never after a batched forward whose state has
+     * already consumed unemitted draft tokens.
+     * TODO(spec): restore batched spec for recurrent models by snapshotting
+     * recurrent state (model_recurrent_state_save) before the batched
+     * verify and restoring it on rejection, instead of gating them out. */
+    if (model_has_recurrent_state(&model))
+        spec_batched_ok = 0;
     if (spec_type && strcmp(spec_type, "ngram-mod") == 0 &&
         n_prompt > 0 && max_tokens > 0 &&
         spec_ngram_n_match > 0 && spec_draft_max > 0 && spec_batched_ok) {

@@ -4677,9 +4677,18 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
 /* Handle the non-OAI /completion endpoint.
  * This matches the llama.cpp server format with content, tokens, stop,
  * stop_type, generation_settings, model, timings, etc. */
-/* Batched spec is CPU-only: the GPU decode path is single-token only. */
+/* Batched spec is CPU-only: the GPU decode path is single-token only.
+ * Recurrent-state models (SSM/KDA/DSA) are also excluded: the batched verify
+ * folds all draft tokens into the recurrent state in one call with no
+ * rollback on rejection, and checkpoint saves inside the emit callbacks
+ * would snapshot state already advanced past the emitted prefix. The
+ * sequential path forwards one token at a time, in order, and is safe.
+ * TODO(spec): restore batched spec for recurrent models by snapshotting
+ * recurrent state (model_recurrent_state_save) before the batched verify
+ * and restoring it on rejection, instead of gating them out. */
 static int server_spec_batched_ok(model_t *model)
 {
+    if (model_has_recurrent_state(model)) return 0;
     const char *gp = getenv("PICOLM_GPU_PATH");
     int gpu_path = gp ? atoi(gp) : 1;
 #ifdef PICOLM_GPU

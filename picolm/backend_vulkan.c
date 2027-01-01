@@ -2137,6 +2137,34 @@ void *picolm_gpu_alloc_device(size_t bytes, int device) {
     return wrap_buf(buf, mem, 0, bytes);
 }
 
+/* Release a pointer from picolm_gpu_alloc_device(). Safe on NULL and on
+ * pointers not returned by picolm_gpu_alloc_device() (no-op). The buffer and
+ * its memory are destroyed, not just unlinked: callers (e.g. the
+ * model_forward_prefill_gpu_impl all-logits epilogue) free per-ubatch
+ * scratch immediately after use, so this must actually reclaim the GPU
+ * allocation. gpuFree() synchronizes the device before freeing; do the
+ * same with vkDeviceWaitIdle() before destroying the buffer. */
+void picolm_gpu_free_device(void *p) {
+    if (!p) return;
+    int idx = (int)((uintptr_t)p >> 48);
+    vk_dev_buf_t **pp = &g_dev_buf_list;
+    while (*pp) {
+        if ((*pp)->idx == idx) {
+            vk_dev_buf_t *d = *pp;
+            *pp = d->next;
+            g_dev_buf_count--;
+            if (G.ready && d->mem != VK_NULL_HANDLE) {
+                vkDeviceWaitIdle(G.dev);
+                vkDestroyBuffer(G.dev, d->buf, NULL);
+                vkFreeMemory(G.dev, d->mem, NULL);
+            }
+            free(d);
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
 int picolm_gpu_device_memset(void *dev_ptr, int value, size_t bytes, int device) {
     if (!G.ready || !dev_ptr || bytes < 1 || device != 0) return 0;
     VkBuffer buf = unwrap_buf(dev_ptr);
