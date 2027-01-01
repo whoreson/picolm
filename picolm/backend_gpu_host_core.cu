@@ -825,7 +825,7 @@ int picolm_gpu_tensor_upload(void **tensor,
     /* Native K-quant upload path. All K-quant types (Q2_K through Q6_K)
      * use native IMMA fast path when eligible. Fall back to scalar
      * dequant when IMMA cannot fire (small S/O, non-256-aligned I). */
-    if ((qtype == 10 || qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 141 || qtype == 139 || qtype == 18 || qtype == 23 || qtype == 138 || qtype == 137 || qtype == 21 || qtype == 17 || qtype == 16 || qtype == 19 || qtype == 22 || qtype == 20) && (I % 256) == 0 && O >= 8) {
+    if ((qtype == 10 || qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 141 || qtype == 140 || qtype == 139 || qtype == 18 || qtype == 23 || qtype == 138 || qtype == 137 || qtype == 21 || qtype == 17 || qtype == 16 || qtype == 19 || qtype == 22 || qtype == 20) && (I % 256) == 0 && O >= 8) {
         size_t blk_size = (qtype == 141) ? GPU_BLOCK_IQ6_K_SIZE :
                           (qtype == 139) ? 144 :
                           (qtype == 140) ? 176 :
@@ -1071,6 +1071,39 @@ int picolm_gpu_tensor_upload(void **tensor,
                 fprintf(stderr, "[GPU] upload: %s (type %d) native, copied to GPU (%zu bytes)\n",
                         qname, qtype, total);
             seen_count++;
+        }
+    }
+    /* PICOLM_IQ5K_DBG: dequantize the first few IQ5_K blocks on the device
+     * and compare against the CPU dequantize_row_iq5_k(). */
+    if (qtype == 140 && getenv("PICOLM_IQ5K_DBG")) {
+        static int dbg_done = 0;
+        if (!dbg_done) {
+            dbg_done = 1;
+            const int nblk = 2;
+            float *dev_out = NULL, *host_out = (float *)malloc((size_t)nblk * 256 * sizeof(float));
+            float cpu_out[512];
+            if (host_out && gpuMalloc((void **)&dev_out, (size_t)nblk * 256 * sizeof(float)) == gpuSuccess) {
+                if (picolm_gpu_dbg_dequant_iq5_k(ctx->stream, t->weights, dev_out, nblk)) {
+                    gpuStreamSynchronize(ctx->stream);
+                    gpuMemcpy(host_out, dev_out, (size_t)nblk * 256 * sizeof(float), gpuMemcpyDeviceToHost);
+                    dequantize_row_iq5_k(weights, cpu_out, nblk * 256);
+                    {
+                        const unsigned char *rb = (const unsigned char *)weights;
+                        fprintf(stderr, "[IQ5K_DBG] raw blk0:");
+                        for (int k = 0; k < 176; k++) fprintf(stderr, " %02x", rb[k]);
+                        fprintf(stderr, "\n");
+                    }
+                    int bad = 0; float maxdiff = 0.0f;
+                    for (int k = 0; k < nblk * 256; k++) {
+                        float d = host_out[k] - cpu_out[k]; if (d < 0) d = -d;
+                        if (d > maxdiff) maxdiff = d;
+                        if (d > 1e-4f) { if (bad < 8) fprintf(stderr, "[IQ5K_DBG] idx %d gpu=%g cpu=%g\n", k, host_out[k], cpu_out[k]); bad++; }
+                    }
+                    fprintf(stderr, "[IQ5K_DBG] I=%d O=%d nblk=%d mismatches=%d/%d maxdiff=%g\n", I, O, nblk, bad, nblk*256, maxdiff);
+                }
+                gpuFree(dev_out);
+            }
+            free(host_out);
         }
     }
     *tp = t;

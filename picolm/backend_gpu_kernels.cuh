@@ -184,6 +184,10 @@ __global__ void picolm_f32_gemv_block(float *y, const float *x, const float *w, 
 __global__ void picolm_moe_combine_kernel(float *out, const float *dwn, const float *w, const float *sg, int K, int D,
                                           int sh_in_dn);
 
+/* Debug helper (PICOLM_IQ5K_DBG): dequantize n_blocks IQ5_K blocks on the
+ * device into out (n_blocks*256 floats, device memory). Returns 1 on ok. */
+int picolm_gpu_dbg_dequant_iq5_k(gpuStream_t stream, const void *w, float *out, int n_blocks);
+
 /* Unified IQ GEMV against Q8_K activations (decode, S=1): one templated
  * kernel, per-type group dequant. which is the GGUF type id: 139 IQ4_K,
  * 23 IQ4_XS, 18 IQ3_XXS, 138 IQ3_K, 137 IQ2_K, 21 IQ3_S, 17 IQ2_XS,
