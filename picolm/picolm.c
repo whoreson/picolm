@@ -456,6 +456,9 @@ static void usage(const char *prog) {
     fprintf(stderr, "  -p <prompt>    Input prompt (or pipe via stdin)\n");
     fprintf(stderr, "  -pf <prompt>   Like -p, but wraps prompt in model-appropriate chat template\n");
     fprintf(stderr, "  --prompt-file <path>  Read the prompt from a file (for prompts too long for argv)\n");
+    fprintf(stderr, "  --ppl <N>      Perplexity of the --prompt-file text in chunks of N tokens,\n"
+                    "                 scored like llama-perplexity (second half of each chunk), then exit\n");
+    fprintf(stderr, "  --ppl-chunks <K>  Score at most K chunks\n");
     fprintf(stderr, "  -n <int>       Max tokens to generate (default: 256)\n");
     fprintf(stderr, "  -t <float>     Temperature (default: 0.8, 0=greedy)\n");
     fprintf(stderr, "  -k <float>     Top-p / nucleus sampling (default: 0.9)\n");
@@ -1638,6 +1641,93 @@ static void cli_checkpoint_protect_tail(void) {
     }
 }
 
+/* --ppl N: perplexity of the --prompt-file text, scored like llama.cpp's
+ * llama-perplexity so the numbers compare: the tokens are cut into chunks of N,
+ * the first token of a chunk is replaced by BOS when the model adds one, and
+ * the second half of each chunk is scored (-log p(t[j+1] | t[0..j]) for
+ * j = N/2 .. N-2). The first half goes through the normal prefill, the scored
+ * half token by token through the normal decode, so both paths are exercised
+ * the way generation uses them. Reports PPL with a +- (1 sigma) estimate and
+ * how often the argmax is the next token. */
+static int run_ppl(model_t *m, const int *tok, int n_tok, int n_ctx, int max_chunks, int bos_id) {
+    const int V = m->config.vocab_size;
+    if (n_ctx < 16 || n_ctx > m->config.max_seq_len) {
+        fprintf(stderr, "ERROR: --ppl %d must be in 16..%d (-c)\n", n_ctx, m->config.max_seq_len);
+        return 1;
+    }
+    int n_chunks = n_tok / n_ctx;
+    if (max_chunks > 0 && n_chunks > max_chunks) n_chunks = max_chunks;
+    if (n_chunks < 1) { fprintf(stderr, "ERROR: --ppl needs at least %d tokens, the text has %d\n", n_ctx, n_tok); return 1; }
+    int *ct = (int *)malloc((size_t)n_ctx * sizeof(int));
+    if (!ct) return 1;
+    const int first = n_ctx / 2;
+    double nll = 0.0, nll2 = 0.0;
+    long n_scored = 0, n_top1 = 0;
+    const double t0 = get_time_ms();
+    fprintf(stderr, "ppl: %d chunks of %d tokens, scoring %d per chunk\n", n_chunks, n_ctx, n_ctx - 1 - first);
+    for (int c = 0; c < n_chunks; c++) {
+        memcpy(ct, tok + (size_t)c * n_ctx, (size_t)n_ctx * sizeof(int));
+        if (bos_id >= 0) ct[0] = bos_id;
+        model_recurrent_state_reset(m);
+#ifdef PICOLM_GPU
+        if (m->gpu.kv_active) {
+            model_ssm_state_reset_gpu(m);
+            picolm_gpu_kv_cache_clear(m->gpu.device);
+        }
+#endif
+        if (m->state.kv_block) memset(m->state.kv_block, 0, m->state.kv_size);
+        /* The same calls as the generation loop: the GPU pipelines when the GPU
+         * KV cache is active (model_forward_prefill alone takes the host path). */
+        float *logits = NULL;
+        int gpu_prefill_used = 0;
+#ifdef PICOLM_GPU
+        const char *gp = getenv("PICOLM_GPU_PATH");
+        const int gpu = m->gpu.kv_active && (gp ? atoi(gp) : 1);
+        if (gpu) {
+            logits = model_forward_prefill_gpu(m, ct, first + 1, 0, NULL);
+            if (logits) gpu_prefill_used = 1;
+        }
+#endif
+        if (!logits) logits = model_forward_prefill(m, ct, first + 1, 0, NULL);
+        if (!logits) { fprintf(stderr, "ERROR: prefill failed at chunk %d\n", c); free(ct); return 1; }
+#ifdef PICOLM_GPU
+        if (m->gpu.kv_active && m->config.has_ssm && !gpu_prefill_used)
+            picolm_ssm_state_sync_to_device(m, m->gpu.device);
+#endif
+        for (int j = first; j < n_ctx - 1; j++) {
+            if (j > first) {
+                logits = NULL;
+#ifdef PICOLM_GPU
+                if (gpu) {
+                    logits = model_forward_gpu(m, ct[j], j);
+                    if (!logits) logits = model_forward(m, ct[j], j);
+                } else
+#endif
+                {
+                    logits = model_forward(m, ct[j], j);
+                }
+            }
+            if (!logits) { fprintf(stderr, "ERROR: forward failed at chunk %d pos %d\n", c, j); free(ct); return 1; }
+            double mx = logits[0]; int am = 0;
+            for (int v = 1; v < V; v++) if (logits[v] > mx) { mx = logits[v]; am = v; }
+            double se = 0.0;
+            for (int v = 0; v < V; v++) se += exp((double)logits[v] - mx);
+            const double lp = (double)logits[ct[j + 1]] - mx - log(se);
+            nll -= lp; nll2 += lp * lp; n_scored++;
+            n_top1 += (am == ct[j + 1]);
+        }
+        const double mean = nll / n_scored;
+        fprintf(stderr, "[ppl] chunk %d/%d: ppl %.4f  top1 %.2f%%  (%.1f s)\n", c + 1, n_chunks, exp(mean),
+                100.0 * n_top1 / n_scored, (get_time_ms() - t0) / 1000.0);
+    }
+    const double mean = nll / n_scored, var = nll2 / n_scored - mean * mean;
+    const double err = (n_scored > 1 && var > 0) ? sqrt(var / (n_scored - 1)) : 0.0;
+    printf("PPL: %.4f +/- %.4f  (top1 %.2f%%, %ld tokens scored, %d chunks of %d)\n",
+           exp(mean), exp(mean) * err, 100.0 * n_top1 / n_scored, n_scored, n_chunks, n_ctx);
+    free(ct);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     fp16_table_init();
 
@@ -1674,7 +1764,8 @@ int main(int argc, char **argv) {
     const char *grammar_file = NULL;   /* --grammar <file.gbnf> */
     const char *grammar_root = NULL;   /* --grammar-root <rule> */
     int    benchmark_mode = 0;
-    int    benchmark_live = 0;   /* --benchmark-live: per-layer timing during normal generation */
+    int    benchmark_live = 0;  /* --benchmark-live: per-layer timing during normal generation */
+    int    ppl_ctx = 0, ppl_chunks = 0;   /* --ppl, --ppl-chunks */
     const char *cache_file = NULL;
     kv_cache_type_t kv_type_k = KV_CACHE_F16;
     kv_cache_type_t kv_type_v = KV_CACHE_F16;
@@ -1754,6 +1845,10 @@ int main(int argc, char **argv) {
              * reference implementation consumed, so tokenizer divergence
              * cannot contaminate a logits comparison. */
             raw_tokens_spec = strdup(argv[++i]);
+        } else if (strcmp(argv[i], "--ppl") == 0 && i + 1 < argc) {
+            ppl_ctx = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--ppl-chunks") == 0 && i + 1 < argc) {
+            ppl_chunks = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--prompt-file") == 0 && i + 1 < argc) {
             /* Read the prompt from a file. Needed because a long-context
              * benchmark prompt (tens of KB) exceeds the Windows/MSYS argument
@@ -2698,6 +2793,7 @@ int main(int argc, char **argv) {
     if (raw_tokens_spec) max_prompt_tokens += 4096;
     int *prompt_tokens = (int *)malloc((size_t)max_prompt_tokens * sizeof(int));
     int n_prompt;
+    int prompt_bos_prepended = 0;   /* 1 if the encode path below added a BOS itself */
     if (raw_tokens_spec) {
         /* --tokens: bypass tokenizer entirely, parse raw IDs directly */
         n_prompt = 0;
@@ -2725,6 +2821,7 @@ int main(int argc, char **argv) {
             n_prompt = qwen_tokenize_encode_n(&qwen_enc, prompt, qlen, prompt_tokens + 1, max_prompt_tokens - 1);
             prompt_tokens[0] = (int)tokenizer.bos_id;
             n_prompt++;
+            prompt_bos_prepended = 1;
         } else {
             /* Use the KNOWN length when the prompt came from a file: it may hold
              * embedded NUL bytes, and strlen() would silently cut the prompt
@@ -2734,8 +2831,17 @@ int main(int argc, char **argv) {
         }
     } else {
         n_prompt = tokenizer_encode(&tokenizer, prompt, prompt_tokens, max_prompt_tokens, model.tok_add_bos);
+        prompt_bos_prepended = model.tok_add_bos ? 1 : 0;
     }
     fprintf(stderr, "%0.1fms: tokenized %d tokens\n", (double)(clock() - t_start_token) / CLOCKS_PER_SEC * 1000.0, n_prompt);
+    if (ppl_ctx > 0) {
+        /* BOS at each chunk start when the encode path above prepended one;
+         * raw --tokens bypasses the tokenizer, so its IDs are scored as-is. */
+        const int bos = (prompt_bos_prepended && n_prompt > 0) ? (int)tokenizer.bos_id : -1;
+        int rc = run_ppl(&model, prompt_tokens + (bos >= 0 ? 1 : 0), n_prompt - (bos >= 0 ? 1 : 0), ppl_ctx, ppl_chunks, bos);
+        model_free(&model);
+        return rc;
+    }
 
     /* Defensive: n_prompt == 0 with non-empty input usually means stale .o files
      * (e.g. after a clean was missed). Catch this early with a clear message. */

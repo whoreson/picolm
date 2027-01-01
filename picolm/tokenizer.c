@@ -219,7 +219,7 @@ int tokenizer_load(tokenizer_t *t, const model_t *m) {
 
     /* Gemma 4: BPE merge ranks */
     t->bpe_merges = 0; t->merge_hash = NULL; t->merge_str = NULL; t->merge_len = NULL; t->n_merges = 0;
-    if (m->config.is_gemma4 && m->tok_merges_data && m->tok_n_merges > 0) {
+    if ((m->config.is_gemma4 || m->tok_space_marker == 1) && m->tok_merges_data && m->tok_n_merges > 0) {
         int nm = (int)m->tok_n_merges;
         uint32_t cap = 1; while (cap < (uint32_t)nm * 2) cap <<= 1;
         t->merge_hash = (int *)malloc((size_t)cap * sizeof(int));
@@ -314,8 +314,10 @@ static void bpe_tokenize_fragment(const tokenizer_t *t, const char *frag, int fr
     if (!esc) return;
     int n = 0;
     for (int i = 0; i < frag_len; i++) {
-        if (frag[i] == ' ') { esc[n++] = (char)0xE2; esc[n++] = (char)0x96; esc[n++] = (char)0x81; }
-        else esc[n++] = frag[i];
+        if (frag[i] == ' ') {
+            /* BPE vocab stores space as U+0120 (0xC3 0x90), not U+2581. */
+            esc[n++] = (char)0xC3; esc[n++] = (char)0x90;
+        } else esc[n++] = frag[i];
     }
     for (int i = 0; i < n; ) {
         int nl = esc[i] == '\n', j = i;
