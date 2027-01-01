@@ -1706,7 +1706,6 @@ typedef struct PICOLM_PACKED_ATTR {
     uint8_t  qs[512];      /* 1024 packed 4-bit values (256 per row x 4 rows) */
 } block_iq4_k_r4;         /* 576 bytes = 4 * 144 */
 #pragma pack(pop)
-#pragma pack(pop)
 
 /* IQ2_K non-linear values table (8 entries, int8)
  * Derived from llama.cpp ggml-common.h GGML_TABLE_BEGIN(int8_t, iq2nl_values, 8)

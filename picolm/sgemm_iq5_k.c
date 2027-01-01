@@ -116,9 +116,10 @@ static inline int8x16_t iq5_neon_decode_group(const block_iq5_k *x, int g,
     }
     b = vandq_u8(b, vdupq_n_u8(1));
     idx = vorrq_u8(idx, vshlq_n_u8(b, 4));
-    const uint8x16x2_t t2 = { ((x->extra >> g) & 1) ? tbl[2] : tbl[0],
-                              ((x->extra >> g) & 1) ? tbl[3] : tbl[1] };
-    return vqtbl2q_u8(t2, idx);
+    uint8x16x2_t t2;
+    t2.val[0] = vreinterpretq_u8_s8(((x->extra >> g) & 1) ? tbl[2] : tbl[0]);
+    t2.val[1] = vreinterpretq_u8_s8(((x->extra >> g) & 1) ? tbl[3] : tbl[1]);
+    return vreinterpretq_s8_u8(vqtbl2q_u8(t2, idx));
 }
 
 static inline void iq5_neon_load_tables(int8x16_t tbl[4]) {
@@ -693,6 +694,150 @@ static inline void iq5_r4_decode16(const block_iq5_k_r4 *b, int ib, int k, int h
                            _mm_cmpgt_epi8(idx, _mm_set1_epi8(15)));
 }
 
+/* Fast decode path: all four rows for one 32-value subblock ib are
+ * decoded together, sharing the two 256-bit qs loads and the 16-byte
+ * qh load. The LUT lookup is a single 256-bit shuffle pair, and the
+ * qh bit for all 32 positions is built in three vector ops: AND with
+ * a per-word (1<<f) mask, then cmpgt/AND to collapse (1<<f) to 1. */
+static inline int iq5_r4_scale_fast(const block_iq5_k_r4 *b, int ib, int k, int half) {
+    const int is = 8 * ib + k + (half ? 4 : 0);
+    return (((b->scales_l[is & 31] >> (4 * ((is >> 5) & 1))) & 0xf) |
+           (((b->scales_h[is & 15] >> (2 * ((is >> 4) & 3))) & 3) << 4)) - 32;
+}
+
+static void iq5_r4_decode_avx2(const void *vx, const void *wy, int n, float *out) {
+    const block_iq5_k_r4 *blocks = (const block_iq5_k_r4 *)vx;
+    const block_q8_K *y = (const block_q8_K *)wy;
+    const int nb = n / QK_K;
+    __m128i tbl[4];
+    tbl[0] = _mm_loadu_si128((const __m128i *)(iq5nl_values + 0));
+    tbl[1] = _mm_loadu_si128((const __m128i *)(iq5nl_values + 16));
+    tbl[2] = _mm_loadu_si128((const __m128i *)(iq5nl_values + 32));
+    tbl[3] = _mm_loadu_si128((const __m128i *)(iq5nl_values + 48));
+    const __m256i t0_256 = _mm256_inserti128_si256(_mm256_castsi128_si256(tbl[0]), tbl[0], 1);
+    const __m256i t1_256 = _mm256_inserti128_si256(_mm256_castsi128_si256(tbl[1]), tbl[1], 1);
+    const __m256i t2_256 = _mm256_inserti128_si256(_mm256_castsi128_si256(tbl[2]), tbl[2], 1);
+    const __m256i t3_256 = _mm256_inserti128_si256(_mm256_castsi128_si256(tbl[3]), tbl[3], 1);
+    /* qs extract masks: bytes [4k..4k+3] of each lane (chunk 0 in the low
+     * lane, chunk 16/32/48 in the corresponding lane of the second load). */
+    __m256i mask_k[4];
+    for (int k = 0; k < 4; ++k) {
+        uint8_t mb[32];
+        for (int lane = 0; lane < 2; ++lane)
+            for (int i = 0; i < 16; ++i)
+                mb[lane * 16 + i] = (uint8_t)(i < 4 ? 4 * k + i : 0x80);
+        mask_k[k] = _mm256_loadu_si256((const __m256i *)mb);
+    }
+    __m128i mask_k_qh[4];
+    for (int k = 0; k < 4; ++k) {
+        uint8_t mb[16];
+        for (int i = 0; i < 16; ++i) mb[i] = (uint8_t)(i < 4 ? 4 * k + i : 0x80);
+        mask_k_qh[k] = _mm_loadu_si128((const __m128i *)mb);
+    }
+    const __m128i m0f = _mm_set1_epi8(0x0f);
+    const __m128i idx_lo = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7);
+    const __m128i idx_hi = _mm_setr_epi8(8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15);
+    const __m128i mask_hi = _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, -1);
+    const __m128i dup_idx = _mm_setr_epi8(0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3);
+    const __m256i m0f256 = _mm256_set1_epi8(0x0f);
+    /* Per-word (1<<f) mask: f = [0,4,1,5,2,6,3,7] by 32-bit word. */
+    const __m256i mask_f256 = _mm256_loadu_si256((const __m256i *)((const uint8_t[]){
+        1, 1, 1, 1, 16, 16, 16, 16, 2, 2, 2, 2, 32, 32, 32, 32,
+        4, 4, 4, 4, 64, 64, 64, 64, 8, 8, 8, 8, 128, 128, 128, 128 }));
+    float result[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int ibl = 0; ibl < nb; ++ibl) {
+        const block_iq5_k_r4 *b = blocks + ibl;
+        short sc[4][16];
+        for (int k = 0; k < 4; ++k)
+            for (int ib = 0; ib < 8; ++ib) {
+                sc[k][2 * ib] = (short)iq5_r4_scale_fast(b, ib, k, 0);
+                sc[k][2 * ib + 1] = (short)iq5_r4_scale_fast(b, ib, k, 1);
+            }
+        __m256i acc[4];
+        for (int k = 0; k < 4; ++k) acc[k] = _mm256_setzero_si256();
+        for (int ib = 0; ib < 8; ++ib) {
+            const __m256i L0 = _mm256_loadu_si256((const __m256i *)(b->qs + 64 * ib));
+            const __m256i L1 = _mm256_loadu_si256((const __m256i *)(b->qs + 64 * ib + 32));
+            const __m128i Qh128 = _mm_loadu_si128((const __m128i *)(b->qh + 16 * ib));
+            for (int k = 0; k < 4; ++k) {
+                /* Extract [A(4), B(4), C(4), D(4)] for row k: the shuffle
+                 * picks bytes [4k..4k+3] of each lane, i.e. chunks 0/16 from
+                 * L0 and 32/48 from L1. */
+                const __m256i s0 = _mm256_shuffle_epi8(L0, mask_k[k]);
+                const __m256i s1 = _mm256_shuffle_epi8(L1, mask_k[k]);
+                const __m128i ac = _mm_shuffle_epi8(
+                    _mm_unpacklo_epi64(_mm256_castsi256_si128(s0),
+                                        _mm256_extracti128_si256(s0, 1)),
+                    _mm_setr_epi8(0, 1, 2, 3, 8, 9, 10, 11,
+                                  (char)0x80, (char)0x80, (char)0x80, (char)0x80,
+                                  (char)0x80, (char)0x80, (char)0x80, (char)0x80));
+                const __m128i bd = _mm_shuffle_epi8(
+                    _mm_unpacklo_epi64(_mm256_castsi256_si128(s1),
+                                        _mm256_extracti128_si256(s1, 1)),
+                    _mm_setr_epi8(0, 1, 2, 3, 8, 9, 10, 11,
+                                  (char)0x80, (char)0x80, (char)0x80, (char)0x80,
+                                  (char)0x80, (char)0x80, (char)0x80, (char)0x80));
+                const __m128i qs16 = _mm_shuffle_epi8(
+                    _mm_unpacklo_epi64(ac, bd),
+                    _mm_setr_epi8(0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7,
+                                  12, 13, 14, 15));
+                const __m128i lo = _mm_and_si128(qs16, m0f);
+                const __m128i hi = _mm_and_si128(_mm_srli_epi16(qs16, 4), m0f);
+                const __m128i low16 = _mm_blendv_epi8(_mm_shuffle_epi8(lo, idx_lo),
+                                                      _mm_shuffle_epi8(hi, idx_lo), mask_hi);
+                const __m128i high16 = _mm_blendv_epi8(_mm_shuffle_epi8(lo, idx_hi),
+                                                        _mm_shuffle_epi8(hi, idx_hi), mask_hi);
+                const __m256i nibble256 = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(low16), high16, 1);
+                /* qh bit for all 32 positions. */
+                const __m128i d128 = _mm_shuffle_epi8(
+                    _mm_shuffle_epi8(Qh128, mask_k_qh[k]), dup_idx);
+                const __m256i d256 = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(d128), d128, 1);
+                /* AND result is either 0 or (1<<f); cmpeq against the mask
+                 * distinguishes them (cmpgt would misread 0x80 as -128). */
+                const __m256i qh_bit = _mm256_and_si256(
+                    _mm256_cmpeq_epi8(_mm256_and_si256(d256, mask_f256), mask_f256),
+                    _mm256_set1_epi8(1));
+                const __m256i idx256 = _mm256_or_si256(
+                    nibble256,
+                    _mm256_and_si256(_mm256_slli_epi16(qh_bit, 4),
+                                      _mm256_set1_epi8(0x10)));
+                const __m256i sel = _mm256_and_si256(idx256, m0f256);
+                /* extra bit selects the 32-entry LUT half: extra[k] for the
+                 * first 16 values, extra[k+4] for the second 16. */
+                const __m256i sel_extra = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm_set1_epi8(((b->extra[k] >> ib) & 1) ? -1 : 0)),
+                    _mm_set1_epi8(((b->extra[k + 4] >> ib) & 1) ? -1 : 0), 1);
+                const __m256i w = _mm256_blendv_epi8(
+                    _mm256_blendv_epi8(_mm256_shuffle_epi8(t0_256, sel),
+                                       _mm256_shuffle_epi8(t1_256, sel),
+                                       _mm256_cmpgt_epi8(idx256, _mm256_set1_epi8(15))),
+                    _mm256_blendv_epi8(_mm256_shuffle_epi8(t2_256, sel),
+                                       _mm256_shuffle_epi8(t3_256, sel),
+                                       _mm256_cmpgt_epi8(idx256, _mm256_set1_epi8(15))),
+                    sel_extra);
+                const __m256i yy = _mm256_loadu_si256((const __m256i *)(y[ibl].qs + 32 * ib));
+                const __m256i sc256 = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm_set1_epi16(sc[k][2 * ib])),
+                    _mm_set1_epi16(sc[k][2 * ib + 1]), 1);
+                acc[k] = _mm256_add_epi32(acc[k], _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(yy, w)),
+                    sc256));
+            }
+        }
+        for (int k = 0; k < 4; ++k) {
+            __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(acc[k]),
+                                       _mm256_extracti128_si256(acc[k], 1));
+            s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0x4e));
+            s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0xb1));
+            result[k] += (float)_mm_cvtsi128_si32(s4) *
+                         fp16_to_fp32_lookup(b->d[k]) * y[ibl].d;
+        }
+    }
+    for (int k = 0; k < 4; ++k) out[k] = result[k];
+}
+
 static void iq5_r4_row_dot(const block_iq5_k_r4 *blocks, const block_q8_K *y,
                            int n, int k, float *out) {
     const int nb = n / QK_K;
@@ -726,6 +871,10 @@ static void iq5_r4_row_dot(const block_iq5_k_r4 *blocks, const block_q8_K *y,
 }
 
 void vec_dot_iq5_k_r4_q8_k_avx2(const void *vx, const void *wy, int n, float *out, int nrows) {
+    if (nrows == 4 && n % QK_K == 0) {
+        iq5_r4_decode_avx2(vx, wy, n, out);
+        return;
+    }
     if (nrows != 4 || n % QK_K != 0) {
         vec_dot_r4_q8_k_dequant_ref(vx, wy, n, out, nrows,
             (void (*)(const void *, float *, int, int))dequantize_row_iq5_k_r4_single,
