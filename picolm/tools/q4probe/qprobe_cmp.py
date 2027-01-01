@@ -73,10 +73,13 @@ def parse(path):
             if line.startswith("@meta "):
                 k, _, v = line[6:].partition("=")
                 d.meta[k] = v
+                if k == "tokens":
+                    d.tokens = [(i, int(x)) for i, x in enumerate(v.split())]
             elif line.startswith("@tok "):
-                parts = line.split(None, 3)
-                d.tokens.append((int(parts[1]), int(parts[2]),
-                                 parts[3].strip('"') if len(parts) > 3 else ""))
+                if not any(t[0] == int(line.split()[1]) for t in d.tokens if len(t) == 2):
+                    parts = line.split(None, 3)
+                    d.tokens.append((int(parts[1]), int(parts[2]),
+                                     parts[3].strip('"') if len(parts) > 3 else ""))
             elif line.startswith("@tensor "):
                 finish()
                 parts = line.split()
@@ -162,8 +165,59 @@ def main():
         return 2
 
     # ---- comparability gate -------------------------------------------------
+    # PicoLM prepends a BOS token when the GGUF says add_bos_token, so its
+    # prompt_tokens are [BOS] + the raw sequence while the reference dumps the
+    # raw sequence.  That shifts every captured position by one: the two
+    # dumps then report different `pos` values for the SAME token.  Detect
+    # that (test tokens == ref tokens with one extra leading id) and re-key
+    # the test dump's tensors by pos-1, instead of refusing -- or worse,
+    # diffing two different tokens.  If the token sequences differ any other
+    # way, the pos mismatch is still a refusal.
+    def _ids(d):
+        return [t[1] for t in d.tokens] if d.tokens else None
+    r_ids, t_ids = _ids(R), _ids(T)
+    bos_shift = False
+    if r_ids is not None and t_ids is not None and r_ids != t_ids \
+            and len(t_ids) == len(r_ids) + 1 and t_ids[1:] == r_ids:
+        print("NOTE: test dump has one extra leading token (BOS prepended); "
+              "shifting test positions by -1 to align on token id", file=sys.stderr)
+        T.tensors = {(p - 1, n): v for (p, n), v in list(T.tensors.items()) if p > 0}
+        bos_shift = True
+
+    # The prompt STRING hash can match while the TOKENIZERS disagree.  Two
+    # engines given identical text can split it into different pieces: the
+    # 14-token prompt "Robert Boulter is ..." came out as
+    #   llama.cpp: Robert | B | oul | ter | is ...
+    #   PicoLM   : Robert | <3 different ids> | is ...
+    # i.e. the SAME word got tokenized two ways (different BPE merge set /
+    # vocab ordering).  Both dumps then have the same n_prompt, the same
+    # prompt hash and the same pos, so nothing in the old gate fired -- but
+    # the two engines were asked to predict from DIFFERENT token sequences,
+    # and the resulting per-layer "divergence" (ratio 0.99, cosim 0.97 at
+    # l28) is an artifact of that, not a port bug.  This is the same failure
+    # mode the comparability gate exists to prevent, so it must be a
+    # refusal, not a warning: there is no way to diff two token sequences.
+    tokbad = None
+    if r_ids is not None and t_ids is not None and not bos_shift \
+            and r_ids != t_ids:
+        if len(r_ids) != len(t_ids):
+            tokbad = ("prompt token COUNT differs: ref=%d test=%d"
+                      % (len(r_ids), len(t_ids)))
+        else:
+            first = next(i for i, (a, b) in enumerate(zip(r_ids, t_ids))
+                         if a != b)
+            tokbad = ("prompt token ids differ from index %d on:\n"
+                      "    ref : ... %s ...\n"
+                      "    test: ... %s ...\n"
+                      "    (identical text, different tokenization -- the two\n"
+                      "     engines are not predicting from the same tokens)"
+                      % (first,
+                         " ".join(str(x) for x in r_ids[max(0, first - 2):first + 4]),
+                         " ".join(str(x) for x in t_ids[max(0, first - 2):first + 4])))
     bad = []
-    for k in ("n_vocab", "arch", "prompt", "pos"):
+    if tokbad:
+        bad.append(tokbad)
+    for k in ("n_vocab", "arch", "prompt"):
         rv, tv = R.meta.get(k), T.meta.get(k)
         if rv != tv:
             bad.append("%s: ref=%r test=%r" % (k, rv, tv))
@@ -210,6 +264,12 @@ def main():
                 pass
         return (1, {"embd": -2, "final": 0, "logits": 1}.get(name, 9), 0)
 
+    if R.meta.get("pos") != T.meta.get("pos") and not bos_shift:
+        print("NOT COMPARABLE -- refusing to diff: captured positions differ "
+              "(ref pos=%s test pos=%s) and the token sequences do not differ "
+              "only by a leading BOS." % (R.meta.get("pos"), T.meta.get("pos")),
+              file=sys.stderr)
+        return 3
     common = sorted(rnames & tnames, key=order_key)
     first_bad = None
     n_bad_tensors = 0
