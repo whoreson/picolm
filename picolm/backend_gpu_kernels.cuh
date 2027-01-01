@@ -437,6 +437,16 @@ int picolm_gpu_attention_decode_warp_launch(dim3 grid, gpuStream_t stream,
     int n_splits, int chunk_size, int n_swa, int kv_type,
     int t_lo, int t_hi, int n_splits_total, int split_off,
     size_t kv_pos_stride_v_bytes, int kv_type_v);
+/* Tile decode attention: all KV types 0..4, returns 0 if the shape is not instantiated. */
+int picolm_gpu_attention_decode_tile_launch(dim3 grid, gpuStream_t stream,
+    float *partial_max, float *partial_sum, float *partial_acc, const float *q_dev,
+    const uint16_t *kv_k, const uint16_t *kv_v, int layer_ordinal, int pos,
+    int n_heads, int n_kv_heads, int head_dim, int max_seq_len,
+    size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes,
+    int n_splits, int chunk_size, int n_swa, int kv_type,
+    int t_lo, int t_hi, int n_splits_total, int split_off,
+    size_t kv_pos_stride_v_bytes, int kv_type_v);
+
 
 /* Partial state layout (flat float buffer, sized by the host wrapper):
  *   partial_max: [n_heads][n_splits]
