@@ -306,8 +306,8 @@ static void bpe_word(const tokenizer_t *t, const char *w, int n, int *tokens, in
     free(st);
 }
 
-/* Raw text fragment: spaces -> U+2581, split into runs of non-newlines and
- * runs of newlines, BPE each run. */
+/* Raw text fragment: spaces -> space marker (see below), split into runs
+ * of non-newlines and runs of newlines, BPE each run. */
 static void bpe_tokenize_fragment(const tokenizer_t *t, const char *frag, int frag_len,
                                   int *tokens, int max_tokens, int *out_pos) {
     char *esc = (char *)malloc((size_t)frag_len * 3 + 1);
@@ -315,8 +315,18 @@ static void bpe_tokenize_fragment(const tokenizer_t *t, const char *frag, int fr
     int n = 0;
     for (int i = 0; i < frag_len; i++) {
         if (frag[i] == ' ') {
-            /* BPE vocab stores space as U+0120 (0xC3 0x90), not U+2581. */
-            esc[n++] = (char)0xC3; esc[n++] = (char)0x90;
+            /* Space marker, mirroring spm_tokenize_fragment(): U+0100 for
+             * smollm/Qwen-style BPE (space_marker 1/3), literal space for
+             * marker 2, U+2581 otherwise. The merges and vocab both use
+             * U+0100 for smollm (e.g. token 389 = C4 A0 42); converting to
+             * U+0120 made every space-prefixed merge miss. */
+            if (t->space_marker == 1 || t->space_marker == 3) {
+                esc[n++] = (char)0xC4; esc[n++] = (char)0xA0;
+            } else if (t->space_marker == 2) {
+                esc[n++] = ' ';
+            } else {
+                esc[n++] = (char)0xE2; esc[n++] = (char)0x96; esc[n++] = (char)0x81;
+            }
         } else esc[n++] = frag[i];
     }
     for (int i = 0; i < n; ) {
