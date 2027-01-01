@@ -3155,7 +3155,11 @@ int parse_gguf(model_t *m, int max_seq_len) {
     /* Total tensor count: use split.tensors.count if split, else header n_tensors */
     uint64_t total_tensor_count = (m->split_tensors_count > 0) ? (uint64_t)m->split_tensors_count : n_tensors;
 
-    tensor_info_t *tinfos = (tensor_info_t *)malloc(total_tensor_count * sizeof(tensor_info_t));
+    /* calloc, not malloc: tensor entries with n_dims == 0 (scalar tensors,
+     * e.g. hieronymus.eng_gate_scale) never write dims[], so dims[] must
+     * start zeroed -- an uninitialized dims[0] makes the bounds check
+     * below compute a bogus row size and reject the file. */
+    tensor_info_t *tinfos = (tensor_info_t *)calloc(total_tensor_count, sizeof(tensor_info_t));
     if (!tinfos) { fprintf(stderr, "OOM allocating tensor info\n"); return -1; }
 
     /* Parse tensor tables from each split */
@@ -3294,8 +3298,9 @@ int parse_gguf(model_t *m, int max_seq_len) {
          * (same layout as 203, just a different type ID assignment). */
         if (qtype == (gguf_type_t)208)
             qtype = GGUF_TYPE_Q8_0_R8;
-        /* Check tensor data is within file bounds */
-        size_t row_sz = gguf_type_row_size(qtype, (int)tinfos[i].dims[0]);
+        /* Check tensor data is within file bounds. A scalar tensor
+         * (n_dims == 0) is a single element, whatever its type. */
+        size_t row_sz = gguf_type_row_size(qtype, tinfos[i].n_dims ? (int)tinfos[i].dims[0] : 1);
             size_t rows = 1;
             for (uint32_t _d = 1; _d < tinfos[i].n_dims; _d++) rows *= tinfos[i].dims[_d];
             size_t sz = rows * row_sz;
@@ -4679,7 +4684,7 @@ int parse_gguf(model_t *m, int max_seq_len) {
         gguf_type_t qt = (gguf_type_t)tinfos[i].type;
         int _si = tinfos[i].split_idx;
         void *ptr = (void *)((uint8_t *)m->splits[_si].mmap_addr + m->tensor_data_base[_si] + tinfos[i].offset);
-        size_t nrows = tinfos[i].dims[0];
+        size_t nrows = tinfos[i].n_dims ? tinfos[i].dims[0] : 1; /* scalar: 1 element */
         for (uint64_t d = 1; d < tinfos[i].n_dims; d++) nrows *= tinfos[i].dims[d];
 
         if (qt == GGUF_TYPE_F32) {
