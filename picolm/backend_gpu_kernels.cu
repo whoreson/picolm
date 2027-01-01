@@ -2043,16 +2043,18 @@ __device__ static inline void iqg_iq5_k(const uint8_t *wb, int g, int8_t *w, flo
     *dc = 0.0f;
     const int tbl = (int)((extra >> g) & 1u) * 32;
     const int shift = 2 * (ib64 & 3);
-    const uint8_t *qs = wb + 16 + 32 * ib64;
-    /* qh is SHARED by all four 64-value sub-blocks (bit plane 2*ib64);
-     * the pointer stays at the block base, matching dequant_iq5_K. */
-    const uint8_t *qh = wb + 144;
+    /* Hoist the 4-way per-group branch out of the loop (same lesson as
+     * picolm_iq6_K_gemv_row): the qs/qh byte offset is 0 or 16 (p&1), the
+     * nibble is low (p<2) or high (p>=2), and the 5th bit is plane
+     * 2*ib64 + (p>=2) of the SHARED qh bytes. qh's pointer stays at the
+     * block base (all four sub-blocks share it). */
+    const int qo = (p & 1) ? 16 : 0;
+    const uint8_t *qs = wb + 16 + 32 * ib64 + qo;
+    const uint8_t *qh = wb + 144 + qo;
+    const int nib_sh = (p >= 2) ? 4 : 0;
+    const int hi_bit = shift + ((p >= 2) ? 1 : 0);
     for (int j = 0; j < 16; j++) {
-        int idx;
-        if (p == 0)      idx = (qs[j]      & 0x0F) | (((qh[j] >> shift) & 1) << 4);
-        else if (p == 1) idx = (qs[j + 16] & 0x0F) | (((qh[j + 16] >> shift) & 1) << 4);
-        else if (p == 2) idx = (qs[j] >> 4) | (((qh[j] >> shift) & 2) << 3);
-        else             idx = (qs[j + 16] >> 4) | (((qh[j + 16] >> shift) & 2) << 3);
+        const int idx = ((qs[j] >> nib_sh) & 0x0F) | (((qh[j] >> hi_bit) & 1) << 4);
         w[j] = (int8_t)iq5nl_values_dev[tbl + idx];
     }
 }
@@ -11187,7 +11189,7 @@ static void gemmf_pick_tile(int S, int O, int nsm, int *bm_out, int *bn_out) {
 #endif
 
 /* Returns 1 if launched, 0 if the shape / format / alignment is unsupported (caller falls back).
- * fmt: 5 = Q5_K, 6 = Q6_K, 8 = Q8_0. */
+ * fmt: 5 = Q5_K, 6 = Q6_K, 7 = IQ6_K, 8 = Q8_0, 9 = IQ4_K, 20 = IQ5_K, ... */
 int picolm_gpu_gemm_f16_launch(gpuStream_t stream, int fmt, float *y, const float *x, const void *w,
                                int S, int I, int O, size_t row_bytes, int x_stride, int y_stride) {
 #ifdef __HIP__
@@ -11199,7 +11201,7 @@ int picolm_gpu_gemm_f16_launch(gpuStream_t stream, int fmt, float *y, const floa
     if (fmt == GEMMF_Q5_K || fmt == GEMMF_Q6_K || fmt == GEMMF_IQ6_K || fmt == GEMMF_IQ4_K ||
         fmt == GEMMF_IQ3_XXS || fmt == GEMMF_IQ4_XS || fmt == GEMMF_IQ3_K || fmt == GEMMF_IQ2_K ||
         fmt == GEMMF_IQ3_S || fmt == GEMMF_IQ2_XS || fmt == GEMMF_IQ2_S ||
-        fmt == GEMMF_IQ2_XXS || fmt == GEMMF_IQ1_S || fmt == GEMMF_IQ4_NL) { if (I % 256) return 0; }
+        fmt == GEMMF_IQ2_XXS || fmt == GEMMF_IQ1_S || fmt == GEMMF_IQ4_NL || fmt == GEMMF_IQ5_K) { if (I % 256) return 0; }
     else if (fmt == GEMMF_Q8_0) { if (I % 64) return 0; }
     else return 0;
     const int xs = x_stride > 0 ? x_stride : I, ys = y_stride > 0 ? y_stride : O;
@@ -11211,6 +11213,8 @@ int picolm_gpu_gemm_f16_launch(gpuStream_t stream, int fmt, float *y, const floa
     if (fmt == GEMMF_IQ6_K && (((uintptr_t)w & 3) || (row_bytes & 3))) return 0;    /* 4-byte cp.async: 212 = 4*53, so
                                        every row of an IQ6_K tensor is 4-aligned whenever the base is */
     if (fmt == GEMMF_IQ4_K && ((uintptr_t)w & 3)) return 0;   /* 144 = 16*9: rows 16-aligned,
+                                       so only the base pointer needs checking */
+    if (fmt == GEMMF_IQ5_K && ((uintptr_t)w & 3)) return 0;   /* 176 = 16*11: rows 16-aligned,
                                        so only the base pointer needs checking */
     if (fmt == GEMMF_IQ4_XS && ((uintptr_t)w & 3)) return 0;  /* 136 = 8*17: rows 8-aligned,
                                        so only the base pointer needs checking */
@@ -11239,6 +11243,7 @@ int picolm_gpu_gemm_f16_launch(gpuStream_t stream, int fmt, float *y, const floa
     if (fmt == GEMMF_Q6_K) return gemmf_launch_fmt<GEMMF_Q6_K>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     if (fmt == GEMMF_IQ6_K) return gemmf_launch_fmt<GEMMF_IQ6_K>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     if (fmt == GEMMF_IQ4_K) return gemmf_launch_fmt<GEMMF_IQ4_K>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
+    if (fmt == GEMMF_IQ5_K) return gemmf_launch_fmt<GEMMF_IQ5_K>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     if (fmt == GEMMF_IQ4_XS) return gemmf_launch_fmt<GEMMF_IQ4_XS>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     if (fmt == GEMMF_IQ3_K) return gemmf_launch_fmt<GEMMF_IQ3_K>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);
     if (fmt == GEMMF_IQ2_K) return gemmf_launch_fmt<GEMMF_IQ2_K>(bm, bn, stream, y, x, wp, S, I, O, row_bytes, xs, ys);

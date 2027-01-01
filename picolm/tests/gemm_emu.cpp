@@ -49,6 +49,7 @@ static size_t row_bytes_of(int fmt, int I) {
     case 17: return (size_t)(I / 256) * 66;   /* IQ2_XXS */
     case 18: return (size_t)(I / 256) * 50;   /* IQ1_S */
     case 19: return (size_t)(I / 256) * 144;  /* IQ4_NL: 8 x 18-byte blocks per 256 */
+    case 20: return (size_t)(I / 256) * 176;  /* IQ5_K */
     default: return (size_t)(I / 32) * 34;    /* Q8_0 */
     }
 }
@@ -152,6 +153,12 @@ static void make_weights(std::vector<uint8_t> &w, int fmt, int I, int O) {
                                   * of 32 values, 8 per 256-value stage. */
                 memcpy(blk, &d, 2);
                 b += 18; }
+            else if (fmt == 20) { /* IQ5_K: d at 0; extra (uint16, all 16 LUT
+                                  * select bits valid), scales_h[4], scales_l[8]
+                                  * stay random -- 6-bit scales back in [-32,31],
+                                  * |lut| <= 126, fp16-safe for the sane d. */
+                memcpy(blk, &d, 2);
+                b += 176; }
             else { memcpy(blk, &d, 2); b += 34; }
         }
 }
@@ -172,7 +179,9 @@ static void ref_dequant(const std::vector<uint8_t> &w, int fmt, int I, int O, st
         else if (fmt == 16) dequantize_row_iq2_s(r, d, I);
         else if (fmt == 17) dequantize_row_iq2_xxs(r, d, I);
         else if (fmt == 18) dequantize_row_iq1_s(r, d, I);
-        else if (fmt == 19) dequantize_row_iq4_nl(r, d, I); else dequantize_row_q8_0(r, d, I);
+        else if (fmt == 19) dequantize_row_iq4_nl(r, d, I);
+        else if (fmt == 20) dequantize_row_iq5_k(r, d, I);
+        else dequantize_row_q8_0(r, d, I);
     }
 }
 
@@ -273,6 +282,7 @@ int main(int argc, char **argv) {
     f |= run_fmt<GEMMF_IQ2_XXS>(quick);
     f |= run_fmt<GEMMF_IQ1_S>(quick);
     f |= run_fmt<GEMMF_IQ4_NL>(quick);
+    f |= run_fmt<GEMMF_IQ5_K>(quick);
     printf(f ? "FAILED\n" : "all ok\n");
     return f;
 }

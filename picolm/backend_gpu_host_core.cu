@@ -2226,7 +2226,7 @@ kquant_gemv_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
     if (getenv("PICOLM_GEMV_DBG"))
         fprintf(stderr, "[GEMV] L=%d which=%d I=%d O=%d row_bytes=%d\n",
                 picolm_gpu_dbg_layer, which, I, O, (int)t->row_bytes);
-    int _ps = picolm_gpu_prof_slot(which == 141 ? "gemv_iq6_K" : which == 2 ? "gemv_q2_K" : which == 3 ? "gemv_q3_K" : which == 4 ? "gemv_q4_K" : which == 5 ? "gemv_q5_K" : which == 139 ? "gemv_iq4_K" : which == 23 ? "gemv_iq4_XS" : which == 18 ? "gemv_iq3_XXS" : which == 138 ? "gemv_iq3_K" : which == 137 ? "gemv_iq2_K" : which == 21 ? "gemv_iq3_S" : which == 17 ? "gemv_iq2_XS" : which == 22 ? "gemv_iq2_S" : which == 16 ? "gemv_iq2_XXS" : which == 19 ? "gemv_iq1_S" : "gemv_q6_K");
+    int _ps = picolm_gpu_prof_slot(which == 141 ? "gemv_iq6_K" : which == 2 ? "gemv_q2_K" : which == 3 ? "gemv_q3_K" : which == 4 ? "gemv_q4_K" : which == 5 ? "gemv_q5_K" : which == 139 ? "gemv_iq4_K" : which == 140 ? "gemv_iq5_K" : which == 23 ? "gemv_iq4_XS" : which == 18 ? "gemv_iq3_XXS" : which == 138 ? "gemv_iq3_K" : which == 137 ? "gemv_iq2_K" : which == 21 ? "gemv_iq3_S" : which == 17 ? "gemv_iq2_XS" : which == 22 ? "gemv_iq2_S" : which == 16 ? "gemv_iq2_XXS" : which == 19 ? "gemv_iq1_S" : "gemv_q6_K");
     /* The begin must cover the activation quantize too: it is a real kernel on
      * this stream and, at one launch per matmul call, it is part of the cost
      * being attributed. This used to pass device 0 unconditionally as well,
@@ -2434,8 +2434,8 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
     }
 
     /* fp16 tensor-core GEMM with in-smem dequant (Q5_K / Q6_K / IQ6_K / IQ4_K /
-     * IQ4_XS / IQ3_XXS / IQ3_K / IQ2_K / IQ3_S / IQ2_XS / IQ2_S / IQ2_XXS /
-     * IQ1_S / IQ4_NL / Q8_0) for prefill batches. No Q8_0 activation
+     * IQ5_K / IQ4_XS / IQ3_XXS / IQ3_K / IQ2_K / IQ3_S / IQ2_XS / IQ2_S /
+     * IQ2_XXS / IQ1_S / IQ4_NL / Q8_0) for prefill batches. No Q8_0 activation
      * quantisation and no per-sub-block
      * epilogue; see backend_gpu_gemm_f16.cuh. Enabled by default; opt out
      * with PICOLM_F16_GEMM=0.
@@ -2468,7 +2468,8 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
                           : t->qtype == GGUF_TYPE_IQ2_S ? 16
                           : t->qtype == GGUF_TYPE_IQ2_XXS ? 17
                           : t->qtype == GGUF_TYPE_IQ1_S ? 18
-                          : t->qtype == GGUF_TYPE_IQ4_NL ? 19 : 0;
+                          : t->qtype == GGUF_TYPE_IQ4_NL ? 19
+                          : t->qtype == GGUF_TYPE_IQ5_K ? 20 : 0;
             if (fmt && picolm_gpu_gemm_f16_launch(ctx->stream, fmt, y_dev, x_dev, t->weights,
                                                   S, I, O, (size_t)t->row_bytes, x_stride, y_stride)) {
                 gpu_dispatch_print("matmul_f16_gemm_dev");
@@ -3110,6 +3111,7 @@ static int matmul_dev_prof_slot(const picolm_gpu_tensor_t *t, int S) {
     case GGUF_TYPE_Q2_K: return picolm_gpu_prof_slot("pf_matmul_q2_K");
     case GGUF_TYPE_Q4_0: return picolm_gpu_prof_slot("pf_matmul_q4_0");
     case GGUF_TYPE_IQ4_NL: return picolm_gpu_prof_slot("pf_matmul_iq4_nl");
+    case GGUF_TYPE_IQ5_K: return picolm_gpu_prof_slot("pf_matmul_iq5_K");
     case PICOLM_ACT_Q8_K: return picolm_gpu_prof_slot("pf_matmul_q8_K");
     case GGUF_TYPE_F16:  return picolm_gpu_prof_slot("pf_matmul_f16");
     case GGUF_TYPE_BF16: return picolm_gpu_prof_slot("pf_matmul_bf16");

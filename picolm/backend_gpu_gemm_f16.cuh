@@ -49,7 +49,7 @@
 enum { GEMMF_Q5_K = 5, GEMMF_IQ6_K = 7, GEMMF_Q6_K = 6, GEMMF_Q8_0 = 8,
        GEMMF_IQ4_K = 9, GEMMF_IQ3_XXS = 10, GEMMF_IQ4_XS = 11, GEMMF_IQ3_K = 12,
        GEMMF_IQ2_K = 13, GEMMF_IQ3_S = 14, GEMMF_IQ2_XS = 15, GEMMF_IQ2_S = 16,
-    GEMMF_IQ2_XXS = 17, GEMMF_IQ1_S = 18, GEMMF_IQ4_NL = 19 };
+    GEMMF_IQ2_XXS = 17, GEMMF_IQ1_S = 18, GEMMF_IQ4_NL = 19, GEMMF_IQ5_K = 20 };
 
 /* smem bytes per row per raw stage (includes Q6_K's alignment window; IQ6_K
  * blocks are 212 bytes too, but 4-byte aligned so no window is needed.
@@ -62,7 +62,7 @@ static inline FA3_HD int gemmf_stage_bytes(int fmt) {
          : fmt == GEMMF_IQ2_K ? 76 : fmt == GEMMF_IQ3_S ? 112
          : fmt == GEMMF_IQ2_XS ? 76 : fmt == GEMMF_IQ2_S ? 84
          : fmt == GEMMF_IQ2_XXS ? 68 : fmt == GEMMF_IQ1_S ? 52
-         : fmt == GEMMF_IQ4_NL ? 144 : 68;
+         : fmt == GEMMF_IQ4_NL ? 144 : fmt == GEMMF_IQ5_K ? 176 : 68;
 }
 /* 64-wide K slabs per raw stage */
 static inline FA3_HD int gemmf_slabs_per_stage(int fmt) { return fmt == GEMMF_Q8_0 ? 1 : 4; }
@@ -117,6 +117,19 @@ static const int8_t gemmf_iq4nl_lut[16] = {
 };
 #else
 #define gemmf_iq4nl_lut kvalues_iq4nl_dev
+#endif
+
+/* IQ5_K 64-entry LUT (iq5nl_values in quant.c): two 32-entry halves
+ * selected by a per-16-value-group bit of the uint16 `extra`. Same pattern. */
+#ifdef PICOLM_FA3_EMU
+static const int8_t gemmf_iq5nl_lut[64] = {
+   -126, -114, -103,  -92,  -83,  -74,  -65,  -57,  -50,  -43,  -36,  -30,  -24,  -18,  -12,   -6,
+     -1,    5,   11,   17,   23,   29,   36,   43,   51,   59,   68,   77,   87,   97,  109,  121,
+   -124, -112, -101,  -90,  -81,  -72,  -63,  -55,  -48,  -41,  -34,  -28,  -22,  -16,  -10,   -4,
+      1,    7,   13,   19,   25,   31,   38,   45,   53,   61,   70,   79,   89,   99,  111,  123,
+};
+#else
+#define gemmf_iq5nl_lut iq5nl_values_dev
 #endif
 
 /* IQ3_K 16-entry LUT (iq3nl_values in quant.c): the per-sub-block `extra`
@@ -2163,7 +2176,7 @@ picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
                  : FMT == GEMMF_IQ2_K ? 76 : FMT == GEMMF_IQ3_S ? 112
                  : FMT == GEMMF_IQ2_XS ? 76 : FMT == GEMMF_IQ2_S ? 84
                  : FMT == GEMMF_IQ2_XXS ? 68 : FMT == GEMMF_IQ1_S ? 52
-                 : FMT == GEMMF_IQ4_NL ? 144 : 68;
+                 : FMT == GEMMF_IQ4_NL ? 144 : FMT == GEMMF_IQ5_K ? 176 : 68;
     constexpr int SPS = FMT == GEMMF_Q8_0 ? 1 : 4;    /* slabs per raw stage */
 
     FA3_DYN_SMEM_PTR(sm);
@@ -2216,6 +2229,13 @@ picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
             for (int u = tid; u < BM * 36; u += GEMMF_THREADS) {
                 const int r = u / 36, k = u - r * 36, o = tile_o0 + r;
                 if (o < O) fa3_cp4(dst0 + r * CB + k * 4, w + (size_t)o * row_bytes + (size_t)c * 144 + k * 4);
+            }
+        } else if (FMT == GEMMF_IQ5_K) {
+            /* IQ5_K block = 176 bytes = 44 four-byte chunks, 4-byte aligned
+             * (176 = 4*44, row_bytes 16-aligned whenever I % 256 == 0). */
+            for (int u = tid; u < BM * 44; u += GEMMF_THREADS) {
+                const int r = u / 44, k = u - r * 44, o = tile_o0 + r;
+                if (o < O) fa3_cp4(dst0 + r * CB + k * 4, w + (size_t)o * row_bytes + (size_t)c * 176 + k * 4);
             }
         } else if (FMT == GEMMF_IQ4_NL) {
             /* IQ4_NL: 8 blocks of 18 bytes per 256-value stage = 144 bytes,
@@ -2516,6 +2536,54 @@ picolm_gpu_gemm_f16_kernel(float *__restrict__ y, const float *__restrict__ x,
                 for (int t = 0; t < 8; t++) {
                     const uint32_t byte = (qs4[t >> 2] >> (8 * (t & 3))) & 0xFFu;
                     v[t] = dl * (float)(int)gemmf_iq4k_lut[tb + ((byte >> (4 * lo)) & 0xFu)];
+                }
+                for (int e = 0; e < 4; e++) o4[e] = fa3_pack2(v[2 * e], v[2 * e + 1]);
+            } else if (FMT == GEMMF_IQ5_K) {
+                /* IQ5_K (GGUF 140): 176-byte block per 256 values = 4 slabs of
+                 * 64. block_iq5_k layout: d(2) extra(2) scales_h[4] scales_l[8]
+                 * qs[128] qh[32]. dequantize_row_iq5_k() per 64-value sub-block
+                 * ib64 (= slab `sub`), 4 groups p=0..3 of 16 values:
+                 *   dl(p) = d * (((sl nibble) | sh 2-bit field) - 32)
+                 *     sl nibble: scales_l[2*ib64 + (p>>1)], low (p&1)==0 /
+                 *                high (p&1)==1
+                 *     sh field:  scales_h[ib64] bits ((sh<<4)&0x30) p=0,
+                 *                (sh<<2)&0x30 p=1, sh&0x30 p=2, (sh>>2)&0x30 p=3
+                 *   q = nibble | high-bit<<4 :
+                 *     p=0: qs_c[j]   &0xf,  qh[j]   bit 2*ib64
+                 *     p=1: qs_c[j+16]&0xf,  qh[j+16] bit 2*ib64
+                 *     p=2: qs_c[j]   >>4,   qh[j]   bit 2*ib64+1
+                 *     p=3: qs_c[j+16]>>4,   qh[j+16] bit 2*ib64+1
+                 *   qh is SHARED by all four sub-blocks (no pointer advance;
+                 *   unlike IQ6_K -- its qh[64] advances by 32 for sub>=2).
+                 *   qs_c = qs + 32*ib64. LUT = iq5nl_values[64]: two 32-entry
+                 *   halves selected by bit (4*ib64+p) of the uint16 extra.
+                 * Thread c8 covers slab values 8*c8..8*c8+7: group p = c8>>1,
+                 * j0 = (c8&1)*8, qs byte idx = 32*sub + (p&1)*16 + j0,
+                 * qh byte idx = (p&1)*16 + j0 (no sub term). */
+                const int p = c8 >> 1, j0 = (c8 & 1) * 8;
+                const float d = fa3_f16_to_f32(gemmf_ld16(rr));
+                const uint8_t slb = rr[8 + 2 * sub + (p >> 1)];
+                const uint8_t shb = rr[4 + sub];
+                const int ext2 = (p == 0) ? ((shb << 4) & 0x30) : (p == 1) ? ((shb << 2) & 0x30)
+                             : (p == 2) ? (shb & 0x30) : ((shb >> 2) & 0x30);
+                const uint32_t sc = (uint32_t)((p & 1) ? (slb >> 4) : (slb & 0xF)) | (uint32_t)ext2;
+                const float dl = d * (float)((int)sc - 32);
+                const int tb = (int)((gemmf_ld16(rr + 2) >> (4 * sub + p)) & 1u) << 5;
+                const int shn = (p >= 2) ? 4 : 0;
+                const int shh = 2 * sub + ((p >= 2) ? 1 : 0);
+                const int qo = 16 + 32 * sub + (p & 1) * 16 + j0;
+                const int ho = 144 + (p & 1) * 16 + j0;
+                const uint32_t qa = *(const uint32_t *)(rr + qo);
+                const uint32_t qb = *(const uint32_t *)(rr + qo + 4);
+                const uint32_t ha = *(const uint32_t *)(rr + ho);
+                const uint32_t hb = *(const uint32_t *)(rr + ho + 4);
+                const uint32_t q0 = ((qa >> shn) & 0x0F0F0F0Fu) | (((ha >> shh) & 0x01010101u) << 4);
+                const uint32_t q1 = ((qb >> shn) & 0x0F0F0F0Fu) | (((hb >> shh) & 0x01010101u) << 4);
+                const uint32_t qs4[2] = { q0, q1 };
+                float v[8];
+                for (int t = 0; t < 8; t++) {
+                    const uint32_t q = (qs4[t >> 2] >> (8 * (t & 3))) & 0xFFu;
+                    v[t] = dl * (float)gemmf_iq5nl_lut[tb + q];
                 }
                 for (int e = 0; e < 4; e++) o4[e] = fa3_pack2(v[2 * e], v[2 * e + 1]);
             } else if (FMT == GEMMF_IQ2_XXS) {
