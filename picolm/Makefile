@@ -600,6 +600,10 @@ test-kv-stream: tests/test_kv_stream.c backend_kv_stream.h
 check-kvs-wrappers: tests/check_kvs_wrappers.py backend_gpu_host_misc.cu
 	python3 tests/check_kvs_wrappers.py backend_gpu_host_misc.cu
 
+.PHONY: test-attn-decode-tile-emu
+test-attn-decode-tile-emu: tests/decode_tile_emu.cpp backend_gpu_attn_decode_tile.cuh backend_gpu_dequant.cuh
+	$(CXX) -std=c++14 -O2 -march=native -pthread -I. -w -fpermissive -o decode_tile_emu tests/decode_tile_emu.cpp
+
 .PHONY: test-kv-stream-mock
 # Compiles the REAL backend_gpu_kvstream.cuh on the CPU against a mock GPU runtime (lazy streams, exact event
 # semantics, random interleavings, garbage/NaN-filled fresh allocations) and checks decode + FA3-chained prefill
@@ -891,6 +895,8 @@ check-iq5_k_r4: test_iq5_k_r4
 
 bench_iq5_k: tests/bench_iq5_k.c quant.c $(SGEMM_SRCS)
 	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ tests/bench_iq5_k.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp
+bench_iq5_k_r4_decode: tests/bench_iq5_k_r4_decode.c quant.c $(SGEMM_SRCS)
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ tests/bench_iq5_k_r4_decode.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp
 
 bench_batched_decode: tests/bench_batched_decode.c $(filter-out qprobe_picolm.c,$(MODEL_SRCS)) tools/q4probe/qprobe_picolm.c steer.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) tokenizer.c qwen_tokenize.c grammar.c gbnf.c cJSON.c csafetensors.c json.c safetensors.c spec_ngram.c
 	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ tests/bench_batched_decode.c $(filter-out qprobe_picolm.c,$(MODEL_SRCS)) tools/q4probe/qprobe_picolm.c steer.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) tokenizer.c qwen_tokenize.c grammar.c gbnf.c cJSON.c csafetensors.c json.c safetensors.c spec_ngram.c -lm -lpthread -fopenmp

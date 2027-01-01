@@ -11,6 +11,7 @@
  * so this variable MUST be defined in the same TU as the kernels that read
  * it, and picolm_gpu_set_attn_scale() (below) writes to this very copy. */
 __device__ float picolm_gpu_d_attn_scale = 0.0f;
+#include "backend_gpu_attn_decode_tile.cuh"
 
 /* lines 7-184 from backend_gpu_kernels.cuh */
 __global__ void
@@ -9064,6 +9065,31 @@ picolm_gpu_attention_decode_tile_kernel(
 }
 
 /* Launch the instance for (kv_mul, head_dim); 0 if there is none. */
+/* Tile decode attention (backend_gpu_attn_decode_tile.cuh): same arguments and partial layout as the warp launcher, all KV types 0..4.
+ * Returns 0 when the shape is not instantiated (the caller then uses the warp/split kernels). */
+int picolm_gpu_attention_decode_tile_launch(dim3 grid, gpuStream_t stream,
+        float *partial_max, float *partial_sum, float *partial_acc,
+        const float *q_dev, const uint16_t *kv_k, const uint16_t *kv_v,
+        int layer_ordinal, int pos, int n_heads, int n_kv_heads, int head_dim, int max_seq_len,
+        size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes,
+        int n_splits, int chunk_size, int n_swa, int kv_type,
+        int t_lo, int t_hi, int n_splits_total, int split_off,
+        size_t kv_pos_stride_v_bytes, int kv_type_v) {
+    if (kv_type < 0 || kv_type > 4 || kv_type_v < 0 || kv_type_v > 4 || n_kv_heads < 1 || n_heads % n_kv_heads) return 0;
+    const int G = n_heads / n_kv_heads;
+#define ADT_LAUNCH(HD_, G_) do { \
+        picolm_gpu_attention_decode_tile_kernel<HD_, G_><<<grid, ADT_THREADS, (unsigned)adt_smem_bytes(HD_, G_), stream>>>( \
+            partial_max, partial_sum, partial_acc, q_dev, kv_k, kv_v, layer_ordinal, pos, n_heads, n_kv_heads, max_seq_len, \
+            kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_splits, chunk_size, n_swa, kv_type, \
+            t_lo, t_hi, n_splits_total, split_off, kv_pos_stride_v_bytes, kv_type_v); \
+        return 1; } while (0)
+#define ADT_GROUPS(HD_) switch (G) { case 1: ADT_LAUNCH(HD_, 1); case 2: ADT_LAUNCH(HD_, 2); case 3: ADT_LAUNCH(HD_, 3); \
+        case 4: ADT_LAUNCH(HD_, 4); case 6: ADT_LAUNCH(HD_, 6); case 8: ADT_LAUNCH(HD_, 8); case 16: ADT_LAUNCH(HD_, 16); default: return 0; }
+    switch (head_dim) { case 64: ADT_GROUPS(64); case 128: ADT_GROUPS(128); case 256: ADT_GROUPS(256); default: return 0; }
+#undef ADT_GROUPS
+#undef ADT_LAUNCH
+}
+
 int picolm_gpu_attention_decode_warp_launch(dim3 grid, gpuStream_t stream,
         float *partial_max, float *partial_sum, float *partial_acc, const float *q_dev,
         const uint16_t *kv_k, const uint16_t *kv_v, int layer_ordinal, int pos,

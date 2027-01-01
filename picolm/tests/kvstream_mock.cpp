@@ -258,9 +258,11 @@ static void picolm_gpu_kv_quant_store_kernel(MockCfg c, uint8_t *dst, const floa
     g_streams[(size_t)c.stream].push_back(std::move(o));
 }
 
-static int g_use_warp = 0;
+static int g_use_warp = 0, g_use_tile = 0;
 static int g_n_swa = 0;   /* SWA window for the current scenario (0 = full attention) */
 static int attn_decode_warp_ok(int, int, int, int) { return g_use_warp; }
+static int attn_decode_tile_ok(int, int, int, int) { return g_use_tile; }
+static int attn_decode_tile_keys(void) { return 64; }
 
 static void mock_decode_partials(float *pmax, float *psum, float *pacc, const float *q, const uint8_t *kb, const uint8_t *vb,
     int ord, int pos, int n_heads, int n_kv, int hd, int max_seq, size_t kps, size_t khs, size_t vhs, int n_splits, int chunk, int n_swa, int kt,
@@ -295,6 +297,11 @@ static int picolm_gpu_attention_decode_warp_launch(dim3 grid, gpuStream_t stream
     MOp o; o.run = [=] { mock_decode_partials(pmax, psum, pacc, q, kb, vb, ord, pos, n_heads, n_kv, hd, max_seq, kps, khs, vhs, n_splits, chunk, n_swa, kt, t_lo, t_hi, total, off, vps, vt); };
     g_streams[(size_t)stream].push_back(std::move(o)); return 1;
 }
+/* the tile kernel has the warp launcher's contract (verified separately by tests/decode_tile_emu.cpp): same partials */
+static int picolm_gpu_attention_decode_tile_launch(dim3 grid, gpuStream_t stream, float *pmax, float *psum, float *pacc, const float *q,
+    const uint16_t *kv_k, const uint16_t *kv_v, int ord, int pos, int n_heads, int n_kv, int hd, int max_seq, size_t kps, size_t khs,
+    size_t vhs, int n_splits, int chunk, int n_swa, int kt, int t_lo, int t_hi, int total, int off, size_t vps, int vt)
+{ return picolm_gpu_attention_decode_warp_launch(grid, stream, pmax, psum, pacc, q, kv_k, kv_v, ord, pos, n_heads, n_kv, hd, max_seq, kps, khs, vhs, n_splits, chunk, n_swa, kt, t_lo, t_hi, total, off, vps, vt); }
 static void picolm_gpu_attention_decode_split_kernel(MockCfg c, float *pmax, float *psum, float *pacc, const float *q, const uint16_t *kv_k,
     const uint16_t *kv_v, int ord, int pos, int n_heads, int n_kv, int hd, int max_seq, size_t kps, size_t khs, size_t vhs, int n_splits,
     int chunk, int n_swa, int kt, int t_lo, int t_hi, int total, int off, size_t vps, int vt)
@@ -731,6 +738,11 @@ int main()
         g_reg_mode = 2; run_grow_scenario("auto pageable min + grow", 0, 1, seed, 0, 1); run_grow_scenario("auto pageable min + grow, retry", 1, 0, seed, 1, 1);
     }
     g_reg_mode = 0;
+    /* streaming runtime with the tile decode kernel selected (its numerics are covered by tests/decode_tile_emu.cpp) */
+    g_use_tile = 1; g_reg_mode = 0;
+    if (!only_pageable) run_scenario("tile path f16/f16", 0, 0, 512, 512, 3, 1024, 61, 0);
+    g_reg_mode = 2; run_scenario("tile path pageable int8 K + f16 V", 1, 0, 256, 512, 3, 1024, 62, 0);
+    g_use_tile = 0; g_reg_mode = 0;
     setenv("PICOLM_KV_STREAM_POISON", "1", 1);
     run_scenario("poisoned (NaN) f16/f16",         0, 0, 512,  512, 3, 1024, 11, 0);
     printf("mock ops executed: %llu   worst rel err %.2e   %s\n", g_ops_run, M.worst, M.fails ? "FAILED" : "all ok");

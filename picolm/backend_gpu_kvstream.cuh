@@ -820,7 +820,7 @@ static int kvs_layer(gpu_device_ctx_t *ctx, kvs_state_t *st, int device, int ord
 /* ---------------------------------------------------------------- decode */
 typedef struct {
     gpu_device_ctx_t *ctx; float *pmax, *psum, *pacc; const float *q;
-    int ord, pos, n_heads, n_kv, hd, max_seq, kt, vt, warp, total, n_swa;
+    int ord, pos, n_heads, n_kv, hd, max_seq, kt, vt, warp, tile, total, n_swa;
     size_t kps, khs, vps, vhs; size_t shared_bytes;
     int cnt[KVS_MAX_SPANS], off[KVS_MAX_SPANS], chunk[KVS_MAX_SPANS];
 } kvs_dec_t;
@@ -834,7 +834,12 @@ static int kvs_dec_launch(void *uu, const kvs_span_t *sp, int idx, int n_launch,
     dim3 grid((unsigned)d->n_kv, (unsigned)d->cnt[idx], 1);
     const int ps = picolm_gpu_prof_slot(sp->kind == KVS_RES ? "kvs decode kernel: resident" : sp->kind == KVS_WAVE ? "kvs decode kernel: wave" : "kvs decode kernel: tail");
     picolm_gpu_prof_begin(d->ctx->device);
-    if (d->warp) {
+    if (d->tile) {
+        if (!picolm_gpu_attention_decode_tile_launch(grid, d->ctx->stream, d->pmax, d->psum, d->pacc, d->q,
+                (const uint16_t *)kb, (const uint16_t *)vb, d->ord, d->pos, d->n_heads, d->n_kv, d->hd, d->max_seq,
+                d->kps, d->khs, d->vhs, d->cnt[idx], d->chunk[idx], 0, d->kt, sp->t_lo, sp->t_hi, d->total, d->off[idx], d->vps, d->vt))
+            KVS_FAIL("tile decode kernel refused its shape in streaming mode");
+    } else if (d->warp) {
         if (!picolm_gpu_attention_decode_warp_launch(grid, d->ctx->stream, d->pmax, d->psum, d->pacc, d->q,
                 (const uint16_t *)kb, (const uint16_t *)vb, d->ord, d->pos, d->n_heads, d->n_kv, d->hd, d->max_seq,
                 d->kps, d->khs, d->vhs, d->cnt[idx], d->chunk[idx], d->n_swa, d->kt, sp->t_lo, sp->t_hi, d->total, d->off[idx], d->vps, d->vt))
@@ -870,11 +875,13 @@ static int kvs_attn_decode(float *xb_dev, const float *q_dev, int ord, int pos, 
     d.ctx = ctx; d.q = q_dev; d.ord = ord; d.pos = pos; d.n_heads = n_heads; d.n_kv = n_kv_heads; d.hd = head_dim;
     d.max_seq = st->max_seq; d.kt = kt; d.vt = vt; d.kps = kps; d.khs = khs; d.vps = vps; d.vhs = vhs;
     d.n_swa = n_swa;
-    d.warp = attn_decode_warp_ok(head_dim, kv_mul, kt, vt);
+    d.tile = attn_decode_tile_ok(head_dim, kv_mul, kt, vt);
+    d.warp = d.tile ? 0 : attn_decode_warp_ok(head_dim, kv_mul, kt, vt);
 
     /* split budget: the same total the whole-history launch would use, shared out by span length */
     const int eff_n = n - win_lo;   /* SWA: only the window length is live */
-    int target = d.warp ? (384 + n_kv_heads - 1) / n_kv_heads : (eff_n + ATTN_DECODE_TARGET_CHUNK - 1) / ATTN_DECODE_TARGET_CHUNK;
+    int target = d.tile ? (n + attn_decode_tile_keys() - 1) / attn_decode_tile_keys()
+               : d.warp ? (384 + n_kv_heads - 1) / n_kv_heads : (eff_n + ATTN_DECODE_TARGET_CHUNK - 1) / ATTN_DECODE_TARGET_CHUNK;
     if (target > ATTN_DECODE_MAX_SPLITS) target = ATTN_DECODE_MAX_SPLITS;
     if (target < ns) target = ns;
     int total = 0;
@@ -914,7 +921,7 @@ static int kvs_attn_decode(float *xb_dev, const float *q_dev, int ord, int pos, 
     picolm_gpu_prof_end(ps_merge);
     picolm_gpu_prof_end(ps_layer);
     if (st->stats) st->ms_host_layer += kvs_now_ms() - th0;
-    gpu_dispatch_print(d.warp ? "attn_decode_stream_warp" : "attn_decode_stream_split");
+    gpu_dispatch_print(d.tile ? "attn_decode_stream_tile" : d.warp ? "attn_decode_stream_warp" : "attn_decode_stream_split");
     return gpu_ok(gpuGetLastError(), "kvs decode merge");
 }
 
