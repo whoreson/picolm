@@ -5175,6 +5175,7 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
 #endif
         matmul(s->xb2, s->xb, lw->attn_output, q_dim, dim, lw->type_attn_output);
         tensor_set_repacked(NULL);
+        if (qp_at(pos)) qprobe_layer(l, "attn", s->xb2, dim, pos);
         if (!c->use_parallel_residual) {
             vec_add(s->x, s->xb2, dim);
         }
@@ -5258,6 +5259,7 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
             } else {
                 matmul(s->xb, s->hb, lw->ffn_down, n_ffn, dim, lw->type_ffn_down);
                 tensor_set_repacked(NULL);
+                if (qp_at(pos)) qprobe_layer(l, "ffn", s->xb, dim, pos);
                 if (getenv("PICOLM_DBG_LAYER") && l < cpu_layer_dbg_n) {
                     fprintf(stderr, "[LNDBG] CPU decode l=%d FFN_down_SwiGLU[0:8]={%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f}\n",
                             l, s->xb[0],s->xb[1],s->xb[2],s->xb[3],s->xb[4],s->xb[5],s->xb[6],s->xb[7]);
@@ -7686,6 +7688,7 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
             batch_rmsnorm_ctx_t rctx = { xb_batch, mhc_attn ? mhc_branch : x_batch,
                                          s->attn_norm_w[l], dim, c->rms_norm_eps };
             tensor_parallel_for(n_tokens, batch_rmsnorm_task, &rctx);
+            if (qp_tok >= 0) qprobe_layer(l, "attn_norm", xb_batch + (size_t)qp_tok * dim, dim, qp_pos);
         }
         /* Save normalized input for parallel residual FFN */
         if (c->use_parallel_residual) {
@@ -8073,6 +8076,7 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
           if (gpu_ok) tensor_set_gpu_tensor((picolm_gpu_tensor_t *)m->gpu.layers[l].attn_output, gpu_dev); else tensor_set_gpu_tensor(NULL, 0);
 #endif
           matmul_batch(xb2_batch, attn_out_batch ? attn_out_batch : xb_batch, n_tokens, lw->attn_output, q_dim, dim, lw->type_attn_output);
+          if (qp_tok >= 0) qprobe_layer(l, "attn", xb2_batch + (size_t)qp_tok * dim, dim, qp_pos);
           if (getenv("PICOLM_L0DBG") && l == 0) {
               int lt = n_tokens - 1;
               fprintf(stderr, "[L0DBG CPU outproj][:4]={%.6f,%.6f,%.6f,%.6f}\n",
@@ -8137,6 +8141,7 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
                 batch_rmsnorm_ctx_t fc = { xb_batch, mhc_attn ? mhc_branch : x_batch,
                                            s->post_attn_norm_w[l], dim, c->rms_norm_eps };
                 tensor_parallel_for(n_tokens, batch_rmsnorm_task, &fc);
+                if (qp_tok >= 0) qprobe_layer(l, "ffn_norm", xb_batch + (size_t)qp_tok * dim, dim, qp_pos);
             }
 
             /* FFN gate+up (batched dual) */
@@ -8161,12 +8166,18 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
                                   lw->type_ffn_gate, lw->type_ffn_up);
             }
             tensor_set_repacked(NULL);
+            if (qp_tok >= 0) {
+                qprobe_layer(l, "gate", hb_batch + (size_t)qp_tok * n_ffn, n_ffn, qp_pos);
+                qprobe_layer(l, "up", hb2_batch + (size_t)qp_tok * n_ffn, n_ffn, qp_pos);
+            }
 
             /* SiLU + mul (parallelized over tokens) */
             {
                 silu_mul_ctx_t sctx = { hb_batch, hb2_batch, n_ffn };
                 tensor_parallel_for(n_tokens, silu_mul_task, &sctx);
             }
+            if (qp_tok >= 0)
+                qprobe_layer(l, "swiglu", hb_batch + (size_t)qp_tok * n_ffn, n_ffn, qp_pos);
 
             /* FFN down (batched) */
             tensor_set_repacked(m->repack_used[8+l*9] ? m->repack_buffers[8+l*9] : NULL);
@@ -8184,6 +8195,7 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
             } else {
                 matmul_batch(xb2_batch, hb_batch, n_tokens, lw->ffn_down, n_ffn, dim, lw->type_ffn_down);
                 tensor_set_repacked(NULL);
+                if (qp_tok >= 0) qprobe_layer(l, "ffn", xb2_batch + (size_t)qp_tok * dim, dim, qp_pos);
                 /* Residual: x += ffn_out. SenseNova mHC: routed merge into
                  * both streams instead; kind-2 (exit) blocks then fold the
                  * average of the two streams into x_batch. */
