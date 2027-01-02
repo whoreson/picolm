@@ -4251,6 +4251,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
         }
         /* else: logits already computed by prefill for last prompt token */
 
+        double t_last_token = t_prefill_end;
         int token = ptokens[n_prompt - 1];
         for (int pos = n_prompt; pos < n_prompt + max_tokens && logits; pos++) {
             if (!client_alive(sock)) break;
@@ -4298,17 +4299,15 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
             cJSON_AddNumberToObject(chunk, "created", (double)(time(NULL)));
             if (model_name) cJSON_AddStringToObject(chunk, "model", model_name);
 
-            /* Per-token timing */
+            /* Per-token timing: interval since the previous token
+             * (first token: since prefill ended). */
             if (timings_per_token && gen_count > 0) {
                 double t_now = get_time_ms();
-                double tok_ms = t_now - (gen_count == 1 ? t_prefill_end : t_now);
-                /* Actually track per-token delta */
                 cJSON *tt = cJSON_CreateObject();
-                cJSON_AddNumberToObject(tt, "token_ms", tok_ms);
+                cJSON_AddNumberToObject(tt, "token_ms", t_now - t_last_token);
                 cJSON_AddItemToObject(chunk, "timings", tt);
+                t_last_token = t_now;
             }
-            double t_tok_start = gen_count > 0 ? t_prefill_end : get_time_ms();
-            (void)t_tok_start; /* used for per-token tracking below */
 
             /* Store generated token for KV cache persistence */
             if (total_generation_tokens + 1 < max_pt) ptokens[n_prompt + total_generation_tokens] = next;
@@ -4466,7 +4465,16 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
          * state, and this file already stores the last choice's token list). */
         int gen_written_ns = 0;
 
+        /* Every choice starts from the same recurrent state: the state as
+         * reset/restored for this request (start_pos). Without this, choice
+         * c>0 re-prefills on top of choice c-1's generated tokens. */
+        const size_t state_size = n_choices > 1 ? model_recurrent_state_size(model) : 0;
+        uint8_t *state0 = state_size ? (uint8_t *)malloc(state_size) : NULL;
+        if (state0) model_recurrent_state_save(model, state0, state_size);
+        else if (state_size) n_choices = 1;
+
         for (int c = 0; c < n_choices; c++) {
+            if (c > 0 && state0) model_recurrent_state_restore(model, state0, state_size);
             sampler_t sampler;
             sampler_init(&sampler, &sparams, seed + (uint64_t)c);
             sampler_set_dry_breakers(&sampler, dry_mask);
@@ -4505,6 +4513,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
                 stop_matcher_free(&sm);
                 server_gbnf_free(&sg);
                 sampler_free(&sampler);
+                free(state0);
                 return;
             }
 
@@ -4601,6 +4610,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
             cJSON_AddItemToArray(choices, choice);
             sampler_free(&sampler);
         }
+        free(state0);
 
         cJSON_AddItemToObject(root, "choices", choices);
         cJSON_AddStringToObject(root, "id", is_chat ? "chatcmpl-pico" : "cmpl-pico");
@@ -5447,7 +5457,7 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
                     stopping_word = stop_matcher_word(&sm);
                     if (!stopping_word) stopping_word = "";
                 }
-                if (!stopped && next == (int)tokenizer->eos_id) {
+                if (!stopped && !ignore_eos && next == (int)tokenizer->eos_id) {
                     const char *tail = stop_matcher_flush(&sm);
                     if (tail[0]) send_piece = tail;
                 }
@@ -5458,7 +5468,7 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
                     cJSON_AddNumberToObject(tok_arr, "", next);
                     cJSON_AddItemToObject(resp, "tokens", tok_arr);
                 }
-                if (stopped || next == (int)tokenizer->eos_id || server_gbnf_done(&sg_llama)) {
+                if (stopped || (!ignore_eos && next == (int)tokenizer->eos_id) || server_gbnf_done(&sg_llama)) {
                     if (!stopped) stop_type = "eos";
                     cJSON_AddBoolToObject(resp, "stop", 1);
                     { char *rj = cJSON_PrintUnformatted(resp); sse_send(sock, rj, NULL); free(rj); }
@@ -5486,6 +5496,9 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
                 gen_written++;
             }
         }
+
+        if (strcmp(stop_type, "none") == 0 && gen_count >= n_predict)
+            stop_type = "limit";
 
         /* Rolling checkpoint deliberately NOT cleared here; see the note
          * at the first generation loop in handle_completion(). */

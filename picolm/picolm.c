@@ -1747,6 +1747,12 @@ static int run_ppl(model_t *m, const int *tok, int n_tok, int n_ctx, int max_chu
     return 0;
 }
 
+/* Whether the newest generated token has been fed to the model. The
+ * --cache save uses it to count only tokens the state actually holds:
+ * a token sampled but not yet forwarded (EOS / stop-word break) is not
+ * in the KV cache yet. */
+static int cli_newest_fed;
+
 int main(int argc, char **argv) {
     fp16_table_init();
 
@@ -3492,6 +3498,11 @@ int main(int argc, char **argv) {
     int token = 0;
     int next = 0;
 
+    /* Generated token IDs, for the --cache save. */
+    int *gen_ids = (int *)malloc((size_t)(total_steps + 1) * sizeof(int));
+    if (!gen_ids) { fprintf(stderr, "FATAL: out of memory\n"); return 1; }
+    cli_newest_fed = 0;
+
     /* Repetition-penalty history: the sampler appends every generated token
      * itself, so seed it with the prompt here (llama.cpp penalises against
      * prompt + generated history, not just what this process produced). */
@@ -3920,7 +3931,11 @@ int main(int argc, char **argv) {
         free(ctx_tokens);
         free(draft_buf);
     } else
-    for (; pos < total_steps; pos++) {
+    /* Emit exactly max_tokens tokens: pos starts at n_prompt-1 (the last
+     * prompt token is already fed), so the last iteration is
+     * total_steps-1. With no prompt, pos starts at 0 after the BOS feed,
+     * and the bound is total_steps itself. */
+    for (; pos < total_steps - (n_prompt > 0 ? 1 : 0); pos++) {
         /* Generation: apply grammar constraints, then sample */
         if (t_first_token == 0) {
             t_first_token = get_time_ms();
@@ -4016,15 +4031,20 @@ int main(int argc, char **argv) {
           }
         }
 
-        total_gen++;
+        gen_ids[total_gen++] = next;
+        cli_newest_fed = 0;
 
-        /* Generation checkpoint: every checkpoint_interval_gen tokens */
+        /* Generation checkpoint: every checkpoint_interval_gen tokens.
+         * The state has been fed the prompt plus total_gen-1 generated
+         * tokens (this one is only fed at the bottom), so the checkpoint
+         * position is n_prompt + total_gen - 1 -- start_pos must not be
+         * added again: the prompt is already counted in n_prompt. */
         if (checkpoint_max > 0 && checkpoint_interval_gen > 0 && model_has_recurrent_state(&model) && cli_checkpoint_snapshot_size > 0
             && total_gen % checkpoint_interval_gen == 0) {
-            cli_checkpoint_save(&model, checkpoint_max, start_pos + n_prompt + total_gen);
+            cli_checkpoint_save(&model, checkpoint_max, n_prompt + total_gen - 1);
         }
         /* Rolling checkpoint: time-based, independent of token interval */
-        cli_checkpoint_rolling_update(&model, start_pos + n_prompt + total_gen - 1, checkpoint_rolling_interval);
+        cli_checkpoint_rolling_update(&model, n_prompt + total_gen - 1, checkpoint_rolling_interval);
 
         /* Stop on EOS or grammar completion.
          * PICOLM_IGNORE_EOS=1 keeps going past EOS, which the HTTP server
@@ -4069,6 +4089,9 @@ int main(int argc, char **argv) {
                 /* tail: residual already in s->x */
                 float *split = model_forward_range(&model, token, pos + 1, k,
                                                    model.config.n_layers - model.config.n_mtp_layers, 0, 1);
+                /* Restore the snapshot: head + tail have each fed the token
+                 * once more; the loop below feeds it exactly once. */
+                if (rs) model_recurrent_state_restore(&model, rs, rs_sz);
                 int bad = 0;
                 double mx = 0;
                 for (int i = 0; i < nref; i++) {
@@ -4134,6 +4157,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "[TOK] pos=%d %6.2f ms\n", pos + 1,
                         get_time_ms() - _tk1);
         }
+        cli_newest_fed = 1;
     }
 
     printf("\n");
@@ -4145,18 +4169,16 @@ int main(int argc, char **argv) {
      * then append SSM checkpoints to the same file.  This way the next --cache load
      * restores the complete state and can continue generating from where we left off. */
     if (cache_file && n_prompt > 0) {
-        int total_tokens = n_prompt + total_gen;
-        /* Build full token array: prompt + generated tokens */
+        /* Exactly what the model state holds: the prompt plus the generated
+         * tokens that were actually fed (the last sampled token is not
+         * fed when generation ends on EOS / a stop condition). */
+        int total_tokens = n_prompt + total_gen - (total_gen > 0 && !cli_newest_fed);
+        /* Build full token array: prompt + generated tokens, exactly as
+         * evaluated -- do not re-tokenize the printed text to guess. */
         int *all_tokens = (int *)malloc((size_t)total_tokens * sizeof(int));
         memcpy(all_tokens, prompt_tokens, (size_t)n_prompt * sizeof(int));
-        /* Append generated tokens by re-tokenizing the output buffer. */
-        { int gen_so_far = n_prompt;
-          gen_buf[gen_buf_len] = '\0';
-          if (use_qwen_tok)
-              gen_so_far += qwen_tokenize_encode(&qwen_enc, gen_buf, all_tokens + gen_so_far, total_tokens - gen_so_far);
-          else
-              gen_so_far += tokenizer_encode(&tokenizer, gen_buf, all_tokens + gen_so_far, total_tokens - gen_so_far, 0);
-          total_tokens = gen_so_far; }
+        memcpy(all_tokens + n_prompt, gen_ids,
+               (size_t)(total_tokens - n_prompt) * sizeof(int));
 
         /* kvcache_save() writes the HOST KV mirror, and GPU decode never updates it: download the
          * device cache first (any KV type; only the layers the device holds), or the file contains
@@ -4236,6 +4258,7 @@ int main(int argc, char **argv) {
         free(all_tokens);
     }
     free(cache_tokens);
+    free(gen_ids);
     /* Free checkpoints */
     { for (cli_checkpoint_t *c = cli_checkpoints; c; ) { cli_checkpoint_t *n = c->next; free(c->data); free(c); c = n; } cli_checkpoints = NULL; }
     free(cli_checkpoint_scratch); cli_checkpoint_scratch = NULL;
