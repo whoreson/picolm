@@ -42,6 +42,48 @@ typedef long long off_t;
  *   13 uint32_t header + layer bitmap + K/V (attn only) + SSM state
  * ================================================================ */
 
+/* DeepSeek-V2/V3 MLA: one [LROW] float row per layer and position. */
+static size_t ds2_cache_size(const model_config_t *c, int n_pos)
+{
+    return (size_t)c->n_layers * (size_t)n_pos *
+           (size_t)(c->glm5_kv_lora + c->ds2_rope) * sizeof(float);
+}
+
+static size_t ds2_cache_copy(const model_t *m, uint8_t *buf, size_t buf_size,
+                             int n_pos, int restore)
+{
+    const model_config_t *c = &m->config;
+    const size_t need = ds2_cache_size(c, n_pos);
+    if (n_pos < 0 || n_pos > c->max_seq_len || buf_size < need ||
+        c->n_layers <= 0 || !m->state.ds2.mla_kv) return 0;
+    const size_t layer_bytes = need / (size_t)c->n_layers;
+    for (int l = 0; l < c->n_layers; l++) {
+        float *rows = m->state.ds2.mla_kv + (size_t)l * m->state.ds2.mla_kv_layer_stride;
+        if (restore) memcpy(rows, buf + (size_t)l * layer_bytes, layer_bytes);
+        else         memcpy(buf + (size_t)l * layer_bytes, rows, layer_bytes);
+    }
+    return need;
+}
+
+size_t model_latent_cache_size(const model_t *m, int n_pos)
+{
+    if (m->config.is_deepseek2) return ds2_cache_size(&m->config, n_pos);
+    return model_glm5_snapshot_size(m, n_pos);
+}
+
+size_t model_latent_cache_save(const model_t *m, uint8_t *buf, size_t buf_size, int n_pos)
+{
+    if (m->config.is_deepseek2) return ds2_cache_copy(m, buf, buf_size, n_pos, 0);
+    return model_glm5_state_save(m, buf, buf_size, n_pos);
+}
+
+size_t model_latent_cache_restore(model_t *m, const uint8_t *buf, size_t buf_size, int n_pos)
+{
+    if (m->config.is_deepseek2)
+        return ds2_cache_copy(m, (uint8_t *)buf, buf_size, n_pos, 1);
+    return model_glm5_state_restore(m, buf, buf_size, n_pos);
+}
+
 /* Flush buffered write to file descriptor. Returns 0 on success, -1 on error. */
 static int _kv_errno;   /* errno of the last failure inside kvcache_save */
 
@@ -139,6 +181,12 @@ int kvcache_save_ex(const model_t *m, const char *path, int n_pos, const int *to
     const run_state_t *s = &m->state;
 
     if (n_pos <= 0 || n_pos > c->max_seq_len) return -1;
+    if (c->is_gemma4) {
+        /* Its KV rings are private to model_gemma4.c and not serialised: a
+         * file written here would reload as an empty attention history. */
+        fprintf(stderr, "kvcache_save: not supported for Gemma-4\n");
+        return -1;
+    }
 
     /* The host KV mirror is lazy; a save reads it, so it must exist. The cast
      * is deliberate: ensure() only allocates, it does not modify anything the
@@ -172,7 +220,7 @@ int kvcache_save_ex(const model_t *m, const char *path, int n_pos, const int *to
 
     /* Qwen4: the PLE conv history is appended behind the GDN state blob. */
     size_t ssm_sz = model_ssm_snapshot_size(m) + (c->is_qwen4 ? qwen4_extra_state_size(m) : 0);
-    size_t glm5_sz = model_glm5_snapshot_size(m, n_pos);
+    size_t glm5_sz = model_latent_cache_size(m, n_pos);
     /* Recurrent blob for architectures that are neither SSM-shaped nor GLM-5:
      * today that is DeepSeek-V4.1, whose compressor rings and Engram n-gram
      * ring are a live recurrence and are NOT reconstructible from position.
@@ -350,7 +398,7 @@ int kvcache_save_ex(const model_t *m, const char *path, int n_pos, const int *to
             fprintf(stderr, "kvcache_save: glm5 state OOM (%zu bytes)\n", glm5_sz);
             _kv_close(fd); return -1;
         }
-        size_t written = model_glm5_state_save(m, glm5_buf, glm5_sz, n_pos);
+        size_t written = model_latent_cache_save(m, glm5_buf, glm5_sz, n_pos);
         if (written != glm5_sz) {
             fprintf(stderr, "kvcache_save: glm5 state short write (%zu/%zu)\n", written, glm5_sz);
             free(glm5_buf); _kv_close(fd); return -1;
@@ -410,6 +458,7 @@ int kvcache_save(const model_t *m, const char *path, int n_pos, const int *token
 
 int kvcache_load(model_t *m, const char *path, int **tokens_out) {
     *tokens_out = NULL;
+    if (m->config.is_gemma4) return 0; /* see kvcache_save_ex() */
     const model_config_t *c = &m->config;
     run_state_t *s = &m->state;
 
@@ -707,7 +756,7 @@ int kvcache_load(model_t *m, const char *path, int **tokens_out) {
      * model_glm5_state_save. Streamed like the SSM blob so we never hold a
      * second full-size copy. */
     if (has_glm5) {
-        size_t expect = model_glm5_snapshot_size(m, n_pos);
+        size_t expect = model_latent_cache_size(m, n_pos);
         /* v5 files store glm5_sz as a single uint32_t, which truncates for
          * blobs > 4 GB. Detect truncation: if the file value is smaller than
          * the expected size computed from n_pos, use the expected size instead
@@ -743,7 +792,7 @@ int kvcache_load(model_t *m, const char *path, int **tokens_out) {
                 buf_pos += copy;
                 remain -= copy;
             }
-            size_t got = model_glm5_state_restore(m, glm5_buf, glm5_sz, n_pos);
+            size_t got = model_latent_cache_restore(m, glm5_buf, glm5_sz, n_pos);
             free(glm5_buf);
             if (got != glm5_sz) {
                 fprintf(stderr, "kvcache_load: glm5 state restore incomplete (%zu/%zu)\n",
@@ -806,7 +855,7 @@ int kvcache_load(model_t *m, const char *path, int **tokens_out) {
     if (has_glm5) {
         size_t glm5_display = (version >= 6)
             ? ((size_t)header[13] | ((size_t)header[14] << 32))
-            : model_glm5_snapshot_size(m, n_pos);
+            : model_latent_cache_size(m, n_pos);
         if (glm5_display > 0) {
             fprintf(stderr, " + GLM5 state (%.1f MB)", (double)glm5_display / (1024.0 * 1024.0));
         }

@@ -294,8 +294,19 @@ else
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(GPU_LIBS) -lstdc++
 endif
 
+# Every header the C objects can include. A change to any of them must
+# rebuild every object, because the per-object prerequisite lists below
+# are only a convenience: they cannot be exhaustive (transitive includes,
+# and they have repeatedly missed headers -- e.g. server.o had none).
+# The wildcard is re-evaluated on every make invocation, so a newly
+# added .h is picked up automatically; a deleted one simply drops out.
+# (Compiler-generated .d files were considered and rejected: the
+# explicit-recipe rules below and the recursive $(MAKE) invocations
+# make -MMD fragile here, and a header list cannot go stale.)
+ALL_HEADERS := $(wildcard *.h compat/*.h tools/q4probe/*.h)
+
 # --- Compile each .c to .o independently ---
-%.o: %.c
+%.o: %.c $(ALL_HEADERS)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # Header dependencies
@@ -313,12 +324,12 @@ model_daughter.o: model_daughter.c  model.h quant.h tensor.h model_internal.h
 model_gemma4.o: model_gemma4.c model_gemma4.h model.h quant.h tensor.h model_internal.h
 model_glm5.o: model_glm5.c  model.h quant.h tensor.h model_internal.h
 model_deepseek2.o: model_deepseek2.c  model.h quant.h tensor.h model_internal.h
-model_deepseek41.o: model_deepseek41.c  model.h quant.h tensor.h model_internal.h tools/q4probe/qprobe.h
+model_deepseek41.o: model_deepseek41.c  model.h quant.h tensor.h model_internal.h tools/q4probe/qprobe.h $(ALL_HEADERS)
 	$(CC) $(CFLAGS) -c -o model_deepseek41.o model_deepseek41.c
 model_sensenova.o: model_sensenova.c  model.h quant.h tensor.h model_internal.h
-model_qwen4.o: model_qwen4.c  model.h quant.h tensor.h model_internal.h tools/q4probe/qprobe.h
+model_qwen4.o: model_qwen4.c  model.h quant.h tensor.h model_internal.h tools/q4probe/qprobe.h $(ALL_HEADERS)
 	$(CC) $(CFLAGS) -c -o model_qwen4.o model_qwen4.c
-qprobe_picolm.o: tools/q4probe/qprobe_picolm.c tools/q4probe/qprobe.h
+qprobe_picolm.o: tools/q4probe/qprobe_picolm.c tools/q4probe/qprobe.h $(ALL_HEADERS)
 	$(CC) $(CFLAGS) -c -o qprobe_picolm.o tools/q4probe/qprobe_picolm.c
 model_ergo.o: model_ergo.c  model.h quant.h tensor.h model_internal.h
 model_ssm.o:    model_ssm.c  model.h quant.h tensor.h model_internal.h
@@ -848,7 +859,7 @@ DJGPP_SRCS = $(filter-out server.c,$(SRCS))
 DJGPP_OBJS = $(DJGPP_SRCS:.c=.o.dos)
 DJGPP_RUNTIME = /data4/work/djgpp-build/djgpp-runtime
 
-%.o.dos: %.c model.h quant.h tensor.h model_internal.h
+%.o.dos: %.c $(ALL_HEADERS)
 	$(DJGPP_CC) $(DJGPP_CFLAGS) -c -o $@ $<
 
 dos_stubs.o.dos: dos_stubs.c

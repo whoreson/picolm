@@ -1754,6 +1754,11 @@ size_t model_glm5_kda_state_size(const model_t *m);
 size_t model_glm5_kda_state_save(const model_t *m, uint8_t *buf, size_t buf_size);
 size_t model_glm5_kda_state_restore(model_t *m, const uint8_t *buf, size_t buf_size);
 
+/* Positions [0,n_pos) of the private attention caches that a KV cache file
+ * must carry besides key/value rows: GLM-5 and DeepSeek-V2/V3 latents. */
+size_t model_latent_cache_size(const model_t *m, int n_pos);
+size_t model_latent_cache_save(const model_t *m, uint8_t *buf, size_t buf_size, int n_pos);
+size_t model_latent_cache_restore(model_t *m, const uint8_t *buf, size_t buf_size, int n_pos);
 size_t model_glm5_snapshot_size(const model_t *m, int n_pos);
 size_t model_glm5_state_save(const model_t *m, uint8_t *buf, size_t buf_size, int n_pos);
 size_t model_glm5_state_restore(model_t *m, const uint8_t *buf, size_t buf_size, int n_pos);

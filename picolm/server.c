@@ -2492,7 +2492,7 @@ static void slot_load_checkpoints(const char *full_path) {
                          * file value looks truncated (smaller than expected). */
                         glm5_sz = (size_t)header[13];
                         if (srv.model.config.is_glm5) {
-                            size_t expect = model_glm5_snapshot_size(&srv.model, file_n_pos);
+                            size_t expect = model_latent_cache_size(&srv.model, file_n_pos);
                             if (glm5_sz < expect && expect > 0) {
                                 glm5_sz = expect;
                             }

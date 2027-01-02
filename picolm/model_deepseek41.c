@@ -1302,8 +1302,10 @@ static size_t dsv41_pf_eng_floats(const model_config_t *c, int nt)
 /* Batched Engram for one layer. Same arithmetic as running
  * dsv41_engram_apply() on each token in turn (gather and finish are literally
  * the same functions); only the projection changes from nt GEMVs to a few
- * GEMMs. `ring` is the engram history ring (already written for the whole
- * chunk by the caller), `eng` the arena staging block, `scratch` the same
+ * GEMMs. `ring` is the engram history ring for positions BEFORE this chunk
+ * (the caller writes this chunk's tokens into it only after all layers have
+ * read it, so predecessors inside the chunk come from `tokens`), `eng` the
+ * arena staging block, `scratch` the same
  * A.comp scratch the per-token function uses. */
 static int dsv41_engram_apply_batch(const model_t *m, int il,
     const int *tokens, int nt, int start_pos, const int *ring,
@@ -1329,8 +1331,10 @@ static int dsv41_engram_apply_batch(const model_t *m, int il,
             int nh_ = 0;
             hist[nh_++] = tokens[t];
             for (int b = 1; b < ngram; b++) {
+                /* In this chunk, or before it (then in the ring). */
                 const int p = start_pos + t - b;
-                hist[nh_++] = (p >= 0) ? ring[p % DSV41_HIST_LEN] : -1;
+                hist[nh_++] = (t >= b) ? tokens[t - b]
+                            : (p >= 0) ? ring[p % DSV41_HIST_LEN] : -1;
             }
             dsv41_engram_gather(m, &g, hist, nh_, rows_id, rows + (size_t)i * g.n_in);
         }
@@ -3980,18 +3984,6 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
         }
     }
 
-    /* Engram needs the (ngram-1) tokens PRECEDING each position, including
-     * across a chunk boundary. The ring is written by the decode path at the
-     * END of a token; do the same here, but write the whole chunk up front so
-     * that token t can read its own predecessors (which for t>0 are inside
-     * this chunk). Positions before start_pos come from the ring, i.e. from
-     * the previous chunk. */
-    const int ngram = c->dsv41_ple_ngram;
-    for (int t = 0; t < nt; t++) {
-        const int p = start_pos + t;
-        if (s->dsv41_hist && p >= 0) s->dsv41_hist[p % DSV41_HIST_LEN] = tokens[t];
-    }
-
     /* The residual is a copy of the embedding streams before layer 0. */
     memcpy(A.res, A.x, (size_t)nt*S*D * sizeof(float));
     if (qprobe_enabled()) {
@@ -4305,6 +4297,14 @@ static float *dsv41_prefill_batched(const model_t *m, const int *tokens,
         BENCH_LAYER_END(l, 1);
     }
 
+    /* Engram history for later chunks. Written only now: the ring holds
+     * DSV41_HIST_LEN positions, so a longer chunk written up front would
+     * overwrite the predecessors its own early tokens still have to read. */
+    for (int t = 0; t < nt; t++) {
+        const int p = start_pos + t;
+        if (s->dsv41_hist && p >= 0) s->dsv41_hist[p % DSV41_HIST_LEN] = tokens[t];
+    }
+
     /* ---- final collapse + LM head, last token only ---- */
     {
         const int tl = nt - 1;
@@ -4360,10 +4360,10 @@ float *model_forward_prefill_dsv41(const model_t *m, const int *tokens,
 
     /* Chunk long prompts. The compressor state and the KV ring are indexed by
      * absolute position, so a chunk boundary needs no fixup -- but the engram
-     * history ring must be complete for each token's predecessors, and the
-     * loop above writes the whole chunk before any token reads it, so a chunk
-     * boundary is only safe when the previous chunk was itself written. That
-     * holds because chunks run in order. */
+     * history ring must be complete for each token's predecessors, and each
+     * chunk writes its tokens into the ring only after its layers have read
+     * it, so a chunk boundary is only safe when the previous chunk was itself
+     * written. That holds because chunks run in order. */
     const int maxb = dsv41_pf_max_tokens();
     float *ret = NULL;
     while (n_tok > maxb) {
