@@ -2922,6 +2922,9 @@ int main(int argc, char **argv) {
                         i, prompt_tokens[i], cache_tokens[i],
                         prompt_tokens[i] == cache_tokens[i] ? "" : "<-- MISMATCH");
         }
+        /* The last prompt token is always evaluated again: generation needs
+         * its logits. */
+        if (n_prompt > 0 && start_pos >= n_prompt) start_pos = n_prompt - 1;
         /* For SSM models: the cached SSM state corresponds to position cache_pos.
          * If cache_pos > start_pos, the SSM state is from a point beyond where the
          * matching prefix ends, so we can't trust it.  Only use the cache when the
