@@ -277,9 +277,6 @@ static void bpe_emit(const tokenizer_t *t, const char *s, int n, int *tokens, in
 }
 
 static void bpe_word(const tokenizer_t *t, const char *w, int n, int *tokens, int max_tokens, int *out_pos) {
-    int all_nl = 1;
-    for (int i = 0; i < n; i++) if (w[i] != '\n') { all_nl = 0; break; }
-    if (all_nl && tok_hash_lookup(t, w, n) >= 0) { bpe_emit(t, w, n, tokens, max_tokens, out_pos); return; }
     /* symbols = UTF-8 characters */
     int *st = (int *)malloc((size_t)(n + 1) * 3 * sizeof(int));
     if (!st) return;
@@ -327,11 +324,31 @@ static void bpe_tokenize_fragment(const tokenizer_t *t, const char *frag, int fr
             } else {
                 esc[n++] = (char)0xE2; esc[n++] = (char)0x96; esc[n++] = (char)0x81;
             }
+        } else if ((unsigned char)frag[i] < 0x21) {
+            /* Control bytes (incl. '\n') are stored in the vocab in
+             * byte-mapped form: byte b -> U+0100+b (llama.cpp's
+             * unicode_byte_to_utf8: unprintable bytes get U+0100+n in
+             * order). The vocab string for token 198 is C4 8A (U+010A),
+             * not a raw 0x0A, so a literal '\n' lookup always missed and
+             * every newline was silently dropped. Emit the mapped
+             * form; bpe_word() then matches it via merge ranks / direct
+             * lookup, exactly as for other symbols. */
+            esc[n++] = (char)0xC4; esc[n++] = (char)(0x80 | (unsigned char)frag[i]);
         } else esc[n++] = frag[i];
     }
     for (int i = 0; i < n; ) {
-        int nl = esc[i] == '\n', j = i;
-        while (j < n && ((esc[j] == '\n') == nl)) j++;
+        /* A run of mapped newlines (C4 8A pairs) is a separate word,
+         * matching the old '\n'-run split; other text is one word. */
+        int is_nl = n - i >= 2 && (unsigned char)esc[i] == 0xC4 &&
+                   (unsigned char)esc[i + 1] == 0x8A;
+        int j = i;
+        if (is_nl) {
+            while (j + 1 < n && (unsigned char)esc[j] == 0xC4 &&
+                   (unsigned char)esc[j + 1] == 0x8A) j += 2;
+        } else {
+            while (j < n && !((unsigned char)esc[j] == 0xC4 &&
+                               j + 1 < n && (unsigned char)esc[j + 1] == 0x8A)) j++;
+        }
         bpe_word(t, esc + i, j - i, tokens, max_tokens, out_pos);
         i = j;
     }
@@ -788,15 +805,32 @@ const char *tokenizer_decode(const tokenizer_t *t, int prev_token, int token) {
             }
             s += 3;
             changed = 1;
-        } else if ((unsigned char)s[0] == 0xC4 && (unsigned char)s[1] == 0xA0) {
-            /* U+0100 (SmolLM/Qwen-style space marker) */
-            if (!skip_leading) {
-                space_buf[out++] = ' ';
+        } else if (t->bpe_merges && (unsigned char)s[0] >= 0xC2 && (unsigned char)s[0] < 0xE0 &&
+                   (unsigned char)s[1] >= 0x80 && (unsigned char)s[1] < 0xC0) {
+            /* Byte-mapped BPE vocab (SmolLM/Qwen): unprintable bytes are
+             * stored as U+0100+n (llama.cpp unicode_byte_to_utf8), e.g.
+             * token 198 is C4 8A (U+010A) for byte 0x0A, not a raw 0x0A.
+             * Reverse the mapping here so generated text gets real bytes
+             * (newlines, tabs, ...) instead of the mapped glyphs. */
+            uint32_t cp = ((uint32_t)(unsigned char)s[0] & 0x1F) << 6 |
+                          ((uint32_t)(unsigned char)s[1] & 0x3F);
+            if (cp >= 0x100 && cp <= 0x143) {
+                int n = (int)cp - 0x100;  /* index among unprintable bytes */
+                uint8_t b = (n < 33) ? (uint8_t)n
+                                     : (n < 67) ? (uint8_t)(0x7F + (n - 33))
+                                                : (uint8_t)0xAD;
+                if (b == ' ' && skip_leading) {
+                    /* Leading space after BOS: strip, as before. */
+                } else {
+                    space_buf[out++] = (char)b;
+                    skip_leading = 0;
+                }
+                s += 2;
+                changed = 1;
             } else {
-                /* Skip all leading space markers after BOS */
+                skip_leading = 0;
+                space_buf[out++] = *s++;
             }
-            s += 2;
-            changed = 1;
         } else {
             /* First non-space character: stop skipping */
             skip_leading = 0;
